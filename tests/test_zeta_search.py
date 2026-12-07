@@ -30,16 +30,17 @@ def test_near_best_queue_prefers_closest_and_preserves_the_global_bound() -> Non
     from freespace_sim.planner.zeta.priority import ClosestFirstQueue
 
     queue = ClosestFirstQueue()
-    queue.push(1.0004, 0.0, 0, "outside band")
+    band_edge = 1.0 + 1e-3
+    queue.push(math.nextafter(band_edge, math.inf), 0.0, 0, "outside band")
     queue.push(1.0, 50.0, 1, "best raw bound")
-    queue.push(1.0003, 10.0, 2, "first near goal")
-    queue.push(1.0003, 10.0, 3, "second near goal")
+    queue.push(band_edge, 10.0, 2, "first near goal")
+    queue.push(band_edge, 10.0, 3, "second near goal")
     assert queue.floor() == 1.0
     assert queue.pop(queue.floor(), math.inf) == "first near goal"
     queue.push(0.0, 80.0, 4, "new best raw bound")
     assert queue.pop(queue.floor(), math.inf) == "new best raw bound"
     assert queue.floor() == 1.0
-    assert queue.pop(queue.floor(), 1.0003) == "best raw bound"
+    assert queue.pop(queue.floor(), band_edge) == "best raw bound"
     queue.discard(0)
     assert queue.pop(queue.floor(), math.inf) == "second near goal"
     assert not queue

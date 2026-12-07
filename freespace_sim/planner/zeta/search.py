@@ -65,7 +65,7 @@ class ZetaOptions:
     - merge_shorter_histories (bool): retain guarded equal-price prefixes no longer
       in either accumulated length, with the same whole-route numerical allowance.
     - traversal (str): ``best_first`` (default, recommended for column-generation pricing)
-      expands the closest destination among labels and deferred legs within 0.00032 objective
+      expands the closest destination among labels and deferred legs within 0.001 objective
       points of the best completion bound. Opt-in ``forward_dp``
       uses a waypoint sweep requiring the compiled backend and forward-only twelve-link graph.
     - native_state_index (bool): intern exact continuation keys in native numeric tables;

@@ -8,7 +8,7 @@ from typing import Generic, TypeVar
 
 Work = TypeVar("Work")
 # Objective points. The raw minimum remains the certificate for all pending work.
-TIE_BAND = 0.00032
+TIE_BAND = 1e-3
 
 
 class ClosestFirstQueue(Generic[Work]):

@@ -25,6 +25,26 @@ from freespace_sim.types import FlightRequest, Terminal, vec
 from freespace_sim.volumes import enroute_flown_m, exit_radius
 
 
+def test_near_best_queue_prefers_closest_and_preserves_the_global_bound() -> None:
+    """New lower bounds, tighter cutoffs and discarded work must preserve eligibility."""
+    from freespace_sim.planner.zeta.priority import ClosestFirstQueue
+
+    queue = ClosestFirstQueue()
+    queue.push(1.0004, 0.0, 0, "outside band")
+    queue.push(1.0, 50.0, 1, "best raw bound")
+    queue.push(1.0003, 10.0, 2, "first near goal")
+    queue.push(1.0003, 10.0, 3, "second near goal")
+    assert queue.floor() == 1.0
+    assert queue.pop(queue.floor(), math.inf) == "first near goal"
+    queue.push(0.0, 80.0, 4, "new best raw bound")
+    assert queue.pop(queue.floor(), math.inf) == "new best raw bound"
+    assert queue.floor() == 1.0
+    assert queue.pop(queue.floor(), 1.0003) == "best raw bound"
+    queue.discard(0)
+    assert queue.pop(queue.floor(), math.inf) == "second near goal"
+    assert not queue
+
+
 def _cfg(**overrides) -> SimConfig:
     values = {
         "planner": "colgen",

@@ -80,6 +80,7 @@ class PriceHistory:
         self._length_groups: dict[tuple[object, ...], list[tuple[float, float, int]]] = {}
         self._broad_extrema: dict[Hashable, tuple[int, int]] = {}
         self.dead: set[int] = set()
+        self.recently_dead: list[int] = []
         self.pruned = self.comparisons = 0
         self.strong_pruned = 0
         self.merged = 0
@@ -209,6 +210,8 @@ class PriceHistory:
         for existing in group:
             if self._dominates(candidate, existing):
                 self.pruned += existing.identifier not in self.dead
+                if existing.identifier not in self.dead:
+                    self.recently_dead.append(existing.identifier)
                 self.dead.add(existing.identifier)
             else:
                 kept.append(existing)
@@ -229,6 +232,7 @@ class PriceHistory:
                     if self._dominates(candidate, existing, minimum, charge):
                         newly_dead = set(identifiers) - self.dead
                         self.dead.update(newly_dead)
+                        self.recently_dead.extend(newly_dead)
                         self.pruned += len(newly_dead)
                         self.strong_pruned += len(newly_dead)
                         if extrema is not None and charge == extrema[1]:
@@ -268,6 +272,7 @@ class PriceHistory:
                     # Keep the new label's own path and floor; its children cover the
                     # removed work before the caller performs its next cutoff check.
                     self.dead.add(previous)
+                    self.recently_dead.append(previous)
                     self.pruned += 1
                     self.merged += 1
                     self.shorter_merged += 1

@@ -32,6 +32,7 @@ from ..route_geometry import _fold_leg_s, _terminal_fold_leg_s
 from .model import Route
 from .geometry import anyangle_to_intent, reservation_claims, volume_claims
 from .history import PriceHistory
+from .priority import ClosestFirstQueue
 from .history_guard import HistoryGuard
 from .price_floor import (
     prepare_price_floor, price_floor, snap_certificate, snap_prices, snapped_lower_bound,
@@ -64,7 +65,8 @@ class ZetaOptions:
     - merge_shorter_histories (bool): retain guarded equal-price prefixes no longer
       in either accumulated length, with the same whole-route numerical allowance.
     - traversal (str): ``best_first`` (default, recommended for column-generation pricing)
-      orders partial routes by their completion-cost lower bound; opt-in ``forward_dp``
+      expands the closest destination among labels and deferred legs within 0.00032 objective
+      points of the best completion bound. Opt-in ``forward_dp``
       uses a waypoint sweep requiring the compiled backend and forward-only twelve-link graph.
     - native_state_index (bool): intern exact continuation keys in native numeric tables;
       available to every connection mode and traversal using the compiled loop.
@@ -339,6 +341,7 @@ class ZetaGraph:
         self.reference = enroute_reference_m(fg.request.origin, fg.request.dest,
                                             fg.origin_terminal, fg.dest_terminal, cfg)
         self._points: dict[Cell, Point] = {}
+        self._goal_distances: dict[tuple[Cell, Cell], float] = {}
         self._edges: dict[tuple[Cell, Cell, bool, bool], tuple[_Part, ...] | None] = {}
         self._neighbors: dict[Cell, tuple[Cell, ...]] = {}
         self._seeds: tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...] | None = None
@@ -372,6 +375,15 @@ class ZetaGraph:
             x, y = hg.hex_center(*cell, hg.circumradius(self.cfg))
             self._points[cell] = (float(x), float(y), self.fg.levels[0])
         return self._points[cell]
+
+    def goal_distance(self, cell: Cell, goal: Cell) -> float:
+        """Return the direct physical distance to this departure context's destination cell."""
+        key = cell, goal
+        distance = self._goal_distances.get(key)
+        if distance is None:
+            distance = math.dist(self.point(cell), self.point(goal))
+            self._goal_distances[key] = distance
+        return distance
 
     def neighbors(self, cell: Cell) -> tuple[Cell, ...]:
         """Return every endpoint in the declared connection set, radius and corridor."""
@@ -779,8 +791,7 @@ def _search(
     early_candidate_ready = False
     expanded = generated = 0
     edge_evaluations = successor_pops = 0
-    serial = itertools.count()
-    heap: list[tuple[float, int, _Label | _Scan]] = []
+    queue: ClosestFirstQueue[_Label | _Scan] = ClosestFirstQueue()
     seen_states: set[tuple[object, ...]] = set()
     turn_rejected = 0
     waypoint_states: set[Cell] = set()
@@ -944,6 +955,9 @@ def _search(
                                               broad_key=key[:-1], margin=margin,
                                               length_key=key[:5] + key[7:9] if merge_shorter else None,
                                               lengths=(label.length, label.canonical_length) if merge_shorter else None)
+                for discarded in history.recently_dead:
+                    queue.discard(discarded)
+                history.recently_dead.clear()
                 if not accepted:
                     return
             elif graph.options.merge_identical_states:
@@ -952,7 +966,7 @@ def _search(
                     return
                 seen_states.add(exact)
         label = replace(label, history_id=generated)
-        heapq.heappush(heap, (floor, next(serial), label))
+        queue.push(floor, graph.goal_distance(label.path[-1], label.goal), generated, label)
         generated += 1
         waypoint_states.add(label.path[-1])
         heading_states.add((label.path[-1], heading))
@@ -1049,16 +1063,8 @@ def _search(
                     if graph.options.max_labels is not None and generated >= graph.options.max_labels:
                         return finish(False, "search_cap", global_floor)
 
-    while heap:
-        while heap and history is not None:
-            first = heap[0][2]
-            identifier = first.label.history_id if isinstance(first, _Scan) else first.history_id
-            if identifier not in history.dead:
-                break
-            heapq.heappop(heap)
-        if not heap:
-            break
-        floor = heap[0][0]
+    while queue:
+        floor = queue.floor()
         if floor >= best - tol:
             return finish(True, "optimal", min(best, floor))
         if floor >= limit:
@@ -1080,7 +1086,7 @@ def _search(
                 or (graph.options.max_labels is not None
                     and generated >= graph.options.max_labels)):
             return finish(False, "search_cap", floor)
-        _, _, entry = heapq.heappop(heap)
+        entry = queue.pop(floor, limit)
         if isinstance(entry, _Scan):
             successor_pops += 1
             # Keep all unexamined targets represented before any deadline/cap return.
@@ -1088,7 +1094,9 @@ def _search(
             if next_index < len(entry.targets):
                 next_floor = entry.targets[next_index][0]
                 if next_floor < limit:
-                    heapq.heappush(heap, (next_floor, next(serial), replace(entry, index=next_index)))
+                    target = entry.targets[next_index][1]
+                    queue.push(next_floor, graph.goal_distance(target, entry.label.goal),
+                               entry.label.history_id, replace(entry, index=next_index))
             extend(entry.label, entry.targets[entry.index][1])
             continue
         label = entry
@@ -1131,7 +1139,9 @@ def _search(
                     targets.append((child_floor, target))
             if targets:
                 targets.sort(key=lambda candidate: candidate[0])
-                heapq.heappush(heap, (targets[0][0], next(serial), _Scan(label, tuple(targets))))
+                floor, target = targets[0]
+                queue.push(floor, graph.goal_distance(target, label.goal),
+                           label.history_id, _Scan(label, tuple(targets)))
             continue
         # Complete each expansion before honoring a cap: every remaining child stays in the heap.
         for target in legal:

@@ -10,8 +10,6 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
 from collections.abc import Mapping, Sequence
-import heapq
-import itertools
 import math
 import time
 from typing import AbstractSet, TYPE_CHECKING
@@ -36,6 +34,7 @@ from .kernel import (
     prepare_timed_edge, prepare_windowed_edge, write_label,
 )
 from .timing import edge_end_times
+from .priority import ClosestFirstQueue
 from .forward import ForwardFrontier, ForwardLimit, ForwardTopology
 
 
@@ -235,8 +234,7 @@ def search_compact(
     frontier = topology = None
     active_floor = global_floor
     topology_setup_s = incumbent_setup_s = 0.0
-    heap: list[tuple[float, int, int, int, int]] = []
-    serial = itertools.count()
+    queue = ClosestFirstQueue()
     compiled_search = graph.options.compiled_search
     labels: _Labels = _Labels(compiled_search, _native_loop)
     # The native loader appends this class to the same module as the search loop.
@@ -470,6 +468,10 @@ def search_compact(
                                               length_key=length_key,
                                               lengths=(length, canonical_length) if merge_shorter else None,
                                               paid_id=paid_id)
+                for discarded in history.recently_dead:
+                    queue.discard(discarded)
+                    scans.pop(discarded, None)
+                history.recently_dead.clear()
                 if not accepted:
                     return
         if paid_id is None:
@@ -486,7 +488,7 @@ def search_compact(
         if forward_dp:
             frontier.add(node, label, floor)
         else:
-            heapq.heappush(heap, (floor, next(serial), 0, label, 0))
+            queue.push(floor, graph.goal_distance(cells[node], contexts[context][3]), label, (0, label, 0))
         generated += 1
         node_marks[node] = 1
         state_marks[state_node] = 1
@@ -562,7 +564,9 @@ def search_compact(
                 scans[label] = entries, indices, floors
             _entries, _indices, floors = scans[label]
             if start < len(floors) and floors[start] < limit:
-                heapq.heappush(heap, (float(floors[start]), next(serial), 1, label, start))
+                target = cells[_entries[_indices[start]][1]]
+                queue.push(float(floors[start]), graph.goal_distance(target, contexts[context][3]),
+                           label, (1, label, start))
             else:
                 del scans[label]
             return
@@ -581,7 +585,8 @@ def search_compact(
         for index in range(start, len(entries)):
             floor, _entry = entries[index]
             if floor < limit:
-                heapq.heappush(heap, (floor, next(serial), 1, label, index))
+                queue.push(floor, graph.goal_distance(cells[_entry[1]], contexts[context][3]),
+                           label, (1, label, index))
                 return
         del scans[label]
 
@@ -795,13 +800,8 @@ def search_compact(
                         if graph.options.max_labels is not None and generated >= graph.options.max_labels:
                             return finish(False, "search_cap", global_floor)
 
-        while heap or (frontier is not None and frontier.peek() is not None):
-            while heap and history is not None and heap[0][3] in history.dead:
-                _floor, _serial, _kind, dead_label, _index = heapq.heappop(heap)
-                scans.pop(dead_label, None)
-            if not heap and not forward_dp:
-                break
-            floor = frontier.floor if forward_dp else heap[0][0]
+        while queue or (frontier is not None and frontier.peek() is not None):
+            floor = frontier.floor if forward_dp else queue.floor()
             if floor >= best - tol:
                 return finish(True, "optimal", min(best, floor))
             if floor >= limit:
@@ -830,7 +830,7 @@ def search_compact(
                     continue
                 kind = index = 0
             else:
-                _floor, _serial, kind, label, index = heapq.heappop(heap)
+                kind, label, index = queue.pop(floor, limit)
             if kind:
                 successor_pops += 1
                 entry = (scans[label][0][scans[label][1][index]] if compiled_search

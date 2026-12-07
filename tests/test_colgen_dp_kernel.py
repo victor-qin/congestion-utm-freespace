@@ -161,12 +161,7 @@ def _random_duals(graph, cfg, seed):
 
 
 def test_kernel_dual_queries_are_bit_identical_to_the_prepared_view():
-    """`_range_sum`/`_visit_cost`/`_row_cost` reproduce `PreparedDuals`, which pins `DualView`.
-
-    Both dual paths are swept, because they are different arithmetic and only one of them
-    can be derived from prefix sums: a window is a subtraction of two stored partials, while
-    a single row's price is a stored value that `prefix[k+1] - prefix[k]` would not recover.
-    """
+    """`_range_sum` and `_visit_cost` reproduce the prepared prefix-series queries."""
 
     cfg = _cfg()
     graph, _ = _graph(cfg)
@@ -194,13 +189,6 @@ def test_kernel_dual_queries_are_bit_identical_to_the_prepared_view():
                 checked_nonzero += 1
     assert checked_nonzero > 100, "the fixture priced too few windows to be a real check"
 
-    for position in range(duals.row_id.shape[0]):
-        row = int(duals.row_id[position])
-        assert dp_kernel._row_cost(duals.row_id, duals.row_value, row) == duals.row_cost(row)
-    # Unpriced and out-of-universe rows both answer zero, and must not read past the ends.
-    for row in (-1, 0, rows.n_rows - 1, rows.n_rows + 1000):
-        assert dp_kernel._row_cost(duals.row_id, duals.row_value, row) == duals.row_cost(row)
-
 
 # --------------------------------------------------- prepare_duals scans its OWN resources
 
@@ -224,7 +212,7 @@ def _mixed_duals(graph, cfg, seed):
     # A level this single-level flight cannot fly -- the `key.level != 0` skip.
     for cell in own:
         duals[RowKey.cell(cell[0], cell[1], 1, graph.min_step)] = rng.uniform(0.5, 9.0)
-    # Own cells at steps outside the row numbering -- the `row < 0` / n_out_of_range path.
+    # Own cells outside the row-numbering clock still contribute to the resource's series.
     for cell in own:
         duals[RowKey.cell(cell[0], cell[1], 0, graph.min_step - 500)] = rng.uniform(0.5, 9.0)
     # Its own two terminals, and one it never touches.
@@ -234,15 +222,11 @@ def _mixed_duals(graph, cfg, seed):
     return duals
 
 
-def _reference_pairs(view, cell_index, term_slot, rows):
-    """`prepare_duals`' pre-change loop, kept verbatim so the rewrite has an oracle.
+def _reference_series(view, cell_index, term_slot):
+    """Build the packed resources from a full scan of the normalized dual mapping."""
 
-    Inlined rather than imported on purpose: this is the definition of the old behaviour,
-    and it has to survive the source change that deletes it.
-    """
-
-    pairs: list[tuple[int, float]] = []
-    n_out_of_range = 0
+    cell_values: dict[int, dict[int, float]] = {}
+    term_values: dict[int, dict[int, float]] = {}
     for key, value in view._duals.items():
         if key.kind == "cell":
             if key.level != 0:
@@ -250,18 +234,17 @@ def _reference_pairs(view, cell_index, term_slot, rows):
             index = cell_index.get(key.cell_coord)
             if index is None:
                 continue
-            row = rows.row_of_cell(index, key.step)
+            values = cell_values.setdefault(index, {})
         else:
             slot = term_slot.get(key.terminal_id)
             if slot is None:
                 continue
-            row = rows.row_of_term(slot, key.step)
-        if row < 0:
-            n_out_of_range += 1
-            continue
-        pairs.append((row, float(value)))
-    pairs.sort()
-    return pairs, n_out_of_range
+            values = term_values.setdefault(slot, {})
+        values[key.step] = float(value)
+    return (
+        {index: pricing._prefix_series(values) for index, values in cell_values.items()},
+        {slot: pricing._prefix_series(values) for slot, values in term_values.items()},
+    )
 
 
 def _term_slot(graph, rows) -> dict:
@@ -273,14 +256,28 @@ def _term_slot(graph, rows) -> dict:
     return slot
 
 
-def test_prepare_duals_matches_a_full_scan_of_the_dual_mapping():
-    """Walking this flight's resources must equal walking every global row and filtering.
+def _packed_series(prepared, series):
+    """Return one prepared series in the same logical form as the Python reference."""
 
-    Compared with `==` on the values rather than `allclose`: the point of keeping
-    `DualView`'s step buckets instead of differencing them back out of the prefix sums is
-    that they are the SAME floats, and an approximate check would not notice if they
-    stopped being.
-    """
+    if series < 0:
+        return None
+    start = int(prepared.series_start[series])
+    stop = int(prepared.series_start[series + 1])
+    return int(prepared.series_first[series]), tuple(prepared.series_prefix[start:stop])
+
+
+def _assert_prepared_series_equal(actual, expected):
+    """Compare all useful packed series arrays without depending on slot assignment."""
+
+    np.testing.assert_array_equal(actual.cell_series, expected.cell_series)
+    np.testing.assert_array_equal(actual.term_series, expected.term_series)
+    np.testing.assert_array_equal(actual.series_first, expected.series_first)
+    np.testing.assert_array_equal(actual.series_start, expected.series_start)
+    np.testing.assert_array_equal(actual.series_prefix, expected.series_prefix)
+
+
+def test_prepare_duals_matches_a_full_scan_of_the_dual_mapping():
+    """Walking this flight's resources packs the same prefix series as a full row scan."""
 
     cfg = _cfg()
     graph, _ = _terminal_graph(cfg)
@@ -289,20 +286,24 @@ def test_prepare_duals_matches_a_full_scan_of_the_dual_mapping():
     topology = dp_prepare.prepare_topology(graph, cfg)
     rows = dp_prepare.prepare_rows(graph, cfg, topology)
 
-    expected, expected_out_of_range = _reference_pairs(
-        view, _cell_index(topology), _term_slot(graph, rows), rows
+    expected_cells, expected_terms = _reference_series(
+        view, _cell_index(topology), _term_slot(graph, rows)
     )
-    assert expected, "the fixture priced no rows this flight owns"
-    assert expected_out_of_range > 0, "the fixture never exercised the out-of-range path"
+    assert expected_cells and expected_terms, "the fixture priced no resources this flight owns"
 
     prepared = dp_prepare.prepare_duals(view, graph, topology, rows)
-    assert prepared.row_id.tolist() == [row for row, _ in expected]
-    assert prepared.row_value.tolist() == [value for _, value in expected]
-    assert prepared.n_out_of_range == expected_out_of_range
-    # And the fixture has to reject a lot, or "equal" is trivially true: the rows this
-    # flight does not own are the only ones whose handling the rewrite actually changes.
-    rejected = len(view._duals) - len(expected)
-    assert rejected > 150, f"the fixture barely filtered: {rejected} of {len(view._duals)}"
+    for index in range(topology.n_cells):
+        expected = expected_cells.get(index)
+        actual = _packed_series(prepared, int(prepared.cell_series[index]))
+        assert actual == (None if expected is None else (expected.first_step, expected.prefix))
+    for slot in range(rows.n_terminals):
+        expected = expected_terms.get(slot)
+        actual = _packed_series(prepared, int(prepared.term_series[slot]))
+        assert actual == (None if expected is None else (expected.first_step, expected.prefix))
+
+    owned_rows = sum(len(series.prefix) - 1 for series in expected_cells.values())
+    owned_rows += sum(len(series.prefix) - 1 for series in expected_terms.values())
+    assert len(view._duals) > 150 and owned_rows > 100, "the fixture did not exercise filtering"
 
 
 def test_prepare_duals_never_scans_the_global_dual_mapping():
@@ -330,20 +331,17 @@ def test_prepare_duals_never_scans_the_global_dual_mapping():
 
     view._duals = _RefusesToBeScanned(view._duals)
     prepared = dp_prepare.prepare_duals(view, graph, topology, rows)
-    assert prepared.row_id.tolist() == reference.row_id.tolist()
-    assert prepared.row_value.tolist() == reference.row_value.tolist()
+    _assert_prepared_series_equal(prepared, reference)
 
 
 def test_prepare_duals_touches_only_this_flight_s_own_resources():
     """Not scanning the flat mapping is not enough -- the RESOURCE set is global too.
 
-    Filtering the global step buckets through `cell_index` reads like the fix and is not
-    one: it trades a row scan for a resource scan, both bounded by the master rather than
-    by the flight, so the per-flight cost still grows with the batch. The bound has to be
-    `topology.n_cells`.
+    Filtering a global prefix mapping through `cell_index` still bounds the work by the
+    master rather than the flight. The lookup count must stay tied to this topology.
 
     Stated as a lookup count, which is exact and machine-independent: the number of probes
-    into `_cell_steps` must not grow when rows belonging to OTHER flights are added.
+    into `_cell` and `_terminal` must not grow when OTHER flights' rows are added.
     """
 
     cfg = _cfg()
@@ -370,15 +368,12 @@ def test_prepare_duals_touches_only_this_flight_s_own_resources():
 
     def probes_for(duals):
         view = DualView(duals, cfg)
-        # ALL FOUR global mappings, not just the exact-row ones: the prefix-SERIES arrays
-        # are built from `_cell`/`_terminal`, which is a separate walk that a test pinning
-        # only `_cell_steps` cannot see.
         counted = {}
-        for name in ("_cell", "_cell_steps", "_terminal", "_terminal_steps"):
+        for name in ("_cell", "_terminal"):
             counted[name] = _CountingSteps(getattr(view, name), name)
             setattr(view, name, counted[name])
         dp_prepare.prepare_duals(view, graph, topology, rows)
-        return counted["_cell"].probes + counted["_cell_steps"].probes
+        return counted["_cell"].probes + counted["_terminal"].probes
 
     small = probes_for(base)
     # Ten times as many foreign resources, none of them this flight's.
@@ -388,33 +383,11 @@ def test_prepare_duals_touches_only_this_flight_s_own_resources():
             crowded[RowKey.cell(q, -q, 0, step)] = 1.5
     assert len(crowded) > len(base) * 1.4, "the fixture did not actually crowd the master"
 
-    # Two probes per cell now -- one into `_cell` for the series, one into `_cell_steps`
-    # for the exact rows -- and neither grows with the master.
-    assert probes_for(crowded) == small == topology.n_cells * 2
-
-
-def test_dual_view_step_buckets_hold_the_same_floats_as_the_flat_mapping():
-    """The retained buckets must be the accumulated value, bit for bit -- not a recompute."""
-
-    cfg = _cfg()
-    graph, _ = _terminal_graph(cfg)
-    view = DualView(_mixed_duals(graph, cfg, 1337), cfg)
-
-    for key, value in view._duals.items():
-        if key.kind == "cell":
-            bucket = dict(view._cell_steps[(key.cell_coord, key.level)])
-        else:
-            bucket = dict(view._terminal_steps[key.terminal_id])
-        assert bucket[key.step] == value, key
+    assert probes_for(crowded) == small == topology.n_cells + rows.n_terminals
 
 
 def test_cell_and_terminal_row_ids_never_collide():
-    """Two pairs sharing a row id would make `pairs.sort()` depend on insertion order.
-
-    `prepare_duals` sorts `(row, value)` tuples, so a duplicate row would be tie-broken by
-    VALUE and the result would depend on the order rows were appended -- exactly what the
-    rewrite changes. Injectivity is what makes the sort a total order and the change safe.
-    """
+    """Cell and terminal rows have unique addresses in the shared exclusion bitset."""
 
     cfg = _cfg()
     graph, _ = _terminal_graph(cfg)
@@ -661,8 +634,6 @@ def test_kernel_prefer_matches_the_reference_dominance_rule():
     rng = random.Random(11)
     pool = _random_pool(rng)
     score, hops, departure, lane, parent, cell = pool.arrays()
-    scratch_a = np.zeros(64, np.int32)
-    scratch_b = np.zeros(64, np.int32)
 
     within_band = 0
     for _ in range(4000):
@@ -670,7 +641,7 @@ def test_kernel_prefer_matches_the_reference_dominance_rule():
         b = rng.randrange(len(pool.labels))
         expected = pricing._prefer(pool.labels[a], pool.labels[b])
         actual = prefer(
-            a, b, score, hops, departure, lane, parent, cell, scratch_a, scratch_b
+            a, b, score, hops, departure, lane, parent, cell
         )
         assert actual == expected, (a, b, pool.score[a], pool.score[b])
         if abs(pool.score[a] - pool.score[b]) <= dp_kernel.SCORE_EPS:
@@ -679,7 +650,7 @@ def test_kernel_prefer_matches_the_reference_dominance_rule():
 
     # An empty slot always loses, which is how a first insertion is spelled.
     assert prefer(
-        0, -1, score, hops, departure, lane, parent, cell, scratch_a, scratch_b
+        0, -1, score, hops, departure, lane, parent, cell
     )
 
 
@@ -696,12 +667,10 @@ def test_kernel_prefer_reproduces_the_non_transitive_epsilon_band():
     b = pool.add(score=0.6e-12, departure_step=0, lane_idx=None, path=[1], parent=-1)
     c = pool.add(score=1.4e-12, departure_step=0, lane_idx=None, path=[2], parent=-1)
     score, hops, departure, lane, parent, cell = pool.arrays()
-    scratch_a = np.zeros(8, np.int32)
-    scratch_b = np.zeros(8, np.int32)
 
     def kernel(new, old):
         return dp_kernel._prefer(
-            new, old, score, hops, departure, lane, parent, cell, scratch_a, scratch_b
+            new, old, score, hops, departure, lane, parent, cell
         )
 
     for new, old in ((a, b), (b, a), (b, c), (c, b), (a, c), (c, a)):
@@ -1825,14 +1794,13 @@ def test_kernel_layer_sort_matches_the_references_sorted_call():
 
     rng = random.Random(13)
     pool = _random_pool(rng, n_labels=300, depth=6)
-    score, hops, departure, lane, parent, cell = pool.arrays()
+    _score, hops, departure, lane, parent, cell = pool.arrays()
     depth = 3
 
     for n in (0, 1, 2, 17, 300):
         items = np.asarray(rng.sample(range(len(pool.labels)), n), np.int32)
         buffer = np.zeros(max(n, 1), np.int32)
         recent_a, recent_b = np.zeros(depth, np.int32), np.zeros(depth, np.int32)
-        scratch_a, scratch_b = np.zeros(64, np.int32), np.zeros(64, np.int32)
         expected = sorted(
             items.tolist(),
             key=lambda label: (
@@ -1847,8 +1815,8 @@ def test_kernel_layer_sort_matches_the_references_sorted_call():
             ),
         )
         dp_kernel._sort_layer(
-            items, buffer, n, depth, score, cell, parent, hops, departure, lane,
-            recent_a, recent_b, scratch_a, scratch_b,
+            items, buffer, n, depth, cell, parent, hops, departure, lane,
+            recent_a, recent_b,
         )
         assert items.tolist() == expected, n
 
@@ -1931,8 +1899,8 @@ def test_kernel_visit_forbidden_matches_the_reference_window_test():
     assert hits > 50, "the fixture forbade too little to exercise the positive branch"
 
 
-def test_kernel_paid_correction_matches_the_references_fsum_expression():
-    """The double-charge correction, term for term and in the same summation order."""
+def test_kernel_visit_price_and_paid_correction_preserve_the_reference_arithmetic():
+    """Overlap, absence and adversarial floats keep the reference's pricing order."""
 
     partials = np.zeros(dp_kernel.FSUM_MAX_PARTIALS, np.float64)
     # Two classes: class 0 has rows on cells 5 and 9, class 1 is empty.
@@ -1957,6 +1925,52 @@ def test_kernel_paid_correction_matches_the_references_fsum_expression():
         paid_start, paid_cell, paid_step, paid_value, 1, 5, 11, 0, 1, partials
     )
     assert ok and value == 0.0
+
+    cell_series = np.full(10, -1, np.int32)
+    cell_series[5] = 0
+    cell_series[7] = 1
+    series_first = np.asarray([10, 11], np.int32)
+    series_start = np.asarray([0, 4, 6], np.int64)
+    # Cell 5 deliberately uses ordinary running prefix sums over [1e16, 1, -1e16].
+    # Subtracting its stored partials before the exact correction is the reference order.
+    series_prefix = np.asarray([0.0, 1e16, 1e16, 0.0, 0.0, 3.25], np.float64)
+
+    net = dp_kernel._visit_cost(cell_series, series_first, series_start, series_prefix,
+                                5, 11, 0, 1)
+    correction, ok = dp_kernel._paid_visit_correction(
+        paid_start, paid_cell, paid_step, paid_value, 0, 5, 11, 0, 1, partials,
+    )
+    net -= correction
+    visit = series_prefix[3] - series_prefix[1]
+    correction = math.fsum([1.0, -1e16])
+    assert ok and net == visit - correction == 0.0
+
+    # A priced visit with no overlapping paid row keeps the full window price.
+    net = dp_kernel._visit_cost(cell_series, series_first, series_start, series_prefix,
+                                7, 11, 0, 0)
+    correction, ok = dp_kernel._paid_visit_correction(
+        paid_start, paid_cell, paid_step, paid_value, 0, 7, 11, 0, 0, partials,
+    )
+    net -= correction
+    assert ok and net == 3.25
+
+    # An empty paid class makes no correction even for an adversarially priced visit.
+    net = dp_kernel._visit_cost(cell_series, series_first, series_start, series_prefix,
+                                5, 11, 0, 1)
+    correction, ok = dp_kernel._paid_visit_correction(
+        paid_start, paid_cell, paid_step, paid_value, 1, 5, 11, 0, 1, partials,
+    )
+    net -= correction
+    assert ok and net == visit
+
+    # A cell with neither prices nor paid rows is the empty case.
+    net = dp_kernel._visit_cost(cell_series, series_first, series_start, series_prefix,
+                                6, 11, 0, 1)
+    correction, ok = dp_kernel._paid_visit_correction(
+        paid_start, paid_cell, paid_step, paid_value, 0, 6, 11, 0, 1, partials,
+    )
+    net -= correction
+    assert ok and net == 0.0
 
 
 # -------------------------------------------------------------- the production entry point

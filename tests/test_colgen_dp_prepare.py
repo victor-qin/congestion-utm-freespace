@@ -20,7 +20,6 @@ from freespace_sim.planner.colgen.dp_prepare import (
     ARC_FIRST_LAST,
     ARC_INTERNAL,
     ARC_LAST,
-    PricingWorkspace,
     endpoint_row_ids,
     prepare_forbidden,
     prepare_rows,
@@ -523,13 +522,11 @@ def test_prepared_visit_cost_is_bit_identical_to_dualview(shape):
 
 
 @pytest.mark.parametrize("shape", sorted(GRAPHS))
-def test_prepared_row_cost_is_bit_identical_to_dualview(shape):
-    """Per-row prices must be the stored values, not prefix-sum differences.
+def test_prepared_paid_prices_are_bit_identical_to_dualview(shape: str) -> None:
+    """Starting-claim corrections retain original prices across repeated preparation.
 
-    ``claim_cost`` sums exactly these numbers with ``math.fsum``. Recovering a row's price
-    as ``prefix[k+1] - prefix[k]`` looks equivalent and is not: ``(a + v) - a != v`` in
-    floating point once ``a`` is large relative to ``v``, which is the normal case partway
-    along a busy cell's series.
+    A unit price after a large price disappears from prefix differences, but must
+    remain in the packed corrections used to avoid charging that claim twice.
     """
 
     cfg = _cfg()
@@ -537,21 +534,34 @@ def test_prepared_row_cost_is_bit_identical_to_dualview(shape):
     topo = prepare_topology(fg, cfg)
     rows = prepare_rows(fg, cfg, topo)
     rng = np.random.default_rng(29)
-    view = pricing.DualView(_duals_for(fg, topo, rng), cfg)
-    prepared = dp_prepare.prepare_duals(view, fg, topo, rows)
-    assert prepared.n_out_of_range == 0
-
     cells = list(zip(topo.cell_q.tolist(), topo.cell_r.tolist()))
-    for index, cell in enumerate(cells):
-        for step in range(topo.min_step, min(topo.min_step + 30, topo.max_step + 1)):
-            row_id = rows.row_of_cell(index, step)
-            assert prepared.row_cost(row_id) == view.row_cost(RowKey.cell(cell, 0, step))
-    for slot, terminal in enumerate(
-        [t for t in (fg.origin_terminal, fg.dest_terminal) if t is not None][: rows.n_terminals]
-    ):
-        for step in range(topo.min_step, min(topo.min_step + 30, topo.max_step + 1)):
-            row_id = rows.row_of_term(slot, step)
-            assert prepared.row_cost(row_id) == view.row_cost(RowKey.term(terminal.id, step))
+    initial = dp_prepare.prepare_variants(fg, cfg, pricing.DualView({}, cfg), topo, rows)
+    assert initial.n_variants > 0
+    cell = cells[int(initial.cell[0])]
+    step = int(initial.start_step[0])
+    prices = _duals_for(fg, topo, rng)
+    prices.update({RowKey.cell(cell, 0, step - 1): 1e16,
+                   RowKey.cell(cell, 0, step): 1.0,
+                   RowKey.cell(cell, 0, step + 1): -1e16})
+    view = pricing.DualView(prices, cfg)
+    context = dp_prepare.PricingPreparation(
+        fg, cfg, view, benefit=0.0, pi_f=0.0, model=DELAY_MODEL,
+        forbidden_rows=frozenset(),
+    )
+    expected = _reference_roots(fg, cfg, view, DELAY_MODEL, topo.air_hop_limit)
+    for _ in range(2):
+        variants = dp_prepare.prepare_variants(fg, cfg, view, topo, rows, preparation=context)
+        for i in range(variants.n_variants):
+            key = int(variants.departure_step[i]), int(variants.lane_idx[i])
+            paid = expected[key][3]
+            wanted = [(r.cell_coord, r.step, view.row_cost(r)) for r in sorted(paid)
+                      if r.kind == "cell" and r.level == 0 and r.cell_coord in cells]
+            paid_class = int(variants.paid_class[i])
+            start, stop = variants.paid_start[paid_class:paid_class + 2]
+            actual = [(cells[int(variants.paid_cell[j])], int(variants.paid_step[j]),
+                       float(variants.paid_value[j])) for j in range(start, stop)]
+            assert actual == wanted
+        assert 1.0 in variants.paid_value
 
 
 def test_prepared_duals_carry_the_negative_credit_shortcut():
@@ -574,8 +584,8 @@ def test_unpriced_resources_report_zero_not_a_missing_series():
     rows = prepare_rows(fg, cfg, topo)
     prepared = dp_prepare.prepare_duals(pricing.DualView({}, cfg), fg, topo, rows)
     assert prepared.visit_cost(0, topo.min_step) == 0.0
-    assert prepared.row_cost(rows.row_of_cell(0, topo.min_step)) == 0.0
-    assert prepared.row_cost(-1) == 0.0
+    assert prepared.visit_cost(-1, topo.min_step) == 0.0
+    assert prepared.visit_cost(topo.n_cells, topo.min_step) == 0.0
 
 
 # --------------------------------------------------------------------- variants
@@ -742,39 +752,6 @@ def test_cutoff_prefilters_departures_without_dropping_a_winner():
         assert float(filtered.score[i]) == lookup[key]
     # And the best root survived -- a prefilter that drops the winner is the failure mode.
     assert max(kept) >= 0 and float(max(filtered.score)) == best
-
-
-# -------------------------------------------------------------------- workspace
-
-
-def test_workspace_grows_geometrically_and_reuses_its_arena():
-    """Growth is a power-of-two ladder, and a big-enough buffer is never reallocated."""
-
-    ws = PricingWorkspace()
-    ws.ensure(1000, 10)
-    first = ws.stamp
-    assert ws.n_rows_capacity >= 1000
-    ws.ensure(900, 5)
-    assert ws.stamp is first, "a sufficient buffer must be kept, not re-allocated"
-
-    ws.ensure(ws.n_rows_capacity + 1, 10)
-    assert ws.stamp is not first
-    assert ws.n_rows_capacity & (ws.n_rows_capacity - 1) == 0, "ladder must stay a power of two"
-
-
-def test_workspace_generation_stamp_never_reads_stale():
-    """A regrown buffer restarts stamping, or fresh zeros would read as 'already seen'."""
-
-    ws = PricingWorkspace()
-    ws.ensure(2048, 16)
-    for _ in range(5):
-        ws.next_generation()
-    generation = ws.stamp_gen
-    ws.stamp[3] = generation                      # pretend row 3 was visited
-    ws.ensure(ws.n_rows_capacity + 1, 16)         # regrow
-    assert ws.stamp_gen == 0
-    assert ws.next_generation() == 1
-    assert int(ws.stamp[3]) == 0, "regrown arena must not carry a live stamp"
 
 
 # ------------------------------------------------------- the completion gate, split lazily
@@ -1016,10 +993,11 @@ class _ExplicitAirModel(CostModel):
 
 
 @pytest.mark.parametrize("shape", sorted(GRAPHS))
+@pytest.mark.parametrize("retain_root_claims", [False, True])
 @pytest.mark.parametrize("preparer", [dp_prepare.PricingPreparation, GPUPreparation])
 @pytest.mark.parametrize("force_fold_fallback", [False, True])
 def test_pricing_preparation_current_subproblem_scope_and_prices(
-    shape, preparer, force_fold_fallback, monkeypatch,
+    shape, preparer, force_fold_fallback, monkeypatch, retain_root_claims,
 ):
     """A new invocation must price current duals, forbidden rows and objective weights."""
     if force_fold_fallback:
@@ -1069,7 +1047,8 @@ def test_pricing_preparation_current_subproblem_scope_and_prices(
         (views[0], frozenset(), model),
     ):
         current = preparer(
-            fg, cfg, view, benefit=1000.0, pi_f=0.0, model=objective, forbidden_rows=exclusions)
+            fg, cfg, view, benefit=1000.0, pi_f=0.0, model=objective,
+            forbidden_rows=exclusions, retain_root_claims=retain_root_claims)
         _assert_prepared_exact(current.duals, dp_prepare.prepare_duals(view, fg, topology, rows))
         _assert_prepared_exact(current.forbidden, prepare_forbidden(exclusions, fg, rows, topology))
         for _ in range(2):
@@ -1081,6 +1060,22 @@ def test_pricing_preparation_current_subproblem_scope_and_prices(
                 fg, cfg, view, topology, rows,
                 envelopes=dp_prepare.CompletionEnvelopes(fg, cfg, view, **kwargs), **kwargs)
             _assert_prepared_exact(actual, expected)
+            for index in range(actual.n_variants):
+                departure = int(actual.departure_step[index])
+                lane = int(actual.lane_idx[index])
+                lane = None if lane < 0 else lane
+                cell_index = int(actual.cell[index])
+                cell = (int(topology.cell_q[cell_index]), int(topology.cell_r[cell_index]))
+                endpoint = pricing._endpoint_claims(
+                    fg, cfg, origin=True, step=departure, timing_steps=0,
+                )
+                visit = pricing._visit_claims(cell, 0, int(actual.start_step[index]), view.offsets)
+                claims = current.root_claims(
+                    departure, lane, endpoint, cell, int(actual.start_step[index]),
+                )
+                assert claims == endpoint | visit
+                assert claims.isdisjoint(exclusions)
+                assert view.claim_cost(claims) == actual.start_dual_cost[index]
             for departure, lane in zip(actual.departure_step[:3], actual.lane_idx[:3], strict=True):
                 departure, lane = int(departure), None if lane < 0 else int(lane)
                 shared = current.envelopes(None, None)

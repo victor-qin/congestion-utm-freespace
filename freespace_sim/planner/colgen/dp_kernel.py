@@ -16,11 +16,8 @@ What has to be reproduced exactly, and why each is here:
     ``math.fsum`` is exactly rounded and order-independent; a running ``+=`` is neither.
     The reference sums duals with it in the arc loop (pricing.py:1606), so an ulp of drift
     moves a label score across ``_SCORE_EPS`` and hands dominance to the other label.
-``_range_sum`` / ``_visit_cost`` / ``_row_cost``
-    The three dual queries, mirroring :class:`~.dp_prepare.PreparedDuals` term for term.
-    ``visit_cost`` is a *subtraction of two prefix sums* and ``row_cost`` is a *stored
-    value*: deriving the second from the first is the one shortcut that is not available,
-    since ``(a + v) - a != v``.
+``_range_sum`` / ``_visit_cost``
+    The dual-window queries, mirroring :class:`~.dp_prepare.PreparedDuals` term for term.
 ``_path_cmp_equal_depth`` / ``_path_cmp`` / ``_tie_lt`` / ``_prefer``
     The reference's dominance rule compares scores within ``_SCORE_EPS`` and breaks ties on
     ``(hops, departure_step, lane, path)`` -- the whole path, lexicographically from its
@@ -46,6 +43,8 @@ contract).
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Callable
+
 import numpy as np
 from numba import njit
 
@@ -55,6 +54,13 @@ from ..route_numeric import (
     _fsum_add as _fsum_add,
     _fsum_finalize as _fsum_finalize,
 )
+
+if TYPE_CHECKING:
+    from .dp_prepare import (
+        CompletionEnvelopes, PreparedDuals, PreparedForbidden, PreparedRows,
+        PreparedTopology, PreparedVariants,
+    )
+    from .translate import Column
 
 # Must match `pricing._SCORE_EPS` / `pricing._RECOMPUTE_EPS` exactly.  These are not
 # tolerances chosen here: they are the bands the reference's dominance and certification
@@ -255,40 +261,6 @@ def _visit_cost(
     )
 
 
-@njit(cache=True, nogil=True)
-def _row_cost(row_id, row_value, row):
-    """Exact stored price of one row id, or zero when the row carries no dual.
-
-    Binary search over the sorted ids rather than a dense lookup: the row space is
-    ``n_cells * n_steps`` -- ~5M on a density flight, 40 MB densely, per flight -- while the
-    priced rows are a few thousand.  ``[[colgen-density-memory-ceiling]]``.
-
-    Parameters
-    ------------
-    - row_id (np.ndarray): sorted dense row ids that carry a dual.
-    - row_value (np.ndarray): the dual price for each id in ``row_id``.
-    - row (int): the dense row id to price; negative returns 0.
-
-    Return
-    --------
-    - output (float): the stored dual for ``row``, or ``0.0`` when it is negative or absent.
-    """
-
-    if row < 0:
-        return 0.0
-    lo = 0
-    hi = row_id.shape[0]
-    while lo < hi:
-        mid = (lo + hi) >> 1
-        if row_id[mid] < row:
-            lo = mid + 1
-        else:
-            hi = mid
-    if lo < row_id.shape[0] and row_id[lo] == row:
-        return row_value[lo]
-    return 0.0
-
-
 # ------------------------------------------------------------------- forbidden-row test
 
 
@@ -422,8 +394,9 @@ def _path_cmp_equal_depth(a, b, label_parent, label_cell):
 
 @njit(cache=True, nogil=True)
 def _tie_lt(
-    a, b, label_hops, label_departure, label_lane, label_parent, label_cell, scratch_a, scratch_b
-):
+    a: int, b: int, label_hops: np.ndarray, label_departure: np.ndarray,
+    label_lane: np.ndarray, label_parent: np.ndarray, label_cell: np.ndarray,
+) -> bool:
     """``_Label.tie_key(a) < _Label.tie_key(b)`` -- ``(hops, departure_step, lane, path)``.
 
     ``lane`` is already stored as the reference's ``-1 if origin_lane_idx is None`` form, so
@@ -438,8 +411,6 @@ def _tie_lt(
     - label_lane (np.ndarray): origin lane per label (``-1`` for a laneless start).
     - label_parent (np.ndarray): parent-pointer per label (for the path tie-break).
     - label_cell (np.ndarray): interned cell index per label.
-    - scratch_a (np.ndarray): scratch path buffer for ``a``.
-    - scratch_b (np.ndarray): scratch path buffer for ``b``.
 
     Return
     --------
@@ -458,17 +429,15 @@ def _tie_lt(
 
 @njit(cache=True, nogil=True)
 def _prefer(
-    new,
-    old,
-    label_score,
-    label_hops,
-    label_departure,
-    label_lane,
-    label_parent,
-    label_cell,
-    scratch_a,
-    scratch_b,
-):
+    new: int,
+    old: int,
+    label_score: np.ndarray,
+    label_hops: np.ndarray,
+    label_departure: np.ndarray,
+    label_lane: np.ndarray,
+    label_parent: np.ndarray,
+    label_cell: np.ndarray,
+) -> bool:
     """Whether ``new`` displaces ``old`` at the same dominance key -- ``pricing._prefer``.
 
     ``old < 0`` means the slot is empty.
@@ -489,8 +458,6 @@ def _prefer(
     - label_lane (np.ndarray): origin lane per label.
     - label_parent (np.ndarray): parent-pointer per label.
     - label_cell (np.ndarray): interned cell index per label.
-    - scratch_a (np.ndarray): scratch path buffer for ``new``.
-    - scratch_b (np.ndarray): scratch path buffer for ``old``.
 
     Return
     --------
@@ -512,8 +479,6 @@ def _prefer(
         label_lane,
         label_parent,
         label_cell,
-        scratch_a,
-        scratch_b,
     )
 
 
@@ -669,10 +634,11 @@ def _turn_ok(cell_q, cell_r, previous, current, following):
 
 @njit(cache=True, nogil=True)
 def _layer_lt(
-    a, b, depth,
-    label_score, label_cell, label_parent, label_hops, label_departure, label_lane,
-    recent_a, recent_b, scratch_a, scratch_b,
-):
+    a: int, b: int, depth: int,
+    label_cell: np.ndarray, label_parent: np.ndarray, label_hops: np.ndarray,
+    label_departure: np.ndarray, label_lane: np.ndarray,
+    recent_a: np.ndarray, recent_b: np.ndarray,
+) -> bool:
     """The reference's layer iteration order: ``(cell, recent, tie_key)``.
 
     ``sorted(layer.items(), key=lambda item: (item[0][0], item[0][1], item[1].tie_key))``
@@ -685,7 +651,6 @@ def _layer_lt(
     - a (int): the first label id.
     - b (int): the second label id.
     - depth (int): history depth for the ``recent`` comparison.
-    - label_score (np.ndarray): unused; accepted so the signature matches :func:`_sort_layer`.
     - label_cell (np.ndarray): interned cell index per label.
     - label_parent (np.ndarray): parent-pointer per label.
     - label_hops (np.ndarray): hop count per label.
@@ -693,8 +658,6 @@ def _layer_lt(
     - label_lane (np.ndarray): origin lane per label.
     - recent_a (np.ndarray): scratch recent buffer for ``a``.
     - recent_b (np.ndarray): scratch recent buffer for ``b``.
-    - scratch_a (np.ndarray): scratch path buffer for ``a``.
-    - scratch_b (np.ndarray): scratch path buffer for ``b``.
 
     Return
     --------
@@ -710,16 +673,16 @@ def _layer_lt(
         return order < 0
     return _tie_lt(
         a, b, label_hops, label_departure, label_lane, label_parent, label_cell,
-        scratch_a, scratch_b,
     )
 
 
 @njit(cache=True, nogil=True)
 def _sort_layer(
-    items, buffer, n, depth,
-    label_score, label_cell, label_parent, label_hops, label_departure, label_lane,
-    recent_a, recent_b, scratch_a, scratch_b,
-):
+    items: np.ndarray, buffer: np.ndarray, n: int, depth: int,
+    label_cell: np.ndarray, label_parent: np.ndarray, label_hops: np.ndarray,
+    label_departure: np.ndarray, label_lane: np.ndarray,
+    recent_a: np.ndarray, recent_b: np.ndarray,
+) -> int:
     """Bottom-up merge sort of a layer's label ids under :func:`_layer_lt`.
 
     Merge sort rather than the obvious insertion sort because a congested density layer
@@ -734,7 +697,6 @@ def _sort_layer(
     - buffer (np.ndarray): scratch buffer of at least ``n`` for the merge passes.
     - n (int): number of label ids in ``items``.
     - depth (int): history depth for the comparator.
-    - label_score (np.ndarray): forwarded to :func:`_layer_lt`, which does not read it.
     - label_cell (np.ndarray): interned cell index per label.
     - label_parent (np.ndarray): parent-pointer per label.
     - label_hops (np.ndarray): hop count per label.
@@ -742,8 +704,6 @@ def _sort_layer(
     - label_lane (np.ndarray): origin lane per label.
     - recent_a (np.ndarray): scratch recent buffer.
     - recent_b (np.ndarray): scratch recent buffer.
-    - scratch_a (np.ndarray): scratch path buffer.
-    - scratch_b (np.ndarray): scratch path buffer.
 
     Return
     --------
@@ -762,8 +722,8 @@ def _sort_layer(
             while left < mid and right < end:
                 if _layer_lt(
                     items[right], items[left], depth,
-                    label_score, label_cell, label_parent, label_hops, label_departure,
-                    label_lane, recent_a, recent_b, scratch_a, scratch_b,
+                    label_cell, label_parent, label_hops, label_departure,
+                    label_lane, recent_a, recent_b,
                 ):
                     buffer[out] = items[right]
                     right += 1
@@ -1293,7 +1253,7 @@ def _seed_layer(
     label_departure: np.ndarray, label_lane: np.ndarray, label_first_a: np.ndarray,
     label_first_b: np.ndarray,
     tbl_label: np.ndarray, tbl_hash: np.ndarray, log2cap: int, depth: int, recent_a: np.ndarray,
-    probe_recent: np.ndarray, scratch_a: np.ndarray, scratch_b: np.ndarray,
+    probe_recent: np.ndarray,
     touched: np.ndarray, touched_count: np.ndarray, table_id: int,
 ) -> int:
     """Insert every root whose start step is ``seed_step``; return the new label count.
@@ -1331,8 +1291,6 @@ def _seed_layer(
     - depth (int): history depth for state keys.
     - recent_a (np.ndarray): scratch recent buffer.
     - probe_recent (np.ndarray): scratch buffer for state-table probing.
-    - scratch_a (np.ndarray): scratch path buffer for ``_prefer``.
-    - scratch_b (np.ndarray): scratch path buffer for ``_prefer``.
     - touched (np.ndarray): occupied slots for this layer, with no duplicate entries.
     - touched_count (np.ndarray): occupied counts for the two persistent layer tables.
     - table_id (int): index of this table in ``touched_count``.
@@ -1382,7 +1340,7 @@ def _seed_layer(
             tbl_hash[slot] = key_hash
         elif _prefer(
             label, tbl_label[slot], label_score, label_hops, label_departure,
-            label_lane, label_parent, label_cell, scratch_a, scratch_b,
+            label_lane, label_parent, label_cell,
         ):
             tbl_label[slot] = label
     return n_labels
@@ -1426,7 +1384,7 @@ def _price_dag(
     # --- workspace: scratch
     layer_items: np.ndarray, layer_buffer: np.ndarray, recent_a: np.ndarray, recent_b: np.ndarray,
     probe_recent: np.ndarray,
-    scratch_a: np.ndarray, scratch_b: np.ndarray, partials: np.ndarray,
+    partials: np.ndarray,
     # --- workspace: candidates
     cand_label: np.ndarray, cand_lane: np.ndarray, cand_step: np.ndarray,
     # --- control
@@ -1570,8 +1528,6 @@ def _price_dag(
     - recent_a (np.ndarray): scratch recent buffer.
     - recent_b (np.ndarray): scratch recent buffer.
     - probe_recent (np.ndarray): scratch buffer for state-table probing.
-    - scratch_a (np.ndarray): scratch path buffer.
-    - scratch_b (np.ndarray): scratch path buffer.
     - partials (np.ndarray): scratch Shewchuk expansion buffer.
 
     Workspace -- candidates:
@@ -1629,7 +1585,7 @@ def _price_dag(
             n_labels, label_score, label_cell, label_parent, label_hops, label_variant,
             label_departure, label_lane, label_first_a, label_first_b,
             tbl_label_a, tbl_hash_a, log2cap, depth, recent_a, probe_recent,
-            scratch_a, scratch_b, touched_a, touched_count, 0,
+            touched_a, touched_count, 0,
         )
         if n_labels == -1:
             out_counts[2] = min_step - 1  # no layer was relaxed; the host cannot extrapolate
@@ -1684,7 +1640,7 @@ def _price_dag(
                 n_labels, label_score, label_cell, label_parent, label_hops, label_variant,
                 label_departure, label_lane, label_first_a, label_first_b,
                 nxt_label, nxt_hash, log2cap, depth, recent_a, probe_recent,
-                scratch_a, scratch_b, nxt_touched, touched_count, 1 - cur_id,
+                nxt_touched, touched_count, 1 - cur_id,
             )
             if n_labels == -1:
                 out_counts[1] = n_cand
@@ -1703,8 +1659,8 @@ def _price_dag(
             if m > 1:
                 _sort_layer(
                     layer_items, layer_buffer, m, depth,
-                    label_score, label_cell, label_parent, label_hops, label_departure,
-                    label_lane, recent_a, recent_b, scratch_a, scratch_b,
+                    label_cell, label_parent, label_hops, label_departure,
+                    label_lane, recent_a, recent_b,
                 )
             idx_start = 0
         else:
@@ -1903,7 +1859,7 @@ def _price_dag(
                         nxt_hash[slot] = key_hash
                     elif _prefer(
                         nxt, nxt_label[slot], label_score, label_hops, label_departure,
-                        label_lane, label_parent, label_cell, scratch_a, scratch_b,
+                        label_lane, label_parent, label_cell,
                     ):
                         nxt_label[slot] = nxt
 
@@ -2656,7 +2612,10 @@ class DagResult:
         return self.status == STATUS_OK
 
 
-def _root_buckets(variants, topology, rows_unused=None):
+def _root_buckets(
+    variants: PreparedVariants,
+    topology: PreparedTopology,
+) -> tuple[np.ndarray, np.ndarray]:
     """Order root variants by start step, preserving the reference's insertion order.
 
     Within one start step the order must stay ``(departure_step, lane)`` ascending, which is
@@ -2668,7 +2627,6 @@ def _root_buckets(variants, topology, rows_unused=None):
     ------------
     - variants (PreparedVariants): the root variants; their ``start_step`` drives the bucketing.
     - topology (PreparedTopology): supplies ``min_step`` / ``max_step`` for the bucket span.
-    - rows_unused (optional): unused; kept for call-signature compatibility (defaults to ``None``).
 
     Return
     --------
@@ -2826,24 +2784,27 @@ def estimate_label_capacity(topology, variants) -> int:
 
 
 def price_dag(
-    topology,
-    rows,
-    duals,
-    variants,
-    forbidden,
+    topology: PreparedTopology,
+    rows: PreparedRows,
+    duals: PreparedDuals,
+    variants: PreparedVariants,
+    forbidden: PreparedForbidden,
     *,
     air_weight: float,
     dt_s: float,
     benefit: float = 0.0,
     pi_f: float = 0.0,
-    envelopes=None,
-    certify=None,
+    envelopes: CompletionEnvelopes | None = None,
+    certify: Callable[
+        [tuple[float, Column] | None, int, int | None, int | None, int, tuple[tuple[int, int], ...]],
+        tuple[float, Column] | None,
+    ] | None = None,
     label_capacity: int | None = None,
     log2cap: int = INITIAL_LOG2CAP,
     candidate_capacity: int = 1 << 12,
-    cancel=None,
+    cancel: np.ndarray | None = None,
     max_attempts: int = 12,
-):
+) -> DagResult:
     """Run :func:`_price_dag` to completion, servicing its pauses and its budgets.
 
     Two loops, and they are not interchangeable.  The **inner** one services pauses: the
@@ -2917,7 +2878,6 @@ def price_dag(
     cutoff = np.zeros(1, dtype=np.float64)
     inc_state = np.zeros(5, dtype=np.int64)
     depth = max(1, topology.state_history_depth)
-    hop_scratch = max(2, topology.air_hop_limit + 2)
     air_dt_s = air_weight * dt_s
     n_variants = variants.n_variants
     sink_probe = 1 if certify is not None else 0
@@ -3040,8 +3000,6 @@ def price_dag(
         recent_a = np.zeros(depth, np.int32)
         recent_b = np.zeros(depth, np.int32)
         probe_recent = np.zeros(depth, np.int32)
-        scratch_a = np.zeros(hop_scratch, np.int32)
-        scratch_b = np.zeros(hop_scratch, np.int32)
         partials = np.zeros(FSUM_MAX_PARTIALS, np.float64)
 
         def _drain():
@@ -3106,7 +3064,7 @@ def price_dag(
                 tbl_label_a, tbl_hash_a, tbl_label_b, tbl_hash_b, log2cap,
                 touched_a, touched_b, touched_count,
                 layer_items, layer_buffer, recent_a, recent_b, probe_recent,
-                scratch_a, scratch_b, partials,
+                partials,
                 cand_label, cand_lane, cand_step,
                 cancel, out_counts, resume, out_sink,
             )
@@ -3401,7 +3359,6 @@ def warm_kernel() -> bool:
         0,
         0,
     )
-    _row_cost(np.zeros(1, np.int64), np.zeros(1, np.float64), 0)
     _row_forbidden(np.zeros(1, np.uint64), 0)
     scratch_a = np.zeros(4, np.int32)
     scratch_b = np.zeros(4, np.int32)
@@ -3418,8 +3375,6 @@ def warm_kernel() -> bool:
         zeros_i,
         parent,
         cell,
-        scratch_a,
-        scratch_b,
     )
     recent_a = np.zeros(2, np.int32)
     recent_b = np.zeros(2, np.int32)
@@ -3431,8 +3386,8 @@ def warm_kernel() -> bool:
     items = np.zeros(1, np.int32)
     _sort_layer(
         items, np.zeros(1, np.int32), 1, 2,
-        np.zeros(1, np.float64), cell, parent, zeros_i, zeros_i, zeros_i,
-        recent_a, recent_b, scratch_a, scratch_b,
+        cell, parent, zeros_i, zeros_i, zeros_i,
+        recent_a, recent_b,
     )
     _state_find(
         np.full(2, -1, np.int32), np.zeros(2, np.uint64), 1, key_hash, 2,

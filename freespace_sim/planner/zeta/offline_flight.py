@@ -103,17 +103,36 @@ def _read_record(directory: Path, record: dict, name: str) -> object:
     return pickle.loads(raw)
 
 
-@lru_cache(maxsize=4)
-def _manifest(directory: Path) -> dict:
-    """Open a completely published generation produced by this build."""
-    data = json.loads((directory / "manifest.json").read_bytes())
-    if (
-        data["schema"] != 1
-        or data["source_signature"] != source_signature()
-        or not isinstance(data["flights"], dict)
-    ):
+@lru_cache(maxsize=8)
+def _read_manifest(path: Path, identity: tuple[int, int, int]) -> dict:
+    """Read once per published file, including when a cache root is updated atomically."""
+    data = json.loads(path.read_bytes())
+    if data["schema"] not in (1, 2) or data["source_signature"] != source_signature():
         raise ValueError("incompatible offline cache")
+    indexes = ("flights",) if data["schema"] == 1 else ("distance", "arrival")
+    if any(not isinstance(data[name], dict) for name in indexes):
+        raise ValueError("invalid offline cache index")
     return data
+
+
+def _manifest(directory: Path) -> dict:
+    """Cache a parsed manifest only while the same publication is still in place."""
+    path = directory / "manifest.json"
+    stat = path.stat()
+    return _read_manifest(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size))
+
+
+_CACHE_ERRORS = (OSError, TypeError, ValueError, KeyError, EOFError, pickle.UnpicklingError)
+
+
+def _read_distances(graph: ZetaGraph, directory: Path, record: dict, key: str) -> dict:
+    """Check the stored distances cover every goal before exposing them to the search."""
+    tables = _read_record(directory, record, f"{key}.distance.pkl")
+    if not isinstance(tables, dict) or not all(
+        isinstance(tables.get(goal), dict) for _, goal in graph.destinations
+    ):
+        raise ValueError("missing offline distance table")
+    return tables
 
 
 def load_arrival(graph: ZetaGraph, deadline: float | None = None) -> None:
@@ -122,15 +141,67 @@ def load_arrival(graph: ZetaGraph, deadline: float | None = None) -> None:
 
     if deadline is not None and time.perf_counter() >= deadline:
         return
-    directory, record, name = graph._offline_arrival_record
+    pending = getattr(graph, "_offline_arrival_record", None)
+    if pending is None:
+        return
+    directory, record, name = pending
     try:
         template = _read_record(directory, record, name)
         if isinstance(template, ArrivalTemplate):
             bind_template(graph, template, deadline=deadline)
-    except (OSError, TypeError, ValueError, KeyError, EOFError, pickle.UnpicklingError):
+    except _CACHE_ERRORS:
         pass
     if deadline is None or time.perf_counter() < deadline:
-        del graph._offline_arrival_record
+        graph.__dict__.pop("_offline_arrival_record", None)
+
+
+def _attach_view(graph: ZetaGraph, directory: Path, manifest: dict, deadline: float | None) -> None:
+    """Attach independently keyed records from the prepared cohort.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): resolved geometry and the options enabled for this search.
+    - directory (Path): directory containing the selected view's manifest.
+    - manifest (dict): verified index of directed legs, distances, and landing templates.
+    - deadline (float | None): absolute pricing cutoff, including reads.
+
+    Return
+    --------
+    - output (None): install available records independently on this graph.
+    """
+    from .offline_keys import UnsupportedArrivalKey, arrival_key, distance_key
+    from .offline_legs import attach_legs
+
+    records_dir = directory / manifest["records_dir"]
+    if manifest["legs"] is not None:
+        try:
+            attach_legs(graph, directory / manifest["legs"])
+        except _CACHE_ERRORS:
+            pass
+    if deadline is not None and time.perf_counter() >= deadline:
+        return
+    if graph.options.hub_distance:
+        key = distance_key(graph)
+        if record := manifest["distance"].get(key):
+            try:
+                tables = _read_distances(graph, records_dir, record, key)
+                if deadline is None or time.perf_counter() < deadline:
+                    graph._hub_distance_tables = tables
+            except _CACHE_ERRORS:
+                pass
+    if "arrival" in graph.options.requested_bounds:
+        if deadline is not None and time.perf_counter() >= deadline:
+            return
+        try:
+            key = arrival_key(graph)
+        except UnsupportedArrivalKey:
+            return  # An opaque terminal identity can only be resolved on the live graph.
+        if key in manifest["arrival"]:
+            record = manifest["arrival"][key]
+            if record is None:
+                graph._offline_arrival_unsupported = True
+            else:
+                graph._offline_arrival_record = records_dir, record, f"{key}.arrival.pkl"
 
 
 def attach_flight(graph: ZetaGraph, directory: Path, *, deadline: float | None = None) -> None:
@@ -156,23 +227,24 @@ def attach_flight(graph: ZetaGraph, directory: Path, *, deadline: float | None =
         return
     try:
         manifest = _manifest(directory)
+        if manifest["schema"] == 2:
+            _attach_view(graph, directory, manifest, deadline)
+            if deadline is None or time.perf_counter() < deadline:
+                graph._offline_checked = directory
+            return
         key = graph_signature(graph)
         records = manifest["flights"].get(key)
         if records is not None:
             if deadline is not None and time.perf_counter() >= deadline:
                 return
             if graph.options.hub_distance:
-                tables = _read_record(directory, records["distance"], f"{key}.distance.pkl")
-                if not isinstance(tables, dict) or not all(
-                    isinstance(tables.get(goal), dict) for _, goal in graph.destinations
-                ):
-                    raise ValueError("missing offline distance table")
+                tables = _read_distances(graph, directory, records["distance"], key)
                 if deadline is not None and time.perf_counter() >= deadline:
                     return
                 graph._hub_distance_tables = tables
             if "arrival" in graph.options.requested_bounds and records["arrival"]:
                 graph._offline_arrival_record = directory, records["arrival"], f"{key}.arrival.pkl"
             attach_legs(graph, directory)
-    except (OSError, TypeError, ValueError, KeyError, EOFError, pickle.UnpicklingError):
-        pass  # Optional data may be missing, corrupt, or from a different simulator build.
+    except _CACHE_ERRORS:
+        return  # A later call can see a newly published generation.
     graph._offline_checked = directory

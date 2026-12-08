@@ -289,11 +289,23 @@ The default `arrival_pruning=off` retains the existing behavior of
 
 ### Prepare and reuse geometry
 
-Use the same captured demand, count and graph settings for preparation and
-pricing. A preparation builds the union of directed leg shapes and reservation
-footprints, a distance table for each goal, and an unpriced arrival template for
-each eligible spatial graph. The builder selects the cohort in FCFS order before
-zeroing its request clocks. It publishes the completed directory atomically.
+The FAA cohort runner checks the persistent cache before starting a Zeta solve.
+It prepares missing records for enabled features and pins the resulting
+selection of records for the run. The default store is
+`$XDG_CACHE_HOME/congestion-utm/zeta`, or `~/.cache/congestion-utm/zeta`.
+Set `offline_cache_dir` to share a particular store between runs.
+
+| Data | What identifies a record | When it is used |
+|---|---|---|
+| Directed cruise leg and footprint | Source and target hex, grid dimensions, cruise altitude, altitude bands, box dimensions and nominal speed | Constructing or checking an edge during seeding and pricing |
+| Reverse-Dijkstra distances | Allowed cells, directed offsets, pitch and destination hexes | Looking up shortest remaining metres when ranking a partial route |
+| Unpriced landing template | Spatial graph, endpoint geometry and destination row identities, route length budget, speed range, time grid and landing dwell | Binding the actual departure window and pricing its possible landing periods |
+
+A later departure or a different demand seed can reuse all three when these
+inputs match. A wider permitted speed range can rebuild just the landing
+template. A new cohort can reuse individual directed legs from earlier flights.
+Records are versioned by simulator source and numerical runtime. The store must
+be trusted because the flight records use Python pickle.
 
 ```sh
 uv run python -m experiments.prepare_offline_flights \
@@ -308,16 +320,19 @@ uv run python -m experiments.colgen_full_cohort \
   --zeta-option offline_cache_dir=results/zeta-cache-100
 ```
 
-Both commands support the same `--options-file`, `--param` and `--zeta-option`
-overrides. Omit `offline_cache_dir` to build data on demand. A worker opens
-files at pricing time, checks the source, numerical runtime and graph identity,
-and prices against the current duals. It binds the actual departure window and
-computes its clock-error allowance for each flight. When a period shift cannot
-reproduce exact boundary decisions, it builds absolute landing windows.
-Path roles, walls, time feasibility and reservations are checked during pricing.
-Missing and incompatible records use the ordinary builders. Use a trusted local
-directory created by the preparation command, since flight records use Python
-pickle. Rebuild into a fresh directory after code or geometry changes.
+The standalone preparation command can prewarm all three kinds in advance.
+Both commands accept the same parameter and geometry overrides. For an on-demand
+control, use `--no-offline-precompute` without specifying a cache directory.
+With an explicit directory, that flag reads the supplied cache as-is.
+
+`offline_prepare_s` measures the entire offline check and fill, including
+any wait for another writer. `offline_cache` reports hits and misses per
+kind. Both `solve_s` and pricing wall time start after this phase. The
+full solve includes worker startup, loading records, live route checks, binding
+the actual clock and applying current LP prices. When shifting a landing
+template would change a numerical boundary, the worker computes that window
+on the actual clock. `entry_to_audit_s` records elapsed time from entry to
+completion of the external schedule audit, including offline preparation.
 
 In the December 8 fixed-price study with 12 fresh workers per observation,
 on-demand and prepared storage agreed on routes, claims, bounds and search work

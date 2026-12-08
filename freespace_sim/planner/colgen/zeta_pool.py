@@ -19,6 +19,7 @@ import multiprocessing as mp
 import multiprocessing.connection as mp_connection
 import os
 import pickle
+from pathlib import Path
 import resource
 import sys
 import time
@@ -97,6 +98,9 @@ def build_seed_columns(
         raise ValueError("deadline must be finite")
     if deadline is not None and time.perf_counter() >= deadline:
         return ZetaSeedResult((), None, False, "deadline")
+    if graph.options.offline_cache_dir:
+        from ..zeta.offline_flight import attach_flight
+        attach_flight(graph, Path(graph.options.offline_cache_dir), deadline=deadline)
     candidates = list(supplied)
     supplied_count = len(candidates)
     supplied_graph = graph

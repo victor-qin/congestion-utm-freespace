@@ -69,7 +69,8 @@ class ZetaOptions:
       prices only to prune and certify the compact best-first search, preserving its
       distance order. Lazy activates after arrival_pruning_after expansions.
     - arrival_pruning_after (int): expansion threshold for in-place lazy activation.
-    - offline_cache_dir (str | None): trusted, immutable directory of prepared geometry.
+    - offline_cache_dir (str | None): trusted prepared geometry directory. The FAA cohort
+      entry resolves a persistent store to the prepared records for the current run.
     - merge_shorter_histories (bool): retain guarded equal-price prefixes no longer
       in either accumulated length, with the same whole-route numerical allowance.
     - traversal (str): ``best_first`` (default, recommended for column-generation pricing)

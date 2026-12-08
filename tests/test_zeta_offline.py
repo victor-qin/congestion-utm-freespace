@@ -13,10 +13,11 @@ from experiments.colgen_full_cohort import json_safe
 from experiments.prepare_offline_flights import prepare
 from freespace_sim.planner.colgen.network import RowIndex, build_flight_graph
 from freespace_sim.planner.colgen.zeta import ZetaGraph, ZetaOptions, price_zeta
-from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool
+from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool, build_seed_columns
 from freespace_sim.planner.zeta.geometry import volume_spatial_cells
 from freespace_sim.planner.zeta.hub_distance import HubDistanceBound, UNITS, reverse_distances
-from freespace_sim.planner.zeta.offline_flight import attach_flight, graph_signature
+from freespace_sim.planner.zeta.offline_flight import attach_flight
+from freespace_sim.planner.zeta.offline_keys import arrival_key, distance_key
 from freespace_sim.planner.zeta.offline_legs import LegBuilder, attach_legs
 from freespace_sim.types import FlightRequest, Terminal
 from .test_zeta_search import _cfg, _graph, _point, _without_anyangle_cache_metrics
@@ -27,11 +28,21 @@ def test_prepare_worker_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(os, "cpu_count", lambda: 8)
     source, output = tmp_path / "input.json", tmp_path / "cache"
     capture = dict(
-        config=_cfg(), requests=[], static_terminals=[], params={"n_pricing_workers": 44}
+        config=_cfg(max_detour_factor=math.inf),
+        requests=[],
+        static_terminals=[],
+        params={"n_pricing_workers": 44},
     )
     source.write_text(json.dumps(json_safe(capture)))
     prepare(source, output, None, workers=4, param_overrides={}, zeta_overrides={})
-    assert json.loads((output / "manifest.json").read_text())["workers"] == 4
+    manifest_path = output / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    assert manifest["workers"] == 4 and manifest["schema"] == 2
+    # Prewarming an older archive can add independently versioned records alongside it.
+    old_manifest = b'{"schema":1,"flights":{},"source_signature":"previous"}'
+    manifest_path.write_bytes(old_manifest)
+    prepare(source, output, None, workers=1, param_overrides={}, zeta_overrides={})
+    assert manifest_path.read_bytes() == old_manifest
     with pytest.raises(ValueError, match="n_pricing_workers=44 exceeds 32"):
         prepare(
             source,
@@ -178,13 +189,23 @@ def test_offline_pricing_reprices_and_falls_back(tmp_path: Path, monkeypatch) ->
     fg = build_flight_graph(request, cfg, (), params)
     graph = ZetaGraph(fg, cfg, RowIndex(), replace(opts, offline_cache_dir=str(directory)))
     control = ZetaGraph(fg, cfg, RowIndex(), opts)
-    key = graph_signature(graph)
-    index = json.loads((directory / "manifest.json").read_bytes())["flights"]
-    assert key in index
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    key = distance_key(graph)
+    assert key in manifest["distance"] and arrival_key(graph) in manifest["arrival"]
     different = ZetaGraph(fg, cfg, RowIndex(), replace(opts, forward_cruise=True))
     attach_flight(different, directory)
-    assert graph_signature(different) != key and not hasattr(different, "_offline_leg_reader")
-    rows = sorted(control.seed_columns(params)[0].claims)
+    assert distance_key(different) != key and different._offline_leg_reader
+    assert not hasattr(different, "_hub_distance_tables")
+    assert not hasattr(different, "_offline_arrival_record")
+    expected_seeds = build_seed_columns(control, params)
+    with monkeypatch.context() as cached:
+
+        def unexpected_leg(*args):
+            pytest.fail("seed construction rebuilt an offline directed leg")
+
+        cached.setattr("freespace_sim.planner.zeta.leg_cache.get_leg", unexpected_leg)
+        assert build_seed_columns(graph, params) == expected_seeds
+    rows = sorted(expected_seeds.columns[0].claims)
     fid = request.flight_id
     with ZetaPricingPool({fid: graph}, params) as pool:
         for weight in (1.25, 0.25):
@@ -211,8 +232,10 @@ def test_offline_pricing_reprices_and_falls_back(tmp_path: Path, monkeypatch) ->
                     expected
                 )
 
-    (directory / index[key]["distance"]["file"]).write_bytes(b"truncated")
+    (directory / manifest["records_dir"] / manifest["distance"][key]["file"]).write_bytes(
+        b"truncated"
+    )
     broken = ZetaGraph(fg, cfg, RowIndex(), graph.options)
     actual = price_zeta(broken, prices, 0.0, params)
-    assert not hasattr(broken, "_offline_leg_reader")
+    assert broken._offline_leg_reader and broken._arrival_bound_geometry
     assert _without_anyangle_cache_metrics(actual) == _without_anyangle_cache_metrics(expected)

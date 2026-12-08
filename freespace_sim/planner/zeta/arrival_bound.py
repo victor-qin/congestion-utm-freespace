@@ -391,6 +391,8 @@ def _finish_geometry(
 
 def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeometry | None:
     """Cache the completed unpriced table on this clock-bound flight graph."""
+    if getattr(graph, "_offline_arrival_unsupported", False):
+        return None
     cached = getattr(graph, "_arrival_bound_geometry", None)
     if cached is not None:
         return cached

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing
 from functools import lru_cache
+import hashlib
 import json
 import multiprocessing
 from pathlib import Path
@@ -12,8 +14,10 @@ import shutil
 import sqlite3
 from struct import Struct, error as StructError
 import tempfile
+from threading import Lock
 import time
 from typing import TYPE_CHECKING
+from uuid import uuid4
 from zlib import crc32
 
 from ...config import SimConfig
@@ -37,13 +41,13 @@ _SHARDS = 24
 def _identity(cfg: SimConfig, altitude: float) -> list:
     """Identify the lattice, cruise band, box geometry and spatial row conversion."""
     return [
-        cfg.dt_s,
-        cfg.nominal_speed_mps,
-        cfg.corridor_segment_len_m,
-        cfg.corridor_width_m,
-        cfg.corridor_height_m,
-        list(cfg.flight_levels_m),
-        altitude,
+        float(cfg.dt_s),
+        float(cfg.nominal_speed_mps),
+        float(cfg.corridor_segment_len_m),
+        float(cfg.corridor_width_m),
+        float(cfg.corridor_height_m),
+        list(map(float, cfg.flight_levels_m)),
+        float(altitude),
     ]
 
 
@@ -74,10 +78,19 @@ def _encode(parts: tuple[LegPart, ...], cfg: SimConfig, key_crc: int) -> bytes:
     return _CHECKSUM.pack(crc32(raw, key_crc)) + raw
 
 
+def _intact(raw: bytes, key_crc: int) -> bool:
+    """Check that the nonempty record still belongs to this grid and physical direction."""
+    return (
+        isinstance(raw, bytes)
+        and len(raw) >= _CHECKSUM.size + _PART.size
+        and _CHECKSUM.unpack_from(raw)[0] == crc32(memoryview(raw)[_CHECKSUM.size :], key_crc)
+    )
+
+
 def _decode(raw: bytes, key_crc: int) -> Payload:
     """Restore leg fields and the exact ordered sequence of capacity cell keys."""
     parts, footprints = [], []
-    if _CHECKSUM.unpack_from(raw)[0] != crc32(memoryview(raw)[_CHECKSUM.size :], key_crc):
+    if not _intact(raw, key_crc):
         raise ValueError("corrupt offline leg")
     offset = _CHECKSUM.size
     while offset < len(raw):
@@ -102,9 +115,48 @@ def _decode(raw: bytes, key_crc: int) -> Payload:
     return tuple(parts), tuple(footprints)
 
 
+def _missing_sources(
+    previous: Path, sources: list[tuple[int, int, int]], offsets: list[Cell], grid_crc: int
+) -> list[tuple[int, int, int]]:
+    """Find the requested edges absent from the previous immutable shard.
+
+    Parameters
+    ------------
+    - previous (Path): published SQLite shard for the same grid and altitude.
+    - sources (list): axial sources and requested direction masks for this build.
+    - offsets (list): physical offsets in this build's mask order.
+    - grid_crc (int): checksum seed for the exact spatial settings.
+
+    Return
+    --------
+    - output (list): sources with at least one missing or damaged requested edge.
+    """
+    bits = {direction: 1 << i for i, direction in enumerate(offsets)}
+    missing = []
+    with closing(sqlite3.connect(previous.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        for q, r, mask in sources:
+            for dq, dr, raw in db.execute("SELECT dq,dr,data FROM edges WHERE q=? AND r=?", (q, r)):
+                bit = bits.get((dq, dr), 0)
+                if mask & bit and _intact(raw, crc32(_DIRECTED_LEG.pack(q, r, dq, dr), grid_crc)):
+                    mask ^= bit
+            if mask:
+                missing.append((q, r, mask))
+    return missing
+
+
 def _build_shard(job: tuple) -> dict[str, int]:
-    """Construct an independent SQLite shard using the simulator's exact geometry."""
-    directory, number, sources, offsets, cfg, altitude = job
+    """Build a standalone shard or extend a private copy of a published shared shard.
+
+    Parameters
+    ------------
+    - job (tuple): staging directory, shard number, source masks, physical offsets,
+      simulator configuration, cruise altitude and optional shared directory.
+
+    Return
+    --------
+    - output (dict): intact edges reused, new edges and subparts built, staged file size.
+    """
+    directory, number, sources, offsets, cfg, altitude, shared = job
     radius = hexgrid.circumradius(cfg)
     grid_crc = crc32(json.dumps(_identity(cfg, altitude)).encode())
 
@@ -115,16 +167,46 @@ def _build_shard(job: tuple) -> dict[str, int]:
         return float(x), float(y), altitude
 
     path = Path(directory) / f"edges-{number:02}.sqlite"
-    db = sqlite3.connect(path)
     counts = Counter()
+    if shared is not None and (previous := shared / path.name).exists():
+        try:
+            missing = _missing_sources(previous, sources, offsets, grid_crc)
+        except sqlite3.DatabaseError as error:
+            if (
+                getattr(error, "sqlite_errorcode", None)
+                not in (
+                    sqlite3.SQLITE_CORRUPT,
+                    sqlite3.SQLITE_NOTADB,
+                )
+                and str(error) != "no such table: edges"
+            ):
+                raise
+            # Rebuild the requested records in staging. Existing readers keep their old inode.
+        else:
+            counts["hits"] = sum(mask.bit_count() for _, _, mask in sources) - sum(
+                mask.bit_count() for _, _, mask in missing
+            )
+            if not missing:
+                return dict(counts)
+            shutil.copyfile(previous, path)
+            sources = missing
+    db = sqlite3.connect(path)
     try:
         # The entire staging directory is unpublished until every shard finishes.
         db.execute("PRAGMA journal_mode=OFF")
         db.execute("PRAGMA synchronous=OFF")
-        db.execute(
-            "CREATE TABLE edges(q INTEGER,r INTEGER,dir INTEGER,data BLOB,"
-            "PRIMARY KEY(q,r,dir)) WITHOUT ROWID"
-        )
+        if shared is None:
+            db.execute(
+                "CREATE TABLE edges(q INTEGER,r INTEGER,dir INTEGER,data BLOB,"
+                "PRIMARY KEY(q,r,dir)) WITHOUT ROWID"
+            )
+            insert = "INSERT INTO edges VALUES (?,?,?,?)"
+        else:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS edges(q INTEGER,r INTEGER,dq INTEGER,dr INTEGER,"
+                "data BLOB,PRIMARY KEY(q,r,dq,dr)) WITHOUT ROWID"
+            )
+            insert = "INSERT OR REPLACE INTO edges VALUES (?,?,?,?,?)"
         for q, r, mask in sorted(sources):
             rows = []
             while mask:
@@ -134,10 +216,11 @@ def _build_shard(job: tuple) -> dict[str, int]:
                 dq, dr = offsets[idx]
                 parts = get_leg(point(q, r), point(q + dq, r + dr), cfg)
                 key_crc = crc32(_DIRECTED_LEG.pack(q, r, dq, dr), grid_crc)
-                rows.append((q, r, idx, _encode(parts, cfg, key_crc)))
+                key = (q, r, idx) if shared is None else (q, r, dq, dr)
+                rows.append((*key, _encode(parts, cfg, key_crc)))
                 counts["directed_legs"] += 1
                 counts["subparts"] += len(parts)
-            db.executemany("INSERT INTO edges VALUES (?,?,?,?)", rows)
+            db.executemany(insert, rows)
         db.commit()
     finally:
         db.close()
@@ -190,6 +273,73 @@ class LegBuilder:
             self.edge_references += mask.bit_count()
         self.graphs += 1
 
+    def _build(
+        self, staging: Path, workers: int, shared: Path | None = None
+    ) -> tuple[Counter, list[Cell], list[int]]:
+        """Build disjoint spatial shards within the caller's worker budget.
+
+        Parameters
+        ------------
+        - staging (Path): private directory for completed shard files.
+        - workers (int): maximum number of simultaneous builder processes.
+        - shared (Path | None): previous shards to extend, or None for standalone format.
+
+        Return
+        --------
+        - output (tuple): reuse/build counts, ordered directions, and requested shard IDs.
+        """
+        if not self.graphs or workers < 1:
+            raise ValueError("need graphs and at least one worker")
+        offsets = sorted(self.index, key=self.index.get)
+        groups = defaultdict(list)
+        for (q, r), mask in self.masks.items():
+            if mask:
+                groups[_shard(q, r)].append((q, r, mask))
+        jobs = [
+            (staging, number, sources, offsets, self.cfg, self.identity[-1], shared)
+            for number, sources in sorted(groups.items(), key=lambda item: -len(item[1]))
+        ]
+        if workers == 1:
+            results = map(_build_shard, jobs)
+            totals = sum(map(Counter, results), Counter())
+        else:
+            with ProcessPoolExecutor(
+                workers, mp_context=multiprocessing.get_context("spawn")
+            ) as pool:
+                totals = sum(map(Counter, pool.map(_build_shard, jobs)), Counter())
+        if totals["directed_legs"] + totals["hits"] != self.unique_edges:
+            raise RuntimeError("offline leg build lost edges")
+        return totals, offsets, sorted(groups)
+
+    def ensure(self, store: Path, workers: int = 1) -> tuple[Path, dict[str, int]]:
+        """Fill missing directed edges under a source-versioned store held by one writer.
+
+        Parameters
+        ------------
+        - store (Path): source/runtime namespace under the caller's exclusive writer lock.
+        - workers (int): maximum parallel processes within the caller's compute allocation.
+
+        Return
+        --------
+        - output (tuple): absolute root for attach_legs and requested edge hit/miss counts.
+        """
+        key = hashlib.sha256(json.dumps(self.identity).encode()).hexdigest()
+        root = (store / key).resolve()
+        destination = root / "legs"
+        destination.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".legs-", dir=root) as directory:
+            staging = Path(directory)
+            totals, _, _ = self._build(staging, workers, destination)
+            # Every replacement is a complete shard with physical direction keys. Readers
+            # opening across this loop or after an interrupted fill always resolve those keys.
+            for path in staging.glob("edges-*.sqlite"):
+                path.replace(destination / path.name)
+            manifest = {"version": 2, "identity": self.identity, "revision": uuid4().hex}
+            marker = staging / "manifest.json"
+            marker.write_text(json.dumps(manifest))
+            marker.replace(destination / marker.name)
+        return root, {"hits": totals["hits"], "misses": totals["directed_legs"]}
+
     def finish(self, workers: int = 1) -> dict:
         """Build and publish all shared leg shards.
 
@@ -209,31 +359,13 @@ class LegBuilder:
         if destination.exists():
             raise FileExistsError(destination)
         staging = Path(tempfile.mkdtemp(prefix=".legs-", dir=self.root))
-        offsets = sorted(self.index, key=self.index.get)
-        groups = defaultdict(list)
-        for (q, r), mask in self.masks.items():
-            if mask:
-                groups[_shard(q, r)].append((q, r, mask))
-        jobs = [
-            (staging, number, sources, offsets, self.cfg, self.identity[-1])
-            for number, sources in sorted(groups.items(), key=lambda item: -len(item[1]))
-        ]
         try:
-            if workers == 1:
-                results = list(map(_build_shard, jobs))
-            else:
-                with ProcessPoolExecutor(
-                    workers, mp_context=multiprocessing.get_context("spawn")
-                ) as pool:
-                    results = list(pool.map(_build_shard, jobs))
-            totals = sum(map(Counter, results), Counter())
-            if totals["directed_legs"] != self.unique_edges:
-                raise RuntimeError("offline leg build lost edges")
+            totals, offsets, shards = self._build(staging, workers)
             manifest = dict(
                 version=1,
                 identity=self.identity,
                 offsets=offsets,
-                shards=sorted(groups),
+                shards=shards,
                 graphs=self.graphs,
                 edge_references=self.edge_references,
                 build_s=time.perf_counter() - started,
@@ -256,37 +388,46 @@ class LegReader:
     - connections (dict): read-only SQLite connections for opened shards.
     """
 
-    def __init__(self, directory: Path) -> None:
-        """Open the manifest; SQLite connections are acquired per shard on first use."""
+    def __init__(self, directory: Path, manifest_bytes: bytes | None = None) -> None:
+        """Open the published revision and acquire SQLite connections per shard on first use."""
         self.directory = directory
-        manifest = json.loads((directory / "manifest.json").read_bytes())
-        if manifest["version"] != 1:
+        manifest = json.loads(
+            (directory / "manifest.json").read_bytes() if manifest_bytes is None else manifest_bytes
+        )
+        self.version = manifest["version"]
+        if self.version not in (1, 2):
             raise ValueError("unsupported offline leg format")
         self.identity = manifest["identity"]
         self.grid_crc = crc32(json.dumps(self.identity).encode())
-        self.index = {tuple(offset): idx for idx, offset in enumerate(manifest["offsets"])}
-        self.shards = set(manifest["shards"])
+        self.index = {}
+        self.shards = set()
+        if self.version == 1:
+            self.index = {tuple(offset): idx for idx, offset in enumerate(manifest["offsets"])}
+            self.shards = set(manifest["shards"])
         self.connections: dict[int, sqlite3.Connection] = {}
+        self.lock = Lock()
         self.decoded = lru_cache(maxsize=4096)(self._read)
 
     def _read(self, source: Cell, target: Cell) -> Payload | None:
         """Read one exact directed leg on a miss in the bounded decoded-value cache."""
         q, r = source
         dq, dr = target[0] - q, target[1] - r
-        idx = self.index.get((dq, dr))
         number = _shard(q, r)
-        if idx is None or number not in self.shards:
-            return None
-        if number not in self.connections:
-            path = self.directory / f"edges-{number:02}.sqlite"
-            self.connections[number] = sqlite3.connect(
-                path.as_uri() + "?mode=ro&immutable=1", uri=True
-            )
-        record = (
-            self.connections[number]
-            .execute("SELECT data FROM edges WHERE q=? AND r=? AND dir=?", (q, r, idx))
-            .fetchone()
-        )
+        if self.version == 1:
+            idx = self.index.get((dq, dr))
+            if idx is None or number not in self.shards:
+                return None
+            query, key = "SELECT data FROM edges WHERE q=? AND r=? AND dir=?", (q, r, idx)
+        else:
+            query = "SELECT data FROM edges WHERE q=? AND r=? AND dq=? AND dr=?"
+            key = (q, r, dq, dr)
+        with self.lock:
+            if number not in self.connections:
+                path = self.directory / f"edges-{number:02}.sqlite"
+                self.connections[number] = sqlite3.connect(
+                    path.as_uri() + "?mode=ro&immutable=1", uri=True, check_same_thread=False
+                )
+            record = self.connections[number].execute(query, key).fetchone()
         if record is None:
             return None
         key_crc = crc32(_DIRECTED_LEG.pack(q, r, dq, dr), self.grid_crc)
@@ -301,9 +442,9 @@ class LegReader:
 
 
 @lru_cache(maxsize=2)
-def _reader(directory: Path) -> LegReader:
-    """Share one reader per immutable generation between flights in a process."""
-    return LegReader(directory)
+def _reader(directory: Path, manifest: bytes) -> LegReader:
+    """Share connections between flights attached to the same published revision."""
+    return LegReader(directory, manifest)
 
 
 def attach_legs(graph: ZetaGraph, cache_root: Path) -> LegReader:
@@ -318,7 +459,8 @@ def attach_legs(graph: ZetaGraph, cache_root: Path) -> LegReader:
     --------
     - output (LegReader): process-local bounded reader.
     """
-    reader = _reader((Path(cache_root) / "legs").resolve())
+    directory = (Path(cache_root) / "legs").resolve()
+    reader = _reader(directory, (directory / "manifest.json").read_bytes())
     if reader.identity != _identity(graph.cfg, graph.fg.levels[0]):
         raise ValueError("offline leg geometry settings do not match the search graph")
     graph._offline_leg_reader = reader

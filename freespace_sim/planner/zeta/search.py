@@ -778,6 +778,7 @@ def _search(
     exact_claim_prices: dict[frozenset[RowKey], float] = {}
     pricing_margin = (settings.target_cost or 0.0)
     improvement_tolerance = settings.epsilon
+    gain_stop = settings.gain_stop
     early_return = graph.options.early_return and settings.target_cost is not None
     # Prefixes at or above ``limit`` are discarded: the incumbent, or also the pricing target
     # under target_cutoff. Withheld negative prices can lower a route by at most their total,
@@ -1073,12 +1074,16 @@ def _search(
         # All departure roots and deferred continuations are represented in this bound.
         uncertainty = 0.0 if history is None else history.merge_error_bound
         certified_upper = pricing_margin - snapped_lower_bound(min(best, floor), snap)
+        if snap is not None:
+            certified_upper = max(certified_upper, pricing_margin - reported_cost)
         if uncertainty > 0.0:
             certified_upper = math.nextafter(certified_upper + uncertainty, math.inf)
         if early_return and certified_upper <= improvement_tolerance:
             return finish(True, "no_improvement", floor)
         if early_candidate_ready:
             return finish(False, "improving_column", floor)
+        if early_return and certified_upper < gain_stop:
+            return finish(False, "gain_bound", floor)
         if deadline is not None and time.perf_counter() >= deadline:
             return finish(False, "deadline", floor)
         if ((graph.options.max_expansions is not None

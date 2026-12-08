@@ -252,8 +252,8 @@ class ColGenParams:
     # the optimal duals whose capacity prices have the smallest Euclidean norm (the
     # minimum-norm multiplier of Su et al., Mathematics 14(6):931, 2026; see
     # `GurobiBackend.select_min_norm_duals`). Same fallback, answer-affecting and bound rules
-    # as `min_price_duals`. With either rule on, the final IP is paired with a plain LP over
-    # the final pool whose own duals are returned as `ColGenResult.real_dual_lp`.
+    # as `min_price_duals`. DP supports both rules. Zeta supports minimum-norm selection.
+    # When available, result.real_dual_lp holds the final pool's LP with its own duals.
     min_norm_duals: bool = False
     # Price against the round's duals plus a tiny nudge on every row the master LP uses,
     # proportional to its load / capacity (`solver._emptiest_airspace_duals`). Rows below
@@ -286,6 +286,9 @@ class ColGenParams:
     # (zeta_pool.SEARCH_BYTES_PER_LABEL); a capped search returns a valid but incomplete
     # bound. None leaves the caller's caps; size it with zeta_pool.search_memory_bytes.
     zeta_search_memory_bytes: int | None = None
+    # Early-return Zeta pricing may stop with this much potential reduced-cost gain.
+    # The outstanding bound is reported in full; zero requests the original epsilon.
+    zeta_pricing_gain_stop: float = 1e-3
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -631,7 +634,7 @@ class ColGenParams:
                 raise ValueError(f"{name} must be positive")
             object.__setattr__(self, name, normalized)
 
-        for name in ("time_limit_s", "lp_gap", "ip_gap", "M", "epsilon"):
+        for name in ("time_limit_s", "lp_gap", "ip_gap", "M", "epsilon", "zeta_pricing_gain_stop"):
             value = getattr(self, name)
             if isinstance(value, bool):
                 raise TypeError(f"{name} must be a real number")
@@ -661,5 +664,7 @@ class ColGenParams:
             raise ValueError("ip_gap must be in [0, 1)")
         if self.M <= 0.0:
             raise ValueError("M must be positive")
+        if self.zeta_pricing_gain_stop < 0.0:
+            raise ValueError("zeta_pricing_gain_stop must be nonnegative")
         if not 0.0 <= self.epsilon < 0.5:
             raise ValueError("epsilon must be in [0, 0.5)")

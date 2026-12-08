@@ -7,6 +7,7 @@ import time
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -580,6 +581,145 @@ def test_zeta_solver_does_not_certify_a_partial_parallel_sweep(monkeypatch, fail
         assert result.stats["history"][0]["search_statuses"] == {
             1: "deadline" if phase == "serial-price" else "optimal",
         }
+
+
+@pytest.mark.parametrize("workers,status,rounds,post_ip_budget", [
+    (0, "OPTIMAL", 1, None), (1, "OPTIMAL", 2, None), (1, "OFF_OPTIMAL_FACE", 1, None),
+    (0, None, 1, None), (0, "pricing_deadline", 1, None),
+    (0, "OPTIMAL", 1, 0.0), (0, "OPTIMAL", 1, 1.0),
+])
+def test_zeta_pricing_uses_one_dual_vector_and_its_objective(
+    monkeypatch, workers, status, rounds, post_ip_budget,
+):
+    """Exercise the pricing loop with scripted LPs and offers, including a changed final pool."""
+    from freespace_sim.planner.colgen import solver, zeta_solver
+    from freespace_sim.planner.colgen.master import (
+        BackendDualSelection, BackendLpResult, RestrictedMaster,
+    )
+    from freespace_sim.planner.colgen.network import RowIndex, RowKey
+    from freespace_sim.planner.colgen.translate import Column
+    from freespace_sim.planner.colgen.zeta import ZetaPricingResult
+    from freespace_sim.planner.colgen.zeta_pool import (
+        ZetaSeedResult, ZetaSeedSweepResult, ZetaSweepResult,
+    )
+
+    params = ColGenParams(M=100.0, max_iterations=rounds, n_pricing_workers=workers,
+                          time_limit_s=10.0, ip_reserve_s=2.0, lp_gap=0.0)
+    if status is not None:
+        params = replace(params, min_norm_duals=True)
+    row = RowKey.cell((0, 0), 0, 0)
+    seed = Column(1, 1, 0, None, None, ((0, 0), (1, 0)), 30.0, frozenset({row}))
+    offer = replace(seed, departure_step=0, delay_s=20.0)
+    backend = Mock(flight_ids=(1,))
+    backend.name = "gurobi"
+    master = RestrictedMaster((1,), RowIndex(), params, backend=backend)
+    master.materialize_rows([row])
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(zeta_solver, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(solver, "time", zeta_solver.time)
+
+    def ordinary_lp():
+        """Return the ordinary optimum on the current pool and consume some LP budget."""
+        clock.return_value = 108.0 if status == "pricing_deadline" else clock.return_value + 1
+        x = np.array([1.0]) if len(master.columns) == 1 else np.array([0.0, 1.0])
+        objective = 100.0 - master.columns[-1].delay_s
+        return BackendLpResult(objective, {1: objective - 40.0}, {row: 40.0}, x)
+
+    def select(objective):
+        """Reallocate price from the capacity row to the flight with a small duality gap."""
+        assert backend.time_limit_s == 108.0 - clock()
+        if status != "OPTIMAL":
+            return BackendDualSelection(status)
+        return BackendDualSelection(status, objective + 5e-6, {1: objective + 5e-6}, {row: 0.0})
+
+    def price(duals, pi, known, deadline):
+        """Check the dispatched dual pair and return a known reduced-cost bound."""
+        objective = 100.0 - known[-1].delay_s
+        selected = status == "OPTIMAL"
+        assert duals == {row: 0.0 if selected else 40.0}
+        assert pi == (objective + 5e-6 if selected else objective - 40.0)
+        assert deadline == 108.0
+        if offer in known:
+            return ZetaPricingResult(None, 0.0, 0.0, True, "no_improvement", 0, 0, 0.0)
+        if post_ip_budget is not None:
+            clock.return_value = deadline
+        rc = 100.0 - offer.delay_s - pi - duals[row]
+        return ZetaPricingResult(offer, rc, 12.0, False, "improving_column", 0, 0, 0.0)
+
+    def final_ip(incumbent, *, deadline, **kwargs):
+        """Use the IP reserve before a missed final-pool LP can be retried."""
+        if post_ip_budget is not None:
+            assert backend.solve_lp.call_count == 1 and master.columns == (seed, offer)
+            clock.return_value = deadline - post_ip_budget
+        return incumbent
+
+    backend.solve_lp.side_effect = ordinary_lp
+    backend.select_min_norm_duals.side_effect = select
+    monkeypatch.setattr(zeta_solver, "RestrictedMaster", lambda *a, **kw: master)
+    monkeypatch.setattr(master, "solve_ip", final_ip)
+    graph = Mock()
+    graph.canonical_column.side_effect = lambda column, model: column
+    graph.intent.return_value = SimpleNamespace(accepted=True)
+    monkeypatch.setattr(zeta_solver, "build_flight_graph", lambda *a: None)
+    monkeypatch.setattr(zeta_solver, "ZetaGraph", lambda *a: graph)
+    monkeypatch.setattr(zeta_solver, "find_interflight_conflict", lambda *a: None)
+    seeded = ZetaSeedResult((seed,), None, True, "complete")
+    if workers:
+        pool = Mock(graphs_released=0, setup_s=0.0, close_s=0.0, worker_peak_rss_bytes={})
+        pool.run_seed_sweep.return_value = ZetaSeedSweepResult(((1, seeded),), True, None, 0, 0, 0)
+        pool.run_sweep.side_effect = lambda duals, pis, known, forbidden, deadline: ZetaSweepResult(
+            ((1, price(duals, pis[1], known[1], deadline)),), True, None, 0, 0, 0,
+        )
+        monkeypatch.setattr(zeta_solver, "ZetaPricingPool", lambda *a: pool)
+    else:
+        monkeypatch.setattr(zeta_solver, "build_seed_columns", lambda *a: seeded)
+        monkeypatch.setattr(zeta_solver, "price_zeta", lambda graph, duals, pi, params, **kw:
+                            price(duals, pi, kw["known_columns"], kw["deadline"]))
+
+    cfg = SimConfig()
+    request = FlightRequest(1, _point((0, 0), cfg), _point((1, 0), cfg), 0.0, 0.0)
+    result = zeta_solver.solve_zeta([request], cfg, (), params)
+    stats = result.stats
+    first, *rest = stats["history"]
+    assert stats["dual_rule"] == ("min_norm" if status else None)
+    assert stats["dual_selection_fallbacks"] == int(status == "OFF_OPTIMAL_FACE")
+    assert first["dual_selection_status"] == status
+    expected_selection = {"OPTIMAL": "min_norm", "OFF_OPTIMAL_FACE": "fallback"}.get(status, "lp")
+    assert first["dual_selection"] == expected_selection
+    assert first["lp_objective"] == 70.0
+    assert first["dual_objective"] == (70.0 + 5e-6 if status == "OPTIMAL" else 70.0)
+    if status == "pricing_deadline":
+        backend.select_min_norm_duals.assert_not_called()
+        assert stats["termination_reason"] == "pricing_deadline"
+        assert first["raw_upper_bound"] is None and not stats["pricing_bound_certified"]
+        assert result.real_dual_lp.objective == 70.0 and master.columns == (seed,)
+        return
+    assert backend.select_min_norm_duals.call_count == (rounds if status else 0)
+    assert master.columns == (seed, offer)
+    assert first["raw_upper_bound"] == first["upper_bound"] == first["dual_objective"] + 12.0
+    assert stats["upper_bound"] == (rest[0]["dual_objective"] if rest else first["upper_bound"])
+    if post_ip_budget == 0.0:
+        assert backend.solve_lp.call_count == 1
+        assert result.real_dual_lp is None and stats["real_dual_lp_status"] == "time_limit"
+        assert stats["real_dual_lp_objective"] is None and stats["lp_objective"] == 70.0
+        return
+    assert backend.solve_lp.call_count == 2
+    assert stats["lp_objective"] == 80.0
+    if status is None:
+        assert result.real_dual_lp is None and stats["real_dual_lp_status"] == "not_run"
+    else:
+        assert stats["real_dual_lp_status"] == "solved"
+        assert stats["real_dual_lp_objective"] == result.real_dual_lp.objective == 80.0
+        assert result.real_dual_lp.flight_duals == master.flight_duals == {1: 40.0}
+        assert result.real_dual_lp.row_duals == master.last_row_duals == {row: 40.0}
+
+
+def test_zeta_min_norm_requires_a_gurobi_master():
+    """Reject the unsupported backend before building graphs or starting workers."""
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+
+    with pytest.raises(ValueError, match="min_norm_duals needs the Gurobi backend"):
+        solve_zeta([], SimConfig(), (), ColGenParams(solver="highs", min_norm_duals=True))
 
 
 def test_budget_denial_is_not_logged_as_a_covering_bug(caplog):

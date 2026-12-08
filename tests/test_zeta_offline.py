@@ -22,6 +22,27 @@ from freespace_sim.types import FlightRequest, Terminal
 from .test_zeta_search import _cfg, _graph, _point, _without_anyangle_cache_metrics
 
 
+def test_prepare_worker_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replay a large-host capture on eight cores and honor explicit parameter overrides."""
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    source, output = tmp_path / "input.json", tmp_path / "cache"
+    capture = dict(
+        config=_cfg(), requests=[], static_terminals=[], params={"n_pricing_workers": 44}
+    )
+    source.write_text(json.dumps(json_safe(capture)))
+    prepare(source, output, None, workers=4, param_overrides={}, zeta_overrides={})
+    assert json.loads((output / "manifest.json").read_text())["workers"] == 4
+    with pytest.raises(ValueError, match="n_pricing_workers=44 exceeds 32"):
+        prepare(
+            source,
+            tmp_path / "invalid",
+            None,
+            workers=4,
+            param_overrides={"n_pricing_workers": 44},
+            zeta_overrides={},
+        )
+
+
 @pytest.mark.parametrize("forward", [False, True])
 def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
     """Independent forward relaxations check every goal, a hole, and an isolated cell."""

@@ -82,7 +82,7 @@ def prepare(
     index = RowIndex()
     for _, terminal in catalog.entries:
         index.register_terminal(terminal)
-    params = ColGenParams(**{**captured, **param_overrides})
+    params = ColGenParams(**{**captured, "n_pricing_workers": workers, **param_overrides})
     options = ZetaOptions(
         **{**ZETA_DEFAULTS, **zeta_overrides, "turn_below_90": params.turn_below_90}
     )

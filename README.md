@@ -165,6 +165,13 @@ uv run python -m experiments.run --scenario dallas_hub_2uss --planner astar_shor
 uv run python -m experiments.run --scenario metro_2uss --demand hub --uss a b --hubs 5 15 --lam 240
 ```
 
+A*, Zeta* and column generation report `search_s` by default in `summary.json` and the
+comparison table. It starts after input preparation and warm-up. Parallel A* also waits for
+its workers before timing search. Column generation counts its production pricing pool inside
+the solve. `wall_seconds` records inclusive simulation time. Use `--no-phase-timing` to skip
+the benchmark warm-up on a scenario run. The fixed-input FAA runner reports the corresponding
+solve interval as `solve_s`.
+
 The density matrix has four canonical recipes:
 
 | scenario | operator mix |

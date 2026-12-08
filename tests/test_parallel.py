@@ -67,7 +67,10 @@ def test_exact_byte_identical_sparse():
     cfg = SimConfig(lam_per_hour=120.0, horizon_s=600.0, region_size_m=(4000.0, 4000.0), seed=3)
     seq = run(cfg)
     pc = ParallelConfig(n_workers=2, window=8)
-    par = run(cfg, parallel=pc)
+    phases = []
+    par = run(cfg, parallel=pc, search_phase=lambda phase, n: phases.append((phase, n)))
+    assert phases == [(phase, len(seq.intents)) for phase in
+                      ("prepare", "parent_warmup", "warmup", "search")]
     _assert_byte_identical(seq, par)
     assert pc.stats["n_canary"] == 0
 

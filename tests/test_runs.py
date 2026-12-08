@@ -220,6 +220,24 @@ def test_load_index_empty_when_missing(tmp_path):
     assert runs.load_index(tmp_path).empty
 
 
+def test_compare_keeps_historical_wall_times_out_of_search_average(tmp_path, monkeypatch):
+    """Rows saved before search timing contribute only to the inclusive wall-time average."""
+    import sys
+
+    from experiments.readouts import compare
+
+    path = tmp_path / "index.parquet"
+    pd.DataFrame([{"planner": "astar", "wall_seconds": 90.0}]).to_parquet(path, index=False)
+    row = pd.DataFrame([{"planner": "astar", "wall_seconds": 10.0, "search_s": 3.0}])
+    runs._append_index(row, tmp_path)
+    csv = tmp_path / "compare.csv"
+    monkeypatch.setattr(sys, "argv", ["compare", "--root", str(tmp_path), "--csv", str(csv)])
+    compare.main()
+    result = pd.read_csv(csv).iloc[0]
+    assert result["n_runs"] == 2 and result["n_search_timed"] == 1
+    assert result["search_s"] == 3.0 and result["wall_seconds"] == 50.0
+
+
 def test_denied_flight_captured_without_volumes(tmp_path):
     # a fully-walled straight flight is denied; the capture must record it (no volumes) and reload it
     led = ReservationLedger(SimConfig())

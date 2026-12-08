@@ -6,6 +6,7 @@ import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -137,14 +138,15 @@ def test_search_sizing_rejects_invalid_memory_settings(limit, reserve):
         cohort.size_search_memory(ColGenParams(), 400, limit, reserve)
 
 
-def test_sequence_preserves_memory_settings_and_frozen_input(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop_after", [None, "prepare", "warmup"])
+def test_sequence_preserves_memory_settings_and_frozen_input(tmp_path, monkeypatch, stop_after):
     """Both child arms receive the same memory settings and the same frozen input bytes."""
     source = tmp_path / "input.json"
     source.write_bytes(b"{}")
     args = argparse.Namespace(out=tmp_path / "result.json", input=source, workers=44,
                               gurobi_threads=None, options_file=None, memory_limit_gib=32.0,
                               parent_reserve_gib=8.0, count=400, param=[], zeta_option=[],
-                              flight_records=False)
+                              flight_records=False, stop_after=stop_after)
     commands = []
     monkeypatch.setattr(cohort.subprocess, "run", lambda command, **kw: commands.append(command))
     cohort.run_sequence(args, ["dp", "zeta"])
@@ -153,3 +155,68 @@ def test_sequence_preserves_memory_settings_and_frozen_input(tmp_path, monkeypat
         assert command[command.index("--memory-limit-gib") + 1] == "32.0"
         assert command[command.index("--parent-reserve-gib") + 1] == "8.0"
         assert Path(command[command.index("--input") + 1]).read_bytes() == b"{}"
+        if stop_after is None:
+            assert "--stop-after" not in command
+        else:
+            assert command[command.index("--stop-after") + 1] == stop_after
+
+
+@pytest.mark.parametrize("pricing,cython", [("dp", False), ("zeta", True), ("zeta", False)])
+def test_preparation_warmup_and_solve_have_separate_boundaries(tmp_path, monkeypatch, pricing, cython):
+    """Early stops avoid cohort work; input, native setup and the tiny solve never enter solve_s."""
+    from freespace_sim.planner.colgen import solver, zeta_solver
+    from freespace_sim.planner.zeta import native
+
+    now = 0
+    calls = []
+    original_load = cohort.load_input
+
+    def load(*args):
+        nonlocal now
+        now += 11
+        return original_load(*args)
+
+    def prepare():
+        nonlocal now
+        now += 13
+        return "module", "binary"
+
+    def solve(requests, *args, **kwargs):
+        nonlocal now
+        calls.append(len(requests))
+        now += 7 if len(requests) == 2 else 3
+        if "on_iteration" in kwargs:
+            kwargs["on_iteration"]({"flights": len(requests)})
+        return SimpleNamespace(stats={}, intents={}, columns={})
+
+    monkeypatch.setattr(cohort, "load_input", load)
+    monkeypatch.setattr(cohort, "time", SimpleNamespace(monotonic=lambda: now,
+                                                        monotonic_ns=lambda: now * 10**9))
+    monkeypatch.setattr(native, "prepare_compiled_loop", prepare)
+    monkeypatch.setattr(solver.ColGenSolver, "solve", staticmethod(solve))
+    monkeypatch.setattr(zeta_solver, "solve_zeta", solve)
+    source = Path(cohort.__file__).with_name("worker_seed_full_input.json")
+    args = ["--pricing", pricing, "--input", str(source), "--count", "3", "--memory-limit-gib", "48"]
+    if pricing == "zeta" and not cython:
+        for name in ("compiled_loop", "compiled_history", "compiled_route_coverage", "native_state_index"):
+            args += ["--zeta-option", name + "=False"]
+    for stop, expected in [("prepare", []), ("warmup", [2]), (None, [2, 3])]:
+        calls.clear()
+        monkeypatch.setattr(cohort, "_events", [])
+        out = tmp_path / f"{stop}.json"
+        cohort.main([*args, "--out", str(out), *(["--stop-after", stop] if stop else [])])
+        report = json.loads(out.read_text())
+        trace = json.loads(out.with_suffix(".trace.json").read_text())
+        assert calls == expected
+        assert report["input_s"] == 11 and report["native_prepare_s"] == (13 if cython else 0)
+        assert report["warmup_s"] == (None if stop == "prepare" else 7)
+        if stop:
+            assert report["stopped_after"] == stop and report["solve_s"] is None
+            assert all(e["name"] != "solve_end" for e in trace)
+        else:
+            solve_event = next(e for e in trace if e["name"] == "solve_end")
+            warm_end = next(e["ns"] for e in trace if e["name"] == "warmup_end")
+            assert warm_end <= solve_event["start_ns"]
+            assert (solve_event["ns"] - solve_event["start_ns"]) / 1e9 == report["solve_s"] == 3
+            if pricing == "dp":
+                assert report["history"] == [{"flights": 3}]

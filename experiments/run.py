@@ -12,6 +12,25 @@ a shared ``--tag``.
     # override any field; capture the folder in a shell variable for a readout
     FOLDER=$(uv run python -m experiments.run --scenario metro_2uss --lam 240 --tag demo | tail -1)
 
+For A*, Zeta* and column generation, ``--stop-after prepare`` generates and orders demand.
+It also loads the batch solver for column generation or prepares the native extension for Zeta*.
+For Zeta* and column generation, ``--stop-after warmup`` additionally plans two synthetic crossing
+flights on a separate ledger. Batch warm-up runs in the parent. Creation of the production
+pricing pool and per-worker initialization remain inside the measured batch search. For A*,
+``--stop-after warmup`` also initializes the selected planner stack, its shared box and cylinder
+rasterizers, and the speculative workers a nonempty parallel run would use. Both stops print JSON
+without filing scenario flights. A subsequent process can reuse Numba's on-disk cache on the same host.
+
+For these planners the default reported time is ``search_s`` in the summary and run index.
+The full breakdown is in ``planner_stats.json``. Use ``--no-phase-timing`` to skip the benchmark
+warm-up and record only the usual simulation wall time. The prepare interval starts at scenario setup
+after CLI imports and parsing. Sequential warm-up runs through planner initialization. In
+parallel A*, parent and worker warm-up have separate intervals. Per-flight search spans dispatch
+through the last commit, before worker shutdown and verification. Batch search spans the batch
+solver, including its pricing workers and filing the resulting schedule.
+It includes per-flight allocation and occupancy work. The existing run wall time still spans
+the whole simulation, including verification.
+
 Scenario identity (``--scenario`` / ``--tag`` / demand pattern) is written into the index so cross-run
 readouts can filter to exactly the runs a batch produced.
 """
@@ -19,6 +38,7 @@ readouts can filter to exactly the runs a batch produced.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import select
@@ -60,6 +80,10 @@ def _kernel_status(planner_name: str) -> str:
     kernel outside the guard too, so a broken kernel import is never mislabeled as an optional-dependency
     fallback.
     """
+    if planner_name == "zeta":
+        return "standalone Zeta* (default Cython loop)"
+    if planner_name == "colgen":
+        return "whole-schedule DP pricing"
     if "astar" in planner_name:
         family = "A*"
     elif "sipp" in planner_name:
@@ -264,6 +288,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--telemetry", action="store_true",
                    help="capture observer-only congestion telemetry (filed-but-rejected corridors, "
                         "conflict_filed culprits, per-hub metadata, end-of-run walls) into extra parquets")
+    p.add_argument("--stop-after", choices=("prepare", "warmup"),
+                   help="A*, Zeta*, colgen: print a JSON phase report after input/backend preparation "
+                        "or after warming the selected search, before planning scenario flights.")
+    p.add_argument("--phase-timing", action=argparse.BooleanOptionalAction, default=None,
+                   help="Warm the planner before measuring search (default for A*, Zeta* and colgen). "
+                        "Use --no-phase-timing for a full run without benchmark warm-up.")
     p.add_argument("--no-progress", action="store_true", help="silence the live progress line")
     p.add_argument("--no-run-log", action="store_true",
                    help="skip capturing stderr into the run folder as run.log. The capture is an "
@@ -466,15 +496,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse and validate the execute CLI's cross-argument execution-mode contract."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    from freespace_sim.parallel import PARALLEL_PLANNERS
+
+    planner = _effective_planner(args)
+    supports_timing = planner in (*PARALLEL_PLANNERS, "zeta", "colgen")
+    if (args.stop_after or args.phase_timing) and not supports_timing:
+        parser.error("--stop-after and --phase-timing require A*, zeta or colgen")
+    if args.phase_timing is None:
+        args.phase_timing = supports_timing
     if args.mode == "sequential" and (
         args.workers is not None or args.parallel_window is not None
     ):
         parser.error("--workers and --parallel-window require --mode exact or --mode relaxed")
-    # `_colgen_overrides` first: it is a namespace read, while `_effective_planner` resolves
-    # the registry and builds a `SimConfig`.  Ordering it this way keeps that work off every
-    # invocation that has nothing to do with colgen, and keeps any error it could raise out
-    # of runs that never mentioned the planner.
-    if _colgen_overrides(args) and _effective_planner(args) != "colgen":
+    if _colgen_overrides(args) and planner != "colgen":
         # Silently ignoring them is the bad outcome: a sweep that meant to raise the solver
         # budget would report a converged-looking run at the default one.
         parser.error(
@@ -568,7 +602,7 @@ def main() -> None:
     # Installed before any work, so the invocation banner is inside the capture, and torn down
     # in a `finally` so a run that DIES still leaves its log somewhere findable -- which is the
     # case with the most to say.
-    tee = None if args.no_run_log else _StderrTee(Path(tempfile.mkdtemp()) / "run.log")
+    tee = None if args.no_run_log or args.stop_after else _StderrTee(Path(tempfile.mkdtemp()) / "run.log")
     # A LIST rather than `_execute`'s return value, because `_execute` does real work AFTER
     # `save_run` returns: it reads `summary.json` back off disk and logs the steady-state
     # twin.  An exception anywhere in that tail leaves the return value unassigned even
@@ -597,7 +631,11 @@ def _archive_log(tee: _StderrTee, folder: Path | None) -> None:
     os.rmdir(tee.path.parent)
 
 
-def _execute(args, saved: list[Path] | None = None) -> Path:
+class _StopAfterPhase(Exception):
+    """Signal successful completion of a preparation-only run before dispatch."""
+
+
+def _execute(args: argparse.Namespace, saved: list[Path] | None = None) -> Path | None:
     """Run one scenario end to end and persist it: build the spec, simulate, save the run folder.
 
     Handles mode selection (sequential vs speculative parallel), the realized-anchor guards, the
@@ -611,8 +649,9 @@ def _execute(args, saved: list[Path] | None = None) -> Path:
 
     Return
     --------
-    - output (Path): the persisted run folder, also printed as the last stdout line.
+    - output (Path | None): the persisted run folder, or None after printing a preparation report.
     """
+    started = time.perf_counter()
     spec = spec_from_args(args)
     # to_json_dict, not asdict: the latter loses every tuple to a JSON list and leaves `demand` a
     # plain dict, so the archived recipe could not be rebuilt. See ScenarioSpec.from_json_dict.
@@ -660,10 +699,54 @@ def _execute(args, saved: list[Path] | None = None) -> Path:
             "never apply to it; a planner with its own internal pool reports that separately"
         )
 
-    t0 = time.time()
-    res = run(cfg, demand=demand, progress=not args.no_progress, telemetry=args.telemetry,
-              parallel=pcfg, planner_params=colgen_params_from_args(args, cfg.planner))
-    wall = time.time() - t0
+    t0 = time.perf_counter()
+    params = colgen_params_from_args(args, cfg.planner)
+    if (args.stop_after or args.phase_timing) and cfg.planner == "zeta":
+        from freespace_sim.planner.zeta.planner import ZetaPlannerParams
+
+        params = ZetaPlannerParams()
+    phases: dict[str, float] = {}
+    previous = started
+
+    def record(phase: str, requests: int) -> None:
+        """Capture disjoint wall intervals and exit at the requested boundary."""
+        nonlocal previous
+        if phase == "prepare":
+            if cfg.planner == "colgen":
+                from freespace_sim.planner.colgen import run_batch  # noqa: F401
+            elif cfg.planner == "zeta" and params.options.compiled_loop:
+                from freespace_sim.planner.zeta.native import prepare_compiled_loop
+
+                prepare_compiled_loop()
+        now = time.perf_counter()
+        label = "worker_warmup" if phase == "warmup" and "parent_warmup_s" in phases else phase
+        phases[label + "_s"] = now - previous
+        previous = now
+        if phase == args.stop_after:
+            raise _StopAfterPhase(requests)
+        if phase == "prepare" and cfg.planner in ("zeta", "colgen"):
+            if __package__:
+                from .search_warmup import warm_case
+            else:  # python experiments/run.py
+                from search_warmup import warm_case
+
+            warm_cfg, warm_requests, warm_params = warm_case(cfg, params)
+            log.info("Warming %s on %d synthetic flights (%d requests in the real scenario)",
+                     cfg.planner, len(warm_requests), requests)
+            run(warm_cfg, requests=warm_requests, planner_name=cfg.planner,
+                planner_params=warm_params, progress=False)
+
+    try:
+        res = run(cfg, demand=demand, progress=not args.no_progress, telemetry=args.telemetry,
+                  parallel=pcfg, planner_params=params,
+                  search_phase=record if args.phase_timing or args.stop_after else None)
+    except _StopAfterPhase as stop:
+        print(json.dumps({"planner": cfg.planner, "mode": pcfg.mode if pcfg else "sequential", "requests": stop.args[0],
+                          "stopped_after": args.stop_after, "phase_timing": phases}))
+        return None
+    wall = time.perf_counter() - t0
+    if args.phase_timing:
+        res.planner_stats = {**(res.planner_stats or {}), "phase_timing": phases}
     sim_lo, sim_hi = metrics.simulation_window(res)
     log.info(
         "realized simulation: first activity %.1fs, final landing %.1fs, duration %.1fs",
@@ -697,11 +780,13 @@ def _execute(args, saved: list[Path] | None = None) -> Path:
     if saved is not None:
         saved.append(folder)
     s = res.summary()
-    log.info("n=%s acc=%s den=%s verified=%s (%.1fs) → %s",
-             s["n_requests"], s["n_accepted"], s["n_denied"], res.verified, wall, folder)
+    duration = f"simulation {wall:.3f}s"
+    if args.phase_timing:
+        duration = f"search {phases['search_s']:.3f}s, {duration}"
+    log.info("n=%s acc=%s den=%s verified=%s (%s) → %s",
+             s["n_requests"], s["n_accepted"], s["n_denied"], res.verified, duration, folder)
     # the steady-state twin vs the whole-run number (read back from the summary save_run just wrote,
     # so it's the exact persisted value — no recompute). window == full horizon when no plateau exists.
-    import json
     summ = json.loads((folder / "summary.json").read_text())
     st = summ.get("steady_state", {})
     log.info("steady window [%.0f,%.0f]s · mean delay %.1fs (whole-run %.1fs)",

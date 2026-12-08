@@ -723,6 +723,17 @@ def _sweep_kept(vol: Volume4D, cfg: SimConfig, R: float, infl_blocked: float, in
             (slack[keep] <= infl_blocked).tolist(), (slack[keep] <= infl_pad).tolist())
 
 
+def warm_rasterizer(cfg: SimConfig) -> None:
+    """Exercise both shared footprint kernels before a timed A* run, including reference A*."""
+    if USE_COMPILED and _COMPILED:
+        radius = circumradius(cfg)
+        z = cfg.cruise_level_m
+        box = BoxSpec((0.0, 0.0, z), (1., 0., 0., 0., 1., 0., 0., 0., 1.), (1., 1., 1.))
+        cylinder = CylinderSpec(0., 0., 1., 0., z)
+        for shape in (box, cylinder):
+            _sweep_kept(Volume4D(shape, 0., 1.), cfg, radius, 0., 1.)
+
+
 def _step_range(vol: Volume4D, cfg: SimConfig) -> range:
     """The inclusive step span a committed volume blocks, widened by the corridor box's temporal
     extent: a move ARRIVING at step s commits a box spanning ``[(s−1)·dt − buffer, s·dt + buffer]``,

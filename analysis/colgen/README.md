@@ -5,6 +5,26 @@ from the repository root with the project environment. The benchmark, capture, r
 and rows commands accept an explicit source tree and record hashes of that tree and its
 inputs. Output directories must be fresh.
 
+## Cohort startup diagnostics
+
+For ordinary timings, run `experiments.colgen_full_cohort`. For a cache study, use the same
+single-pricing command line with one of the analysis modules. Each launches five fresh Python
+processes and writes their individual reports beside the requested output file.
+
+```sh
+uv run python -m analysis.colgen.cohort_phase_study --pricing dp \
+  --input experiments/worker_seed_full_input.json --count 3 --workers 2 \
+  --param solver=highs --out results/timing/dp.json
+uv run python -m analysis.colgen.cohort_import_study --pricing zeta \
+  --input experiments/worker_seed_full_input.json --count 400 \
+  --memory-limit-gib 48 --out results/timing/imports.json
+```
+
+The phase study compares a cold run with four cache-reuse runs, alternating detailed timing
+on and off. The import study stops after rebuilding the input and importing the solver.
+On SuperCloud, submit the existing `experiments.colgen_full_cohort` command with
+`--env COHORT_PHASE_STUDY=1` or `--env COHORT_IMPORT_STUDY=1` on the submitter.
+
 ## Full benchmark
 
 `benchmark` runs each arm in a fresh process and keeps simulations serial. For a small

@@ -2,6 +2,12 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
+- 2026-12-08T01:54Z [TOOL] Historical scenario `wall_seconds` includes startup and verification.
+  Averaging it into `search_s` would make comparisons depend on the mix of old and new runs.
+  Count only measured search intervals. Batch DP/Zeta pricing workers start inside the solve,
+  while parallel A* waits for worker readiness before timing its first dispatch.
+  Files: `experiments/run.py`, `experiments/readouts/compare.py`, `tests/test_runs.py`.
+
 - 2026-11-21T18:19Z [CODE/TOOL] A worker's final result is not permission to send the next batch if
   cleanup still runs afterward: a large blocking pipe send can wait beyond the next deadline.
   Keep a separate cleanup/readiness acknowledgement under the parent's deadline. Tests stop

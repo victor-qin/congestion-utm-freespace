@@ -2,7 +2,8 @@
 
 Reads ``results/index.parquet``, filters to a run set (``--tag`` is the batch join key), and prints a
 table grouped by a chosen key (``--by``, default ``planner``) averaged across seeds: acceptance,
-denial, delay, detour, utilization, solve time, wall time, verified. The free-space analog of the old
+denial, delay, detour, utilization, search time after warm-up (``search_s``), per-flight solve time,
+inclusive simulation time (``wall_seconds``), and verification. The free-space analog of the old
 ``compare_planners`` print loop — but it reads persisted runs, so it never re-simulates.
 
     bash experiments/batch/compare_planners.sh mycmp     # executes the runs (tag=cmp_mycmp)
@@ -22,7 +23,7 @@ from freespace_sim import runs
 _AGG = {
     "n_accepted": "mean", "n_denied": "mean", "denial_rate": "mean",
     "mean_total_delay_s": "mean", "mean_air_detour_m": "mean", "mean_cost": "mean",
-    "airspace_utilization": "mean", "mean_solve_time_s": "mean", "wall_seconds": "mean",
+    "airspace_utilization": "mean", "search_s": "mean", "mean_solve_time_s": "mean", "wall_seconds": "mean",
     "verified": "all",
     # steady-state twin — present on runs saved after the window feature landed; the
     # `if k in df.columns` filter below silently drops them for older index rows.
@@ -66,8 +67,11 @@ def main() -> None:
                   "filter to one version or re-run the older points.")
 
     cols = {k: v for k, v in _AGG.items() if k in df.columns}
-    table = df.groupby(args.by).agg(cols)
-    table.insert(0, "n_runs", df.groupby(args.by).size())
+    groups = df.groupby(args.by)
+    table = groups.agg(cols)
+    table.insert(0, "n_runs", groups.size())
+    if "search_s" in cols and df["search_s"].isna().any():
+        table.insert(1, "n_search_timed", groups["search_s"].count())
     with pd.option_context("display.float_format", lambda x: f"{x:.3f}"):
         print(table.to_string())
     # persist alongside the set's other cross-run artifacts (sweeps/<label>/), plus optional --csv

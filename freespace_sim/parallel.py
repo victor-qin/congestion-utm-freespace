@@ -33,6 +33,7 @@ import warnings
 from collections import deque
 from dataclasses import dataclass, field
 from multiprocessing import connection as mp_connection
+from typing import Callable
 
 from .config import SimConfig
 from .planner import hexgrid as hg
@@ -480,6 +481,10 @@ def _worker_main(conn, cfg, planner_name, static_terms, mode, pin, telemetry, ke
         tag = msg[0]
         if tag == "stop":
             return
+        if tag == "warmup":
+            hg.warm_rasterizer(cfg)
+            conn.send(("ready",))
+            continue
         if tag == "delta":
             # exact / unpinned: absorb IMMEDIATELY — the coordinator streams deltas while this
             # worker idles in recv(), so occupancy maintenance runs off the plan critical path
@@ -520,7 +525,8 @@ def _worker_main(conn, cfg, planner_name, static_terms, mode, pin, telemetry, ke
 
 
 def run_parallel(scenario, cfg, pcfg: ParallelConfig, ledger, dss, planner_name,
-                 static_terms, status, report, collector=None):
+                 static_terms, status, report, collector=None,
+                 search_phase: Callable[[str, int], None] | None = None):
     """Coordinator: dispatch speculative plans to worker processes, validate + commit strictly in
     scenario (FCFS) order against the authoritative ledger, stream commit deltas back out, and
     eagerly re-dispatch dirtied pending results. Returns the intents in scenario order.
@@ -547,6 +553,7 @@ def run_parallel(scenario, cfg, pcfg: ParallelConfig, ledger, dss, planner_name,
     - static_terms (list): ``(center, term)`` pairs replayed into every worker's replica.
     - status (callable): progress callback ``(n_committed, request, intent)`` per commit.
     - report (callable | None): optional ``(n_committed, total, intent)`` progress reporter.
+    - search_phase (Callable | None): report parent readiness, pool readiness and planning completion.
     - collector (TelemetryCollector | None): observer that receives merged worker/serial rows.
 
     Return
@@ -562,6 +569,9 @@ def run_parallel(scenario, cfg, pcfg: ParallelConfig, ledger, dss, planner_name,
     events = scenario.events
     total = len(events)
     if total == 0:
+        if search_phase is not None:
+            search_phase("warmup", total)
+            search_phase("search", total)
         return []
     W = pcfg.resolved_window
 
@@ -586,6 +596,8 @@ def run_parallel(scenario, cfg, pcfg: ParallelConfig, ledger, dss, planner_name,
             commit_tcap.on_commit(fid, volumes)
         ledger.subscribe(commit_tcap.on_commit)
 
+    if search_phase is not None:
+        search_phase("parent_warmup", total)
     ctx = mp.get_context("spawn")
     workers = []                                            # (process, conn)
     for _ in range(pcfg.n_workers):
@@ -701,6 +713,13 @@ def run_parallel(scenario, cfg, pcfg: ParallelConfig, ledger, dss, planner_name,
                 break
 
     try:
+        if search_phase is not None:
+            for _, conn in workers:
+                conn.send(("warmup",))
+            for _, conn in workers:
+                if conn.recv() != ("ready",):
+                    raise RuntimeError("unexpected response during A* worker warm-up")
+            search_phase("warmup", total)
         _dispatch()
         while next_commit < total:
             # ---- commit everything ready at the frontier, strictly in order ----
@@ -813,6 +832,8 @@ def run_parallel(scenario, cfg, pcfg: ParallelConfig, ledger, dss, planner_name,
                 _tag, k, intent, env, P_used, tele_rows = msg
                 pending[k] = (intent, env, P_used, tele_rows)
             _dispatch()
+        if search_phase is not None:
+            search_phase("search", total)
     finally:
         for _proc, conn in workers:
             try:

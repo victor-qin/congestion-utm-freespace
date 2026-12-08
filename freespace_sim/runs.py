@@ -322,7 +322,8 @@ def save_run(
     - experiment_args (dict | None): the experiment's arguments, recorded verbatim.
     - scenario_spec (dict | None): resolved scenario recipe; when present it is archived and folded
       into the folder hash so demand-only variants get distinct folders.
-    - wall_seconds (float | None): measured solve wall clock, recorded and indexed.
+    - wall_seconds (float | None): inclusive simulation wall time, recorded alongside the
+      search-only time when the runner measured it.
     - scenario (str | None): scenario name, a cross-run index join key.
     - demand (str | None): demand name, a cross-run index join key.
     - write_replay (bool): write ``replay.html`` (default True).
@@ -335,6 +336,10 @@ def save_run(
     """
     cfg = result.config
     agg = metrics.aggregate_with_steady(result, frac=window_frac)
+    planner_stats = getattr(result, "planner_stats", None) or {}
+    search_s = planner_stats.get("phase_timing", {}).get("search_s")
+    if search_s is not None:
+        agg["search_s"] = search_s
     stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
     # Seed in the name as well as the hash: a sweep's folders are read by eye far more often than they
     # are parsed, and `_s0/_s1/_s2` is the axis one actually scans for. The hash still carries it.
@@ -370,6 +375,7 @@ def save_run(
         "demand": demand,
         "tag": label,
         "args": experiment_args or {},
+        "search_s": search_s,
         "wall_seconds": wall_seconds,
         "timestamp": stamp,
         "planner": cfg.planner,
@@ -384,9 +390,9 @@ def save_run(
     # column-generation run is indistinguishable on disk from a converged one: it files a
     # complete, feasible accepted set whether it ran to optimality or stopped at iteration 1.
     # `default=str` because the stats carry tuples of ids and occasional non-JSON scalars.
-    if getattr(result, "planner_stats", None):
+    if planner_stats:
         (folder / "planner_stats.json").write_text(
-            json.dumps(_json_finite(result.planner_stats), indent=2, default=str)
+            json.dumps(_json_finite(planner_stats), indent=2, default=str)
         )
 
     scenario_frame(result).to_parquet(folder / "scenario.parquet", index=False)
@@ -447,7 +453,7 @@ def _index_row(result: SimResult, folder: Path, wall_seconds: float | None,
     ------------
     - result (SimResult): the finished run.
     - folder (Path): the run's folder, stored as the row's ``path`` (its primary key).
-    - wall_seconds (float | None): measured solve wall clock.
+    - wall_seconds (float | None): inclusive simulation wall time.
     - scenario (str | None): scenario join key.
     - tag (str | None): sweep/tag join key.
     - demand (str | None): demand join key.
@@ -489,6 +495,7 @@ def _index_row(result: SimResult, folder: Path, wall_seconds: float | None,
            # total is the whole solve. Filter on `planner_termination.isna()` before comparing.
            "planner_termination": planner_stats.get("termination_reason"),
            "planner_iterations": planner_stats.get("iterations"),
+           "search_s": planner_stats.get("phase_timing", {}).get("search_s"),
            "wall_seconds": wall_seconds,
            "has_telemetry": result.telemetry is not None,
            **{k: agg[k] for k in ("n_uss", "n_requests", "n_accepted", "n_denied", "denial_rate",

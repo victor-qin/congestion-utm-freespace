@@ -268,6 +268,7 @@ def run(
     telemetry: bool | TelemetryCollector = False,
     parallel=None,
     static_terminals: list | None = None,
+    search_phase: Callable[[str, int], None] | None = None,
 ) -> SimResult:
     """Run one strategic-layer simulation and return its :class:`SimResult`.
 
@@ -308,6 +309,8 @@ def run(
       documented FCFS-class relaxation. Needs an envelope-recording planner (``astar`` /
       ``astar_ref`` and the shortcut variants), and composes with ``telemetry`` (worker streams
       merged in commit order).
+    - search_phase (Callable | None): benchmark observer called after input preparation,
+      warm-up and the planning loop, with the completed phase and scenario request count.
     - static_terminals (list | None): overrides the walled-hub set derived here (used only under
       ``terminal_airspace_always_active``). That derivation is not a function of the requests
       alone: with a ``demand`` model it is every placed hub, without one only the hubs some request
@@ -328,9 +331,16 @@ def run(
             requests = model.generate(cfg, np.random.default_rng(cfg.seed))
         scenario = scenario_from_requests(requests)
 
+    pname = planner_name or cfg.planner
+    if search_phase is not None:
+        search_phase("prepare", len(scenario.events))
+        if pname.startswith("astar"):
+            from .planner.hexgrid import warm_rasterizer
+
+            warm_rasterizer(cfg)
+
     ledger = ReservationLedger(cfg)
     dss = DSS(ledger=ledger, mechanism=mechanism or FCFSMechanism())
-    pname = planner_name or cfg.planner
     usses = {uid: USS(uid, dss, cfg, get_planner(pname, planner_params)) for uid in scenario.uss_ids}
     default_uss = next(iter(usses.values()))
 
@@ -400,7 +410,7 @@ def run(
         # telemetry: workers capture per-flight on_deny rows and the coordinator merges them in
         # commit order into `collector`; serial replans write into it directly.
         intents = run_parallel(scenario, cfg, pcfg, ledger, dss, pname, static_terms, status, report,
-                               collector=collector)
+                               collector=collector, search_phase=search_phase)
     elif batch_planners:
         from .planner.colgen import run_batch
 
@@ -412,6 +422,8 @@ def run(
         params = batch_planners[0].params
         if any(planner.params != params for planner in batch_planners[1:]):
             raise ValueError("all whole-schedule planners must use identical parameters")
+        if search_phase is not None:
+            search_phase("warmup", total)
         intents, planner_stats = run_batch(
             scenario,
             cfg,
@@ -423,7 +435,11 @@ def run(
             collector,
             params=params,
         )
+        if search_phase is not None:
+            search_phase("search", total)
     else:
+        if search_phase is not None:
+            search_phase("warmup", total)
         intents = []
         for done, ev in enumerate(scenario.events, 1):
             req = ev.request
@@ -433,6 +449,8 @@ def run(
             status(done, req, intent)
             if report:
                 report(done, total, intent)
+        if search_phase is not None:
+            search_phase("search", total)
 
     verified = verify.find_interflight_conflict(intents, cfg, static_terminals=static_terms) is None
     # Carry the planner that ACTUALLY flew: a planner_name= override must be reflected in the stored

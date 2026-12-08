@@ -1,6 +1,7 @@
 """CLI-to-ScenarioSpec override tests for the execute entry point, plus its stderr capture."""
 
 import builtins
+import json
 import multiprocessing as mp
 import os
 import sys
@@ -86,7 +87,9 @@ def test_kernel_status_reports_sipp_execution_path():
 
 @pytest.mark.parametrize("planner_args", [(), ("--planner", "astar"), ("--planner", "straight")])
 def test_execution_mode_defaults_to_sequential_for_every_planner(planner_args):
-    assert _args("metro_uniform", *planner_args).mode == "sequential"
+    args = _args("metro_uniform", *planner_args)
+    assert args.mode == "sequential"
+    assert args.phase_timing is (spec_from_args(args).config().planner == "astar")
 
 
 @pytest.mark.parametrize(
@@ -408,3 +411,118 @@ def test_the_stderr_tee_closes_after_a_spawn_pool_has_run(tmp_path):
     # The pump polls at 0.2 s and `close()` joins with a 5 s timeout, so anything near the
     # timeout means it stopped because it gave up rather than because it was told to.
     assert elapsed < 3.0, f"close() took {elapsed:.1f}s — the pump is waiting on EOF"
+
+
+@pytest.mark.parametrize("stage,mode,rate", [
+    ("prepare", "sequential", "300"), ("warmup", "sequential", "300"), ("warmup", "exact", "0"),
+])
+def test_astar_stops_before_flights(stage, mode, rate, monkeypatch, capsys):
+    """Both preparation stops realize the input and exit without planning or saving a run."""
+    from freespace_sim.sim import USS
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("preparation-only mode entered the flight loop or saved a simulated run")
+
+    monkeypatch.setattr(USS, "handle_request", unexpected)
+    monkeypatch.setattr(run_module.runs, "save_run", unexpected)
+    args = _args("metro_uniform", "--planner", "astar_ref", "--stop-after", stage,
+                 "--mode", mode, "--lam", rate, "--demand-duration", "60", "--horizon", "600")
+    assert run_module._execute(args) is None
+    report = json.loads(capsys.readouterr().out)
+    assert (report["requests"] > 0) == (rate != "0")
+    assert report["stopped_after"] == stage
+    expected = {"prepare_s"} if stage == "prepare" else {"prepare_s", "warmup_s"}
+    assert set(report["phase_timing"]) == expected
+
+
+@pytest.mark.parametrize("flags", [(), ("--phase-timing",), ("--no-phase-timing",)])
+def test_astar_search_time_excludes_warmup(tmp_path, monkeypatch, flags):
+    """The default reports real flight time and the opt-out skips the benchmark warm-up."""
+    from types import SimpleNamespace
+
+    from freespace_sim.planner import hexgrid
+    from freespace_sim.sim import USS
+
+    elapsed = 0.0
+
+    def warm(_cfg):
+        nonlocal elapsed
+        elapsed += 100.0
+
+    handle_request = USS.handle_request
+
+    def handle(self, req):
+        nonlocal elapsed
+        elapsed += 1.0
+        return handle_request(self, req)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_module, "time", SimpleNamespace(perf_counter=lambda: elapsed))
+    monkeypatch.setattr(hexgrid, "warm_rasterizer", warm)
+    monkeypatch.setattr(USS, "handle_request", handle)
+    args = _args("metro_uniform", "--planner", "astar_ref", *flags, "--no-progress",
+                 "--region", "450", "450", "--lam", "300", "--demand-duration", "60", "--horizon", "600")
+    folder = run_module._execute(args)
+    summary = json.loads((folder / "summary.json").read_text())
+    experiment = json.loads((folder / "experiment.json").read_text())
+    flights = summary["n_requests"]
+    assert flights > 0
+    if flags == ("--no-phase-timing",):
+        assert "search_s" not in summary and experiment["search_s"] is None
+        assert experiment["wall_seconds"] == flights
+        return
+    phases = json.loads((folder / "planner_stats.json").read_text())["phase_timing"]
+    index = run_module.runs.load_index(folder.parent)
+    assert phases["warmup_s"] == 100.0
+    assert phases["search_s"] == summary["search_s"] == experiment["search_s"] == index.iloc[0]["search_s"] == flights
+    assert experiment["wall_seconds"] == index.iloc[0]["wall_seconds"] == 100.0 + flights
+
+
+@pytest.mark.parametrize("planner", ("zeta", "colgen"))
+def test_scenario_phase_timing_excludes_disposable_warm_solve(planner, tmp_path, monkeypatch):
+    """The two synthetic legs stay outside both the real request count and search clock."""
+    from types import SimpleNamespace
+
+    from freespace_sim.planner import colgen
+    from freespace_sim.sim import USS
+
+    pytest.importorskip("numba")
+    if planner == "zeta":
+        pytest.importorskip("Cython")
+    elapsed = 0.0
+    actual_run = run_module.run
+    handle_request = USS.handle_request
+    actual_batch = colgen.run_batch
+
+    def simulate(cfg, **kwargs):
+        nonlocal elapsed
+        if "requests" in kwargs:
+            assert len(kwargs["requests"]) == 2
+            elapsed += 100.0
+        return actual_run(cfg, **kwargs)
+
+    def handle(self, req):
+        nonlocal elapsed
+        elapsed += 1.0
+        return handle_request(self, req)
+
+    def batch(scenario, *args, **kwargs):
+        nonlocal elapsed
+        elapsed += len(scenario.events)
+        return actual_batch(scenario, *args, **kwargs)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_module, "time", SimpleNamespace(perf_counter=lambda: elapsed))
+    monkeypatch.setattr(run_module, "run", simulate)
+    monkeypatch.setattr(USS, "handle_request", handle)
+    monkeypatch.setattr(colgen, "run_batch", batch)
+    opts = ("--colgen-solver", "highs") if planner == "colgen" else ()
+    args = _args("colgen_test", "--planner", planner, "--no-progress",
+                 "--lam", "300", "--hubs", "1", "--radius", "360", "--horizon", "900",
+                 "--demand-duration", "60", *opts)
+    folder = run_module._execute(args)
+    summary = json.loads((folder / "summary.json").read_text())
+    timings = json.loads((folder / "planner_stats.json").read_text())["phase_timing"]
+    assert summary["verified"] and summary["n_requests"] == summary["n_accepted"] > 0
+    assert timings["warmup_s"] == 102.0
+    assert timings["search_s"] == summary["search_s"] == summary["n_requests"]

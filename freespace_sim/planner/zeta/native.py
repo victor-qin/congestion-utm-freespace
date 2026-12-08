@@ -20,6 +20,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+from typing import TextIO
 
 _LOAD_LOCK = threading.Lock()
 _LOADED: tuple[Callable, tuple[str, str]] | None = None
@@ -66,6 +67,22 @@ def _run(command: list[str], deadline: float | None) -> str:
         detail = getattr(error, "stderr", None) or str(error)
         raise RuntimeError(f"Zeta compiled-loop build failed: {detail}") from error
     return stdout
+
+
+def _open_cache_lock(path: Path, deadline: float | None) -> TextIO:
+    """Open and exclusively lock the cache file, closing it on an interrupted wait."""
+    lock = path.open("a")
+    try:
+        lock_deadline = time.perf_counter() + _remaining(deadline)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock
+            except BlockingIOError:
+                time.sleep(min(0.01, _remaining(lock_deadline)))
+    except BaseException:
+        lock.close()
+        raise
 
 
 def _load(deadline: float | None) -> tuple[Callable, tuple[str, str]]:
@@ -119,14 +136,7 @@ def _load(deadline: float | None) -> tuple[Callable, tuple[str, str]]:
     cache = Path(os.environ.get("ZETA_LOOP_CACHE_DIR", str(base / "freespace-sim" / "zeta-loop")))
     cache.mkdir(parents=True, exist_ok=True)
     binary = cache / (short_name + sysconfig.get_config_var("EXT_SUFFIX"))
-    with (cache / (short_name + ".lock")).open("a") as lock:
-        lock_deadline = time.perf_counter() + _remaining(deadline)
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                time.sleep(min(0.01, _remaining(lock_deadline)))
+    with _open_cache_lock(cache / (short_name + ".lock"), deadline):
         _remaining(deadline)
         if not binary.exists():
             started = time.perf_counter()

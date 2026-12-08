@@ -217,7 +217,7 @@ echo "run folder: $FOLDER"
 
 # After the whole array finishes, confirm no index rows were lost to the race, then compare:
 #   python -c "from freespace_sim import runs; d=runs.load_index(); \
-#              print(d[d.tag=='$TAG'][['seed','n_accepted','mean_total_delay_s','wall_seconds']])"
+#              print(d[d.tag=='$TAG'].filter(items=['seed','n_accepted','mean_total_delay_s','search_s','wall_seconds']))"
 #   python -m experiments.readouts.compare --tag "$TAG" --by seed
 # Expect one row per array task. Missing rows = the index race; the run FOLDERS are intact
 # either way (each is self-contained), so nothing is unrecoverable.

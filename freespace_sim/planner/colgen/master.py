@@ -17,7 +17,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
@@ -511,6 +511,18 @@ class _GurobiUnavailable(RuntimeError):
     """Raised only for import, environment, or license failures."""
 
 
+def _gurobi_module() -> Any:
+    """Import the optional solver at the point its first backend needs it."""
+    import gurobipy
+
+    return gurobipy
+
+
+def _gurobi_model(gp: Any, name: str) -> Any:
+    """Construct a model in the same default environment as every master solve."""
+    return gp.Model(name)
+
+
 class GurobiBackend:
     """Persistent native-maximize Gurobi backend with a real MIP start."""
 
@@ -546,13 +558,13 @@ class GurobiBackend:
         self.time_limit_s = float(time_limit_s)
         self.seed = operator.index(seed)
         try:
-            import gurobipy as gp
+            gp = _gurobi_module()
         except ImportError as exc:  # pragma: no cover - depends on local optional package
             raise _GurobiUnavailable("gurobipy is not installed") from exc
 
         self._gp = gp
         try:
-            model = gp.Model("colgen-rmp")
+            model = _gurobi_model(gp, "colgen-rmp")
         except gp.GurobiError as exc:  # pragma: no cover - depends on local license
             raise _GurobiUnavailable(f"Gurobi could not start: {exc}") from exc
         self._model = model
@@ -742,7 +754,7 @@ class GurobiBackend:
             is_capacity = np.zeros(len(constraints), dtype=bool)
             is_capacity[capacity_index] = True
 
-            dual = gp.Model(name)
+            dual = _gurobi_model(gp, name)
             dual.Params.OutputFlag = 0
             dual.Params.Threads = gurobi_threads()
             dual.Params.Seed = self.seed

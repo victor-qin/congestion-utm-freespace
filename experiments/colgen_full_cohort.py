@@ -13,6 +13,11 @@ are timed around the solve call alone. Only the pricing differs: ``--pricing dp`
 ``--pricing dp,zeta`` runs each arm in turn, each in a fresh interpreter, writing
 ``<out stem>-<arm>.json``, so a single job measures both arms on the same node.
 
+``--stop-after prepare`` loads the input and selected solver and prepares the Cython
+extension when required. ``--stop-after warmup`` additionally runs the two-flight case.
+Both modes write a preparation report without starting the cohort solve. In a normal run,
+``solve_s`` spans the real cohort call, including its workers and any first use there.
+
 ``--options-file`` takes JSON ``{"params": {...}, "zeta_options": {...}}`` keyed by
 ColGenParams and ZetaOptions field names of the checkout that runs (so a branch's own fields,
 such as ``price_snap``, pass through); lists become tuples for tuple fields. Precedence, low to
@@ -34,6 +39,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import asdict, fields, is_dataclass, replace
 import hashlib
 import json
@@ -47,6 +54,31 @@ import subprocess
 import sys
 import time
 from typing import Any
+
+if __package__:
+    from .search_warmup import warm_case
+else:  # Direct script invocation puts the experiments directory on sys.path.
+    from search_warmup import warm_case
+
+_events: list[dict[str, Any]] | None = (
+    [] if __name__ == "__main__" and os.environ.get("COHORT_PHASE_TRACE") == "1" else None
+)
+
+
+def _mark(name: str, *, ns: int | None = None, **fields: Any) -> None:
+    """Buffer parent-process milestones on the clock shared with the study launcher."""
+    if _events is not None:
+        _events.append({"name": name, "ns": time.monotonic_ns() if ns is None else ns, **fields})
+
+
+def _finish_trace(out: Path) -> None:
+    """Write the buffered timeline after the last requested phase."""
+    if _events is not None:
+        _mark("trace_finishing")
+        write_new(out.with_suffix(".trace.json"), json.dumps(_events).encode())
+
+
+_mark("module_loaded")
 
 for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
               "NUMBA_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -367,24 +399,6 @@ def size_search_memory(
     }
 
 
-def warm_case(cfg: Any, params: Any) -> tuple[Any, list[Any], Any]:
-    """Two small crossing flights that absorb first-use compile and import cost untimed."""
-    from freespace_sim.planner import hexgrid as hg
-    from freespace_sim.types import FlightRequest, vec
-
-    warm_cfg = replace(cfg, max_ground_delay_s=32.0, max_detour_factor=3.0)
-
-    def point(q: int, r: int) -> Any:
-        """Put one endpoint on the unchanged physical lattice."""
-        return vec(*hg.hex_center(q, r, hg.circumradius(warm_cfg)), warm_cfg.ground_level_m)
-
-    requests = [FlightRequest(0, point(-2, 0), point(2, 0), 0.0, 0.0),
-                FlightRequest(1, point(0, -2), point(0, 2), 0.0, 0.0)]
-    warm_params = replace(params, n_pricing_workers=0, max_air_overrun_hops=1,
-                          time_limit_s=60.0, ip_time_limit_s=5.0, ip_reserve_s=6.0)
-    return warm_cfg, requests, warm_params
-
-
 def peak_rss_bytes() -> dict[str, int]:
     """Peak RSS of this process and of its largest finished child (Linux reports KiB)."""
     scale = 1 if sys.platform == "darwin" else 1024
@@ -430,6 +444,8 @@ def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
     frozen_input = args.out.with_name(f"{args.out.stem}-input.json")
     write_new(frozen_input, args.input.read_bytes())
     shared = ["--input", str(frozen_input), "--workers", str(args.workers)]
+    if args.stop_after:
+        shared += ["--stop-after", args.stop_after]
     if args.gurobi_threads is not None:
         shared += ["--gurobi-threads", str(args.gurobi_threads)]
     if args.options_file is not None:
@@ -455,14 +471,28 @@ def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
         subprocess.run(command, check=True)
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Run one timed, audited full-cohort solve and write its evidence as JSON."""
+def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int], None] | None = None) -> None:
+    """Run one fixed cohort through the requested timing boundary.
+
+    Parameters
+    ------------
+    - argv (list[str] | None): CLI arguments, defaulting to the current command line.
+    - report_imports (Callable | None): import-study callback receiving the output path
+      and flight count. When provided, finish immediately after loading the solver.
+
+    Return
+    --------
+    - output (None): writes a preparation, solve or import-study report.
+    """
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--pricing", required=True,
                         help="dp, zeta, or a comma-separated sequence such as dp,zeta")
+    parser.add_argument("--stop-after", choices=("prepare", "warmup"),
+                        help="write a setup report after loading the input and required native "
+                             "code, or after the additional two-flight warm-up")
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--gurobi-threads", type=int, default=None,
                         help="master LP/IP threads; default keeps COLGEN_GUROBI_THREADS or the solver default")
@@ -481,10 +511,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--parent-reserve-gib", type=float, default=None,
                         help="parent peak set aside before splitting memory over workers")
     args = parser.parse_args(argv)
+    _mark("arguments_parsed")
     arms = args.pricing.split(",")
     if not arms or any(arm not in ("dp", "zeta") for arm in arms):
         raise SystemExit("--pricing takes dp, zeta, or a comma-separated sequence of them")
     param_overrides, zeta_overrides, options_record = resolve_overrides(args)
+    _mark("option_imports_resolved")
     if len(arms) > 1:
         run_sequence(args, arms)
         return
@@ -495,6 +527,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.gurobi_threads is not None:
         os.environ["COLGEN_GUROBI_THREADS"] = str(args.gurobi_threads)
     input_bytes = args.input.read_bytes()
+    _mark("input_read")
 
     from freespace_sim.planner.colgen.objective import cost_model
     from freespace_sim.planner.colgen.params import ColGenParams
@@ -502,6 +535,7 @@ def main(argv: list[str] | None = None) -> None:
     from freespace_sim.planner.colgen.zeta import ZetaOptions
     from freespace_sim.verify import find_interflight_conflict
 
+    _mark("audit_imports_loaded")
     started = time.monotonic()
     cfg, requests, terms, captured = load_input(input_bytes, args.count)
     names = {field.name for field in fields(ColGenParams) if field.init}
@@ -523,14 +557,11 @@ def main(argv: list[str] | None = None) -> None:
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
     input_s = time.monotonic() - started
+    _mark("input_rebuilt")
 
     if args.pricing == "zeta":
         from freespace_sim.planner.colgen.zeta_solver import solve_zeta
         from freespace_sim.planner.zeta.native import prepare_compiled_loop
-
-        # Only the compiled loop needs the native build (and a C compiler).
-        if options.compiled_loop:
-            prepare_compiled_loop()
 
         def solve(reqs: Any, config: Any, statics: Any, solve_params: Any) -> Any:
             """Run the Zeta pricing solve."""
@@ -553,16 +584,55 @@ def main(argv: list[str] | None = None) -> None:
             dp_rounds.clear()
             return ColGenSolver().solve(reqs, config, statics, solve_params, on_iteration=record_round)
 
-    warm_cfg, warm_requests, warm_params = warm_case(cfg, params)
-    warm_started = time.monotonic()
-    solve(warm_requests, warm_cfg, (), warm_params)
-    warmup_s = time.monotonic() - warm_started
+    _mark("solver_imported")
+    if report_imports is not None:
+        report_imports(args.out, len(requests))
+        return
 
-    print(json.dumps({"event": "solve_start", "pricing": args.pricing,
-                      "flights": len(requests)}), flush=True)
-    solve_started = time.monotonic()
-    result = solve(requests, cfg, terms, params)
-    solve_s = time.monotonic() - solve_started
+    native_prepare_s = 0.0
+    artifact = None
+    warmup_s = None
+    with ExitStack() as probes:
+        if _events is not None:
+            from analysis.colgen.cohort_phase_probe import install
+            probes.callback(install(_mark))
+        _mark("probe_ready")
+        if options is not None and options.compiled_loop:
+            started = time.monotonic()
+            artifact = prepare_compiled_loop()
+            native_prepare_s = time.monotonic() - started
+        _mark("native_prepared")
+
+        if args.stop_after != "prepare":
+            warm_cfg, warm_requests, warm_params = warm_case(cfg, params)
+            _mark("warmup_start")
+            warm_started = time.monotonic()
+            warm_result = solve(warm_requests, warm_cfg, (), warm_params)
+            if _events is not None:
+                _mark("warm_result", stats={k: v for k, v in warm_result.stats.items()
+                                            if k.endswith("_s") or k == "termination_reason"})
+            del warm_result
+            warmup_s = time.monotonic() - warm_started
+            _mark("warmup_end")
+
+        if args.stop_after is None:
+            print(json.dumps({"event": "solve_start", "pricing": args.pricing,
+                              "flights": len(requests)}), flush=True)
+            solve_started_ns = time.monotonic_ns()
+            result = solve(requests, cfg, terms, params)
+            solve_ended_ns = time.monotonic_ns()
+            solve_s = (solve_ended_ns - solve_started_ns) / 1e9
+            _mark("solve_end", start_ns=solve_started_ns, ns=solve_ended_ns)
+
+    if args.stop_after:
+        setup = {"stopped_after": args.stop_after, "pricing": args.pricing, "flights": len(requests),
+                 "input_sha256": hashlib.sha256(input_bytes).hexdigest(), "params": asdict(params),
+                 "zeta_options": asdict(options) if options is not None else None,
+                 "input_s": input_s, "native_prepare_s": native_prepare_s, "native_artifact": artifact,
+                 "warmup_s": warmup_s, "solve_s": None}
+        write_new(args.out, (json.dumps(json_safe(setup), indent=2) + "\n").encode())
+        _finish_trace(args.out)
+        return
 
     audit_started = time.monotonic()
     by_id = {request.flight_id: request for request in requests}
@@ -587,6 +657,7 @@ def main(argv: list[str] | None = None) -> None:
              "collision_pair": conflict,
              "all_intents_accepted": all(intent.accepted for intent in intents.values()),
              "audit_s": time.monotonic() - audit_started}
+    _mark("external_audit_end")
     stats = dict(result.stats)
     history = stats.pop("history", []) if args.pricing == "zeta" else list(dp_rounds)
     # DP rounds always carry their LP gap; a Zeta solver applies lp_gap only if its rounds do.
@@ -601,7 +672,7 @@ def main(argv: list[str] | None = None) -> None:
         "zeta_option_overrides": zeta_overrides if options is not None else None,
         "options_file": options_record,
         "memory_sizing": sizing,
-        "input_s": input_s, "warmup_s": warmup_s, "solve_s": solve_s,
+        "input_s": input_s, "native_prepare_s": native_prepare_s, "warmup_s": warmup_s, "solve_s": solve_s,
         "termination_reason": stats.get("termination_reason"),
         "peak_rss_bytes": peak_rss_bytes(), "audit": audit,
         "history": [{key: value for key, value in row.items()
@@ -611,13 +682,31 @@ def main(argv: list[str] | None = None) -> None:
                   if not key.endswith("_flight_records")},
         "hostname": socket.gethostname(), "python": sys.version, "platform": platform.platform(),
     }
-    write_new(args.out, (json.dumps(json_safe(report), indent=2) + "\n").encode())
+    _mark("report_assembled")
+    data = (json.dumps(json_safe(report), indent=2) + "\n").encode()
+    _mark("report_encoded")
+    write_new(args.out, data)
+    _mark("report_written", size=len(data))
     print(json.dumps({"event": "done", "solve_s": solve_s, "served": audit["served"],
                       "termination": report["termination_reason"],
                       "collision": conflict is not None}), flush=True)
     if conflict is not None or not audit["all_intents_accepted"]:
         raise SystemExit("audit failed: selected schedule collides or a route was not accepted")
+    _finish_trace(args.out)
 
 
 if __name__ == "__main__":
-    main()
+    if not __package__:  # Direct-file invocations must also load tools from this checkout.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    if os.environ.get("COHORT_IMPORT_STUDY") == "1":
+        from analysis.colgen.cohort_import_study import run_study
+        run_study(sys.argv[1:])
+    elif os.environ.get("COHORT_PHASE_STUDY") == "1":
+        from analysis.colgen.cohort_phase_study import run_study
+        run_study(sys.argv[1:])
+    elif os.environ.get("COHORT_IMPORT_CHILD") == "1":
+        from analysis.colgen.cohort_import_study import begin_child, finish_child
+        begin_child()
+        main(report_imports=finish_child)
+    else:
+        main()

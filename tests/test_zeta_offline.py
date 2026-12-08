@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from experiments.colgen_full_cohort import json_safe
-from experiments.prepare_offline_flights import prepare
+from experiments.prepare_offline_flights import ensure_prepared, prepare
 from freespace_sim.planner.colgen.network import RowIndex, build_flight_graph
 from freespace_sim.planner.colgen.zeta import ZetaGraph, ZetaOptions, price_zeta
 from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool, build_seed_columns
@@ -54,6 +54,23 @@ def test_prepare_worker_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         )
 
 
+def _check_forward_distances(graph: ZetaGraph, tables: dict) -> None:
+    """Check reachable cells and remaining metres by relaxing edges in the flight direction."""
+    cells = graph.cells
+    for start in cells:
+        lengths = {start: 0.0}
+        for _ in range(len(cells) - 1):
+            for node, length in list(lengths.items()):
+                for target in graph.neighbors(node):
+                    step = math.dist(graph.point(node), graph.point(target))
+                    lengths[target] = min(lengths.get(target, math.inf), length + step)
+        for goal, table in tables.items():
+            if goal not in lengths:
+                assert start not in table
+            else:
+                assert -1e-10 <= lengths[goal] - table[start] / UNITS <= len(cells) / UNITS
+
+
 @pytest.mark.parametrize("forward", [False, True])
 def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
     """Independent forward relaxations check every goal, a hole, and an isolated cell."""
@@ -66,25 +83,38 @@ def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
         RowIndex(),
         ZetaOptions(connection_mode="hex12", forward_cruise=forward),
     )
-    for start in cells:
-        lengths = {start: 0.0}
-        for _ in range(len(cells) - 1):
-            for node, length in list(lengths.items()):
-                for target in graph.neighbors(node):
-                    step = math.dist(graph.point(node), graph.point(target))
-                    lengths[target] = min(lengths.get(target, math.inf), length + step)
-        for goal in cells:
-            table = reverse_distances(graph, goal, None)
-            if goal not in lengths:
-                assert start not in table
-            else:
-                assert -1e-10 <= lengths[goal] - table[start] / UNITS <= len(cells) / UNITS
+    _check_forward_distances(graph, {goal: reverse_distances(graph, goal, None) for goal in cells})
     bound = HubDistanceBound(graph, 0.001, 0.0)
     assert bound.remaining((0, 0), (3, 0)) > 0 and not bound.tables
     live = HubDistanceBound(graph, 0.001, None)
     first = live.remaining((0, 0), (3, 0))
     later = HubDistanceBound(graph, 0.003, None)
     assert first - later.remaining((0, 0), (3, 0)) == pytest.approx(0.002)
+
+
+def test_published_distances_match_each_terminal_lane(tmp_path: Path) -> None:
+    """A reopened cache must give the correct distance to each lane after lanes are reordered."""
+    cfg = _cfg()
+    fg, params = _graph(cfg, dest=(6, 0), overrun=1)
+    terminal = Terminal("hub", radius=80.0)
+    request = replace(fg.request, dest_terminal=terminal)
+    options = ZetaOptions(connection_mode="hex12", forward_cruise=True, hub_distance=True)
+    view, _ = ensure_prepared(tmp_path, [request], cfg, (), params, options, workers=1)
+
+    later = replace(request, t_request=800.0, t_departure=804.0)
+    flight = build_flight_graph(later, cfg, [(later.dest, terminal)], params)
+    graph = ZetaGraph(
+        replace(flight, dest_lanes=flight.dest_lanes[::-1]),
+        cfg,
+        RowIndex({terminal.id: terminal.capacity}),
+        options,
+    )
+    attach_flight(graph, view)
+    goals = {goal for _, goal in graph.destinations}
+    assert len(goals) > 1
+    tables = HubDistanceBound(graph, 0.0, None).tables
+    assert tables.keys() == goals
+    _check_forward_distances(graph, tables)
 
 
 @pytest.mark.parametrize(

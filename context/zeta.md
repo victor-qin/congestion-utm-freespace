@@ -329,6 +329,59 @@ with 50 caps and reduced the gap between the entering LP objective and the
 round upper bound from 0.033481% to 0.027691%. These timings cover the tested
 prototype and exclude offline preparation from pricing time.
 
+### FAA400 full solves on a second demand seed
+
+On the first 400 outbound requests in FCFS order from FAA Wing/Zipline demand seed 1, PR #171
+used **96.6% less wall time in pricing** and **94.0% less wall time for the full solve**
+relative to its base. Both runs started with the same 13,989 seed columns. The base used its
+existing Zeta search and ordinary LP duals. The PR used closest-first ordering and the
+0.001-point gain stop, reverse Dijkstra, eager arrival pruning, minimum-norm LP duals and
+prepared geometry. The comparison measures their combined effect.
+
+| Seed 1, 400 flights | Base `a94f1486` | PR `c0ad9724` |
+|---|---:|---:|
+| Pricing wall time (s) | 1,593.16 | 53.73 |
+| Full solve wall time (s) | 1,729.21 | 103.34 |
+| Full command including startup, warm-up and external audit (s) | 1,734.38 | 108.26 |
+| Pricing rounds | 30 | 2 |
+| Stopping reason | `max_iterations` | `lp_gap` |
+| First-round pricing wall time (s) | 60.21 | 29.39 |
+| First-round expansions | 3,554,139 | 506,221 |
+| Expansions across rounds | 247,731,359 | 1,365,849 |
+| Pricing calls stopped by a search cap | 1,647 | 5 |
+| Flights served | 400 | 400 |
+| Final LP objective (higher is better) | 3,988,940.81 | 3,988,871.98 |
+| Certified maximization upper bound | 4,000,000.00 | 3,990,108.09 |
+| Final integer objective (higher is better) | 3,988,237.73 | 3,988,093.51 |
+| Final LP gap to the certified upper bound | 0.27725% | 0.03099% |
+| Integer gap to the same bound | 0.29492% | 0.05051% |
+
+Over the first two rounds, pricing took 101.76 s on the base and 53.73 s on the PR (47.2%
+less). The full-solve difference also includes the 28 additional rounds on the base. With the
+stronger upper bound the PR met the target at round two. The base returned a feasible integer
+objective 144.22 points higher after 30 rounds. All cap exits were at 100,000 expansions.
+Neither run exhausted all flight searches. Both PR rounds used the selected minimum-norm duals.
+
+Building the seed-1 cache took 66.70 s from command start to exit and wrote 845 MB. The first
+PR run therefore took **174.97 s** with preparation, startup and audit, versus **1,734.38 s**
+on the base (89.9% less elapsed time). Later runs can reuse the prepared files.
+
+Each configuration ran once in a fresh process on an Apple M1 Ultra with 12 pricing workers and
+12 Gurobi 13.0.2 threads. The base ran first. Native binaries were compiled before timing. Full
+solve time includes graph creation, seeding, all master and pricing rounds, final IP and the
+internal audit. Both arms used the same 12-direction graph, turn limit, nominal seeds, price
+snapping, 100,000-expansion and 250,000-label limits, and 0.1% maximization LP-gap target. All
+400 selected intents were accepted in both runs, with zero collisions and capacity violations.
+Timing uncertainty across repetitions and seeds is unmeasured.
+
+The demand generator at `40c25e9e` used the `density_faa_wing_zipline` scenario and 1,200
+seconds of demand. Regenerating seed 0 reproduced the original input byte for byte. Seed 1
+preserved the 182 terminals and changed all 400 selected requests. The full seed-1 input
+SHA-256 was `9fe03cd8f3b84ad7540b262d93762fb8a4841b235c8b0b924732021e44f7950b`.
+
+[Per-round measurements](../analysis/colgen/zeta_faa400_seed1_rounds.csv) include the entering
+LP objective, best upper bound, pricing time and work counts.
+
 ## Comparing fleet policies
 
 ```sh

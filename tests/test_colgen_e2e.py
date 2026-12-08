@@ -720,6 +720,133 @@ def test_zeta_pricing_uses_one_dual_vector_and_its_objective(
         assert result.real_dual_lp.row_duals == master.last_row_duals == {row: 40.0}
 
 
+class _MissedImprovingDeparture(AssertionError):
+    """The master declared convergence while an audited, more valuable departure existed."""
+
+
+@pytest.mark.xfail(strict=True, raises=_MissedImprovingDeparture,
+                   reason="min-norm pricing can stop on the selected dual's residual gap")
+def test_zeta_min_norm_convergence_covers_a_better_departure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An accepted dual objective residual can hide a genuine improving route at a zero gap target."""
+    pytest.importorskip("gurobipy")
+    from freespace_sim.planner.colgen.master import BackendDualSelection, GurobiBackend
+    from freespace_sim.planner.colgen.translate import Column
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.planner.colgen.zeta_solver import ZetaSolveResult, solve_zeta
+
+    cfg = SimConfig(
+        planner="colgen", flight_levels_m=(100.0,), airspace_ceiling_m=125.0,
+        max_ground_delay_s=4.0, dt_s=4.0, cost_ground_delay_per_s=1e-6,
+    )
+    req = FlightRequest(1, _point((0, 0), cfg), _point((1, 0), cfg), 0.0, 0.0)
+    delayed = Column(1, 1, 0, None, None, ((0, 0), (1, 0)), 0.0)
+    params = ColGenParams(
+        solver="gurobi", objective="total_cost", M=100.0, epsilon=1e-6, lp_gap=0.0,
+        gap_metric="revenue", ip_gap=0.0, n_pricing_workers=0, seed_nominal_routes=False,
+        zeta_pricing_gain_stop=0.0, max_air_overrun_hops=0,
+    )
+    options = ZetaOptions(connection_mode="hex12", early_return=True)
+
+    def solve(params: ColGenParams) -> ZetaSolveResult:
+        """Start both solves with only the delayed departure in their route pool."""
+        return solve_zeta([req], cfg, (), params, options=options, seed_columns={1: [delayed]})
+
+    ordinary = solve(params)
+    early = ordinary.columns[1]
+    assert early.departure_step == 0 and ordinary.intents[1].accepted
+    assert ordinary.stats["lp_objective"] == pytest.approx(params.M, abs=1e-9, rel=0)
+    restriction = ordinary.stats["history"][0]["lp_objective"]
+    assert params.M - restriction == pytest.approx(4e-6, abs=1e-9)
+
+    def residual(self: GurobiBackend, objective: float) -> BackendDualSelection:
+        """Return a feasible pricing vector inside the selector's acceptance tolerance."""
+        # Pin just the selector output so a change of Gurobi version cannot mask the case.
+        # The backend accepts this 5e-6 residual at an objective near 100 (limit 1e-5).
+        pi = objective + 5e-6
+        return BackendDualSelection("OPTIMAL", pi, {1: pi}, {})
+
+    monkeypatch.setattr(GurobiBackend, "select_min_norm_duals", residual)
+    selected = solve(replace(params, min_norm_duals=True))
+    first = selected.stats["history"][0]
+    assert first["dual_selection"] == "min_norm" and first["lp_objective"] == restriction
+    assert params.M - early.delay_s - first["dual_objective"] < 0
+    if (selected.stats["termination_reason"] == "converged"
+            and selected.stats["lp_objective"] < params.M - params.epsilon):
+        raise _MissedImprovingDeparture(
+            f"Declared convergence at {selected.stats['lp_objective']:.9f} "
+            f"with upper bound {selected.stats['upper_bound']:.9f}. "
+            f"The accepted on-time departure earns {params.M - early.delay_s:.9f}."
+        )
+
+
+class _MissedPricedRoute(AssertionError):
+    """The solver certified a route pool whose LP revenue can still increase."""
+
+
+@pytest.mark.xfail(strict=True, raises=_MissedPricedRoute,
+                   reason="a complete pricing sweep can mask the minimum-norm dual objective residual")
+def test_zeta_min_norm_convergence_covers_fractional_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An exhaustive catalogue isolates the stopping decision with a real Gurobi LP and QP."""
+    pytest.importorskip("gurobipy")
+    from freespace_sim.planner.colgen import zeta_solver
+    from freespace_sim.planner.colgen.network import RowKey
+    from freespace_sim.planner.colgen.translate import Column
+    from freespace_sim.planner.colgen.zeta import ZetaPricingResult
+    from freespace_sim.planner.colgen.zeta_pool import ZetaSeedResult
+
+    params = ColGenParams(solver="gurobi", min_norm_duals=True, gap_metric="revenue",
+                          lp_gap=0.0, ip_gap=0.0, zeta_pricing_gain_stop=0.0)
+    cfg = SimConfig()
+    last = 19
+    requests = [FlightRequest(i, _point((0, 0), cfg), _point((1, 0), cfg), 0.0, 0.0)
+                for i in range(last + 1)]
+    claims = {(i, k): set() for i in range(last + 1) for k in (0, 1)}
+
+    def share_cell(cell: int, routes: list[tuple[int, int]]) -> None:
+        """Give exactly these routes the same unit-capacity cell-time reservation."""
+        for route in routes:
+            claims[route].add(RowKey.cell((cell, 0), 0, 0))
+
+    # If x_i is the fraction using option 1, these conflicts impose x_0 <= x_1
+    # and x_i + x_(i+1) <= x_(i+2). Hence at optimum x_0 = 1/4181 < 0.001.
+    share_cell(0, [(0, 1), (1, 0)])
+    for i in range(last - 2):
+        share_cell(i + 1, [(i, 1), (i + 1, 1), (i + 2, 0)])
+    share_cell(last - 1, [(0, 1), (last, 1)])
+    penalties = {(0, 0): 10.0, (last, 0): 8.0}
+    seeds = {i: tuple(Column(i, k, 0, None, None, ((0, 0), (1, 0)),
+                             penalties.get((i, k), 0.0), frozenset(claims[i, k]))
+                      for k in (0, 1)) for i in range(last + 1)}
+    # The last flight can replace its 8-point fallback at 7.6, saving 0.4/4181 overall.
+    extra = replace(seeds[last][0], departure_step=2, delay_s=7.6)
+
+    def price(graph: SimpleNamespace, rows: dict[RowKey, float], pi: float,
+              params: ColGenParams, **_kwargs) -> ZetaPricingResult:
+        """Compute the exact best reduced cost over every route in this catalogue."""
+        routes = seeds[graph.flight_id] + ((extra,) if graph.flight_id == last else ())
+        scored = [(params.M - c.delay_s - pi - sum(rows.get(r, 0.0) for r in c.claims), c)
+                  for c in routes]
+        gain, best = max(scored, key=lambda item: item[0])
+        return ZetaPricingResult(best if gain > params.epsilon else None, gain, gain,
+                                 True, "optimal", 0, 0, 0.0)
+
+    monkeypatch.setattr(zeta_solver, "build_flight_graph", lambda request, *_: request)
+    monkeypatch.setattr(zeta_solver, "ZetaGraph", lambda request, *_: SimpleNamespace(
+        flight_id=request.flight_id, canonical_column=lambda c, _: c,
+        intent=lambda _: SimpleNamespace(accepted=True)))
+    monkeypatch.setattr(zeta_solver, "build_seed_columns", lambda g, *_: ZetaSeedResult(
+        seeds[g.flight_id], None, True, "complete"))
+    monkeypatch.setattr(zeta_solver, "price_zeta", price)
+    monkeypatch.setattr(zeta_solver, "find_interflight_conflict", lambda *_: None)
+    result = zeta_solver.solve_zeta(requests, cfg, (), params)
+    claimed = result.stats["lp_objective"]
+    result.master.add_column(extra)
+    best, _, _ = result.master.solve_lp()
+    if result.stats["termination_reason"] == "converged" and best > claimed + params.epsilon:
+        raise _MissedPricedRoute(f"Reported convergence at {claimed:.9f}. "
+                                 f"One available column raises the LP to {best:.9f}.")
+
+
 def test_zeta_min_norm_requires_a_gurobi_master():
     """Reject the unsupported backend before building graphs or starting workers."""
     from freespace_sim.planner.colgen.zeta_solver import solve_zeta

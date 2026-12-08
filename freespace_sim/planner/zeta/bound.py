@@ -180,6 +180,9 @@ def _distance_error(
                 fraction = k / len(edge.lengths)
                 x, y = a[0] + fraction * dx, a[1] + fraction * dy
                 coordinate = max(coordinate, abs(x), abs(y))
+            # Equal finite floats give an exactly zero rational discrepancy.
+            if x == b[0] and y == b[1] and math.isfinite(x) and math.isfinite(y):
+                continue
             discrepancy = max(discrepancy, abs(Fraction(x) - Fraction(b[0]))
                               + abs(Fraction(y) - Fraction(b[1])))
     def up(value: float) -> float:

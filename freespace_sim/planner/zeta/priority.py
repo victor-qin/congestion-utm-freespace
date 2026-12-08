@@ -79,3 +79,64 @@ class ClosestFirstQueue(Generic[Work]):
                 return entry[3]
             # A newly inserted lower bound or tighter incumbent can shrink the band.
             heapq.heappush(self._outside, (entry, distance))
+
+
+class PruningQueue(ClosestFirstQueue[Work]):
+    """Order work by distance and certify the same entries with arrival floors.
+
+    Attributes
+    ------------
+    - _label_bounds (list[float]): certified floor for each label and its continuations.
+    - _proof (list): certified floor, insertion serial and label for pending entries.
+    """
+
+    def __init__(self, label_bounds: list[float]) -> None:
+        """Track certified floors alongside the distance-ordered work."""
+        super().__init__()
+        self._label_bounds = label_bounds
+        self._proof: list[tuple[float, int, int]] = []
+
+    @classmethod
+    def from_pending(
+        cls, pending: ClosestFirstQueue[Work], label_bounds: list[float],
+    ) -> PruningQueue[Work]:
+        """Adopt all pending work when the arrival proof becomes available.
+
+        Parameters
+        ------------
+        - pending (ClosestFirstQueue): current distance order including deferred scans.
+        - label_bounds (list[float]): strongest inherited floor for each surviving prefix.
+
+        Return
+        --------
+        - queue (PruningQueue): same live entries and insertion order with a proof heap.
+        """
+        queue = cls(label_bounds)
+        queue._serial, queue._live = pending._serial, pending._live
+        queue._raw, queue._outside, queue._eligible = pending._raw, pending._outside, pending._eligible
+        queue._cutoff = pending._cutoff
+        queue._proof = [
+            (max(floor, label_bounds[label]), serial, label)
+            for floor, serial, label, _ in queue._raw if queue._live.get(label) == serial
+        ]
+        heapq.heapify(queue._proof)
+        return queue
+
+    def push(self, floor: float, distance: float, label: int, work: Work) -> None:
+        """Use the parent's arrival floor for every remaining leg of a deferred scan."""
+        super().push(floor, distance, label, work)
+        proof = max(floor, self._label_bounds[label])
+        heapq.heappush(self._proof, (proof, self._live[label], label))
+
+    def floor(self) -> float:
+        """Bound every live item, ignoring obsolete entries after replacement or dominance."""
+        if len(self._proof) > 2 * len(self._live) + 512:
+            self._proof = [e for e in self._proof if self._live.get(e[2]) == e[1]]
+            heapq.heapify(self._proof)
+        while self._proof and self._live.get(self._proof[0][2]) != self._proof[0][1]:
+            heapq.heappop(self._proof)
+        return self._proof[0][0] if self._proof else math.inf
+
+    def pop(self, floor: float, limit: float) -> Work:
+        """Apply the usual closest-first band to the unmodified distance ordering."""
+        return super().pop(super().floor(), limit)

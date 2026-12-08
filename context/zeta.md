@@ -32,6 +32,14 @@ Numerical history-merge uncertainty remains explicit. The unadjusted floor is
 retained separately so the CG adapter preserves its previous floating-point
 bound arithmetic exactly.
 
+Early-return column generation uses `ColGenParams.zeta_pricing_gain_stop`
+(default `0.001` maximization-objective points per flight). If the full-price
+upper bound on any route's reduced cost falls strictly below this value, pricing
+can return `gain_bound`. An available improving column or an exact proof takes
+precedence. A gain-bound exit is incomplete and its actual upper bound enters
+the master's LP certificate. Use zero to continue to the master improvement
+tolerance. The closest-first queue window controls search order separately.
+
 Ordinary price bounds use one shared summation-error allowance for accumulated
 positive charges, global negative credit and the canonical signed union. Prices
 cancel before physical cost is added, with downward rounding at each operation.
@@ -56,6 +64,14 @@ open only by its history-merge allowance (`merge_uncertainty`) counts as settled
 widened bound still enters the Lagrangian bound. Any remaining price-rounding uncertainty
 stays incomplete even when the result also reports a merge allowance. Both cost and revenue gaps are recorded;
 `gap_metric` selects the same threshold scale as DP.
+
+With Gurobi, `--param min_norm_duals=true` selects optimal duals with the
+smallest Euclidean norm of capacity prices. Both serial and pool pricing use
+the selected flight and capacity duals. The round upper bound starts from the
+objective of that same dual vector and adds the positive flight gain bounds.
+Selection failure uses the ordinary LP duals. The round history records the
+selection status and objective, and `result.real_dual_lp` exposes the ordinary
+final-pool LP when the time budget permits it.
 
 Pricing workers keep flight graphs between sweeps, rebalance owners longest-first from the
 previous sweep's task times, receive only columns they lack, and may release least recently
@@ -84,16 +100,10 @@ against that source, and anything reused against current code is recaptured.
 
 ## Traversal for column generation
 
-Use `traversal="best_first"` for column generation. It expands partial routes in
-order of their completion-cost lower bound; this is **best-first**, not breadth-first
-search. It is already the default in `ZetaOptions` and
-`experiments.colgen_full_cohort`. To apply it to an existing sweep configuration,
-change only `traversal`: connection geometry, `forward_cruise`, turn rules and work
-caps remain independent choices. An options-file override is:
-
-```json
-{"zeta_options": {"traversal": "best_first"}}
-```
+The default `traversal="best_first"` selects the partial route or deferred leg
+nearest its destination among entries within 0.001 objective points of the
+smallest pending floor, below the current cutoff. Equal distances use insertion
+order. Stopping and certification use the smallest live bound across all entries.
 
 The opt-in `forward_dp` traversal processes waypoints in forward topological order.
 It can spend its expansion budget on partial routes before reaching a destination.
@@ -259,6 +269,65 @@ more wall than no bound on these mostly capped calls, and turns one capped call
 per mode into a proof. In full column generation on 100 actual flights (turn
 limit and price rounding on, 700k-label cap) the bound halved pricing work:
 813 s instead of 1724 s, with the same LP trajectory, final cost and bound.
+
+### Reverse distances and arrival pruning
+
+Set `hub_distance=true` to use reverse Dijkstra on the flight's directed corridor
+for each destination waypoint. Distances use downward-rounded micrometres.
+The bound applies the current call's arithmetic allowance and falls back to the
+ordinary distance estimate for unsupported geometry or an interrupted build.
+It supports hex12 and compatible full-radius graphs up to two pitches.
+
+With the compiled best-first backend, `arrival_pruning=eager` prepares the
+arrival bound before search. It strengthens pruning and the reported bound while
+preserving distance-based queue order. Pair it with `hub_distance=true` for
+Dijkstra order. `arrival_pruning=lazy` starts the same search and attempts setup
+after `arrival_pruning_after` expansions (default 128). Pending labels, deferred
+legs, histories, work caps and the original deadline carry through activation.
+The default `arrival_pruning=off` retains the existing behavior of
+`completion_bounds`, including arrival in the queue order when explicitly selected.
+
+### Prepare and reuse geometry
+
+Use the same captured demand, count and graph settings for preparation and
+pricing. A preparation builds the union of directed leg shapes and reservation
+footprints, a distance table for each goal, and an unpriced arrival template for
+each eligible spatial graph. The builder selects the cohort in FCFS order before
+zeroing its request clocks. It publishes the completed directory atomically.
+
+```sh
+uv run python -m experiments.prepare_offline_flights \
+  --input experiments/worker_seed_full_input.json --count 100 \
+  --workers 4 --output results/zeta-cache-100
+
+uv run python -m experiments.colgen_full_cohort \
+  --input experiments/worker_seed_full_input.json --count 100 \
+  --pricing zeta --workers 4 --out results/zeta-100.json \
+  --param gap_metric=revenue --zeta-option hub_distance=true \
+  --zeta-option arrival_pruning=eager \
+  --zeta-option offline_cache_dir=results/zeta-cache-100
+```
+
+Both commands support the same `--options-file`, `--param` and `--zeta-option`
+overrides. Omit `offline_cache_dir` to build data on demand. A worker opens
+files at pricing time, checks the source, numerical runtime and graph identity,
+and prices against the current duals. It binds the actual departure window and
+computes its clock-error allowance for each flight. When a period shift cannot
+reproduce exact boundary decisions, it builds absolute landing windows.
+Path roles, walls, time feasibility and reservations are checked during pricing.
+Missing and incompatible records use the ordinary builders. Use a trusted local
+directory created by the preparation command, since flight records use Python
+pickle. Rebuild into a fresh directory after code or geometry changes.
+
+In the December 8 fixed-price study with 12 fresh workers per observation,
+on-demand and prepared storage agreed on routes, claims, bounds and search work
+in all 5,600 calls. For 400 flights, first-round pricing with eager arrival
+pruning took 51.92 s on demand and 42.68 s prepared. Building the 400-flight
+cache took 56.56 s and 783 MB. In the round-23 replay, prepared Dijkstra alone
+took 66.38 s with 68 expansion caps. Adding eager arrival pruning took 71.82 s
+with 50 caps and reduced the gap between the entering LP objective and the
+round upper bound from 0.033481% to 0.027691%. These timings cover the tested
+prototype and exclude offline preparation from pricing time.
 
 ## Comparing fleet policies
 

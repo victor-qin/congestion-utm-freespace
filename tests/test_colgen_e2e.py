@@ -292,6 +292,8 @@ def test_zeta_prototype_files_full_volume_claims_and_respects_terminal_capacity(
         solver="highs", max_air_overrun_hops=0, time_limit_s=25.0,
         ip_time_limit_s=3.0, ip_reserve_s=4.0, iteration_ip_time_limit_s=0.0,
         n_heuristic_tries=4, n_pricing_workers=workers, turn_below_90=turn,
+        # This oracle requires completed pricing in every backend.
+        zeta_pricing_gain_stop=0.0,
     )
     options = ZetaOptions(connection_radius_m=radius, max_expansions=1000, max_labels=10000,
                           backend=backend, lazy_successors=lazy, expire_history=prune_snap,
@@ -384,9 +386,10 @@ def test_zeta_prototype_files_full_volume_claims_and_respects_terminal_capacity(
         assert _max_concurrent(dwells) <= terminal.capacity
 
 
-@pytest.mark.parametrize("stop", ["cap", "merge", "merge-snap"])
+@pytest.mark.parametrize("stop,excess", [
+    (reason, bound) for reason in ("cap", "merge", "merge-snap") for bound in (1.0, 1e-6)
+] + [("gain_bound", 5e-4)])
 @pytest.mark.parametrize("gap_metric", ["cost", "revenue"])
-@pytest.mark.parametrize("excess", [1.0, 1e-6], ids=["loose-bound", "within-lp-gap"])
 @pytest.mark.parametrize("continue_after_improvement", [False, True])
 @pytest.mark.parametrize("early_return", [False, True])
 @pytest.mark.parametrize("backend,lazy", [
@@ -417,7 +420,7 @@ def test_zeta_prototype_keeps_incumbent_without_claiming_capped_convergence(
     params = ColGenParams(
         solver="highs", max_air_overrun_hops=0, time_limit_s=10.0,
         ip_time_limit_s=1.0, ip_reserve_s=2.0, iteration_ip_time_limit_s=0.0,
-        gap_metric=gap_metric, lp_gap=2e-4,
+        gap_metric=gap_metric, lp_gap=0.0 if stop == "gain_bound" else 2e-4,
     )
     options = ZetaOptions(backend=backend, lazy_successors=lazy, early_return=early_return)
     fixed: tuple[frozenset, ...] = ()
@@ -445,7 +448,7 @@ def test_zeta_prototype_keeps_incumbent_without_claiming_capped_convergence(
             extra = 1.0 if stop == "merge-snap" else 0.0
             return replace(result, complete=False, reason="merge_uncertainty",
                            upper_bound=result.upper_bound + excess + extra, merge_error_bound=excess)
-        return replace(result, complete=False, reason="test_work_cap",
+        return replace(result, complete=False, reason="gain_bound" if stop == "gain_bound" else "test_work_cap",
                        upper_bound=result.upper_bound + excess)
 
     monkeypatch.setattr(zeta_solver, "price_zeta", capped)
@@ -460,6 +463,8 @@ def test_zeta_prototype_keeps_incumbent_without_claiming_capped_convergence(
     assert continue_after_improvement or result.stats["objective_cost"] > 0.0
     settled = continue_after_improvement or stop == "merge"
     within_gap = excess < 1e-3 or gap_metric == "revenue"
+    if stop == "gain_bound":
+        within_gap = False
     if stop == "merge-snap":
         # The extra full-price gap leaves 1 or 2 seconds unproven. The 2-second case
         # exceeds this fixture's revenue-gap threshold as well as its cost threshold.
@@ -469,10 +474,11 @@ def test_zeta_prototype_keeps_incumbent_without_claiming_capped_convergence(
     assert all(row["lp_gap"] == row[f"lp_gap_{gap_metric}"] for row in result.stats["history"])
     assert result.stats["pricing_search_complete"] is settled
     assert result.stats["pricing_bound_certified"] is True
-    assert result.stats["capped_searches"] == (stop != "merge")
+    assert result.stats["capped_searches"] == (stop not in {"merge", "gain_bound"})
+    assert result.stats["gain_bound_searches"] == (stop == "gain_bound")
     assert result.stats["merge_allowance_searches"] == stop.startswith("merge")
     assert result.stats["global_cost_lower_bound"] <= result.stats["objective_cost"] + 1e-6
-    if stop == "merge" and not continue_after_improvement:
+    if stop in {"merge", "gain_bound"} and not continue_after_improvement:
         assert result.stats["global_cost_lower_bound"] == pytest.approx(
             max(0.0, result.stats["history"][0]["lp_cost"] - max(0.0, unwidened_bounds[0] + excess)),
             abs=1e-8,

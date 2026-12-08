@@ -63,8 +63,9 @@ def _arrival_floor_kernel(
 ) -> float:
     """Non-terminal ArrivalBound.floor over packed table-id arrays.
 
-    Every operation and its directed rounding match ArrivalBound.floor exactly; the parity
-    test compares both bit for bit. No fast-math: each step rounds once, then moves outward.
+    Evaluated bins use the same directed rounding as ArrivalBound.floor. A later bin
+    needs a strictly lower charge to improve the joint minimum. The parity tests
+    compare against the full scan bit for bit.
 
     Parameters
     ------------
@@ -104,18 +105,39 @@ def _arrival_floor_kernel(
     stop = min(totals.shape[0], _bin_index_kernel(latest, delta) - first_bin + 1)
     if first >= stop:
         return -np.inf
-    units = totals[first:stop].copy()
+    units = totals[first:stop]
+    copied = False
+    # With built totals and unique paid IDs, subtracting a subset of the row
+    # contributions cannot produce a negative bin. A non-increasing ID sequence
+    # might repeat an ID, so preserve the full record-low scan in that case.
+    stop_at_zero = True
+    previous_id = -1
     for index in range(paid.shape[0]):
         row = paid[index]
+        if row <= previous_id:
+            stop_at_zero = False
+        previous_id = row
         weight = row_weight[row]
         if weight != 0:
             begin = max(first, row_begin[row])
             end = min(stop, row_end[row])
+            if begin >= end:
+                continue
+            if not copied:
+                units = units.copy()
+                copied = True
             for position in range(begin, end):
                 units[position - first] -= weight
     joint = np.inf
+    lowest_units = units[0]
     for position in range(stop - first):
-        charge = float(units[position]) * quantum
+        current_units = units[position]
+        # Reachable time and its guarded air cost are nondecreasing with bin
+        # index. A later bin can only improve the joint minimum at a lower charge.
+        if position > 0 and current_units >= lowest_units:
+            continue
+        lowest_units = current_units
+        charge = float(current_units) * quantum
         if couple:
             arrival = max(starts[first + position], earliest)
             elapsed = np.nextafter(arrival - stamp, -np.inf)
@@ -131,6 +153,8 @@ def _arrival_floor_kernel(
         else:
             value = charge
         joint = min(joint, value)
+        if stop_at_zero and current_units == 0:
+            break
     prefix = np.nextafter(np.nextafter(np.nextafter(positive_paid - positive_error, -np.inf)
                                        + negative, -np.inf) - negative_error, -np.inf)
     cost_ceiling = np.nextafter(ground + air_ceiling, np.inf)
@@ -202,8 +226,31 @@ def _attachments(graph: ZetaGraph) -> float:
     return _fraction_down(total)
 
 
-def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeometry | None:
-    """Cache complete arrival intervals containing every accepted continuation.
+@dataclass(slots=True)
+class _ArrivalSpatial:
+    """Price- and clock-independent data for the arrival bound on one spatial graph.
+
+    Attributes
+    ------------
+    - remaining, attachment: guarded distances to the goal and endpoint.
+    - minimum_ratio, maximum_ratio: outward bounds on seconds per metre.
+    - length_error, distance_error, length_ceiling: physical arithmetic allowances in metres.
+    - edge_limit, part_limit: maximum numbers of edges and subparts on a feasible path.
+    """
+
+    remaining: dict[tuple[Cell, Cell], float]
+    minimum_ratio: float
+    maximum_ratio: float
+    length_error: float
+    distance_error: float
+    length_ceiling: float
+    attachment: float
+    edge_limit: int
+    part_limit: int
+
+
+def _arrival_spatial(graph: ZetaGraph, deadline: float | None) -> _ArrivalSpatial | None:
+    """Compute spatial and speed bounds without reading any departure timestamp.
 
     Parameters
     ------------
@@ -212,13 +259,10 @@ def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeome
 
     Return
     --------
-    - output (_ArrivalGeometry | None): static intervals and arithmetic bounds, or None
+    - output (_ArrivalSpatial | None): clock-independent arithmetic bounds, or None
       when finite conservative bounds or the preparation budget cannot be established.
     """
-    cached = getattr(graph, "_arrival_bound_geometry", None)
-    if cached is not None:
-        return cached
-    cfg, fg = graph.cfg, graph.fg
+    cfg = graph.cfg
     if (not math.isfinite(cfg.dt_s) or cfg.dt_s <= 0.0
             or not math.isfinite(cfg.time_buffer_s) or cfg.time_buffer_s < 0.0):
         return None
@@ -236,23 +280,60 @@ def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeome
     part_limit = edge_limit * max(len(edge.lengths) for edge in edges)
     budget = graph.max_length + 1e-7
     length_error = _up(part_limit * math.ulp(budget))
-    ratios = [sum(map(Fraction, edge.durations)) / sum(map(Fraction, edge.lengths))
-              for edge in edges]
+    # Multiplicity does not affect extrema of the exact ratios.
+    timings = {(edge.durations, edge.lengths) for edge in edges}
+    ratios = [sum(map(Fraction, durations)) / sum(map(Fraction, lengths))
+              for durations, lengths in timings]
     fraction = graph.options.speed_fraction if graph.options.arrival_snap_s > 0.0 else 0.0
     slow = 1.0 - fraction
     minimum_ratio = _fraction_down(min(ratios) / Fraction(1.0 + fraction))
     maximum_ratio = _fraction_up(max(ratios) / Fraction(slow))
+    remaining = {
+        (cell, goal): max(0.0, _down(math.dist(graph.point(cell), graph.point(goal))
+                                   - distance_error))
+        for cell in cells for _, goal in graph.destinations
+    }
+    return _ArrivalSpatial(remaining, minimum_ratio, maximum_ratio, length_error,
+                           distance_error, length_ceiling, _attachments(graph), edge_limit, part_limit)
+
+
+@dataclass(slots=True)
+class _ArrivalClock:
+    """Absolute start and end bins with the numerical allowance for this particular clock."""
+
+    earliest: float
+    latest: float
+    time_error: float
+    delta: float
+    first_bin: int
+    bins: int
+
+
+def _arrival_clock(graph: ZetaGraph, spatial: _ArrivalSpatial) -> _ArrivalClock | None:
+    """Choose bins and recompute the arithmetic guard at the actual departure window.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): current flight with absolute departure limits.
+    - spatial (_ArrivalSpatial): clock-independent bounds for this graph.
+
+    Return
+    --------
+    - output (_ArrivalClock | None): bounded bin range or None for an unsupported clock.
+    """
+    cfg, fg = graph.cfg, graph.fg
+    slow = 1.0 - (graph.options.speed_fraction if graph.options.arrival_snap_s > 0.0 else 0.0)
     roots = [(dep + fg.takeoff_steps[0] + steps) * cfg.dt_s
              for dep in (fg.base_step, fg.latest_departure_step)
              for _, _, steps in graph.origins]
     earliest = min(roots)
-    travel = _up(_up(budget + length_error) * maximum_ratio)
+    travel = _up(_up(graph.max_length + 1e-7 + spatial.length_error) * spatial.maximum_ratio)
     scale = _up(2.0 * max(1.0, max(map(abs, roots)) + travel))
     if not math.isfinite(scale):
         return None
     # Covers fsum/division, snap acceptance tolerances, timestamp subtraction and
     # nominal fallback additions. The scale check closes the clock-magnitude bound.
-    time_error = _up(_up(64.0 * (part_limit + edge_limit) * math.ulp(scale)) / slow)
+    time_error = _up(_up(64.0 * (spatial.part_limit + spatial.edge_limit) * math.ulp(scale)) / slow)
     if not math.isfinite(time_error) or time_error >= scale / 4.0:
         return None
     latest = _up(_up(max(roots) + travel) + time_error)
@@ -263,6 +344,14 @@ def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeome
     bins = _bin_index(latest, delta) - first_bin + 1
     if bins <= 0 or bins > 100_000:
         return None
+    return _ArrivalClock(earliest, latest, time_error, delta, first_bin, bins)
+
+
+def _window_rows(
+    graph: ZetaGraph, first_bin: int, delta: float, bins: int, deadline: float | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Build each guaranteed landing period with the canonical absolute-clock endpoint routine."""
+    cfg = graph.cfg
     starts = np.asarray([(first_bin + index) * delta for index in range(bins)])
     firsts, stops = np.empty(bins, dtype=np.int64), np.empty(bins, dtype=np.int64)
     for index, lower in enumerate(starts):
@@ -275,23 +364,54 @@ def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeome
         firsts[index], stops[index] = max(low_rows.start, high_rows.start), min(
             low_rows.stop, high_rows.stop,
         )
-    footprints = frozenset(row[:-1] for row in graph.rows(graph.endpoint(False, earliest)))
+    return starts, firsts, stops
+
+
+def _finish_geometry(
+    graph: ZetaGraph, spatial: _ArrivalSpatial, clock: _ArrivalClock,
+    arrays: tuple[np.ndarray, np.ndarray, np.ndarray], deadline: float | None,
+    footprints: frozenset[tuple[object, ...]] | None = None,
+) -> _ArrivalGeometry | None:
+    """Use the canonical destination footprint before publishing the completed table."""
+    if footprints is None:
+        footprints = frozenset(row[:-1] for row in graph.rows(graph.endpoint(False, clock.earliest)))
     if not footprints:
         return None
-    remaining = {
-        (cell, goal): max(0.0, _down(math.dist(graph.point(cell), graph.point(goal))
-                                   - distance_error))
-        for cell in cells for _, goal in graph.destinations
-    }
     result = _ArrivalGeometry(
-        first_bin, delta, starts, firsts, stops, footprints, remaining,
-        minimum_ratio, maximum_ratio, time_error, length_error, distance_error,
-        length_ceiling, _attachments(graph), edge_limit, earliest, latest,
+        clock.first_bin, clock.delta, *arrays, footprints, spatial.remaining,
+        spatial.minimum_ratio, spatial.maximum_ratio, clock.time_error, spatial.length_error,
+        spatial.distance_error, spatial.length_ceiling, spatial.attachment, spatial.edge_limit,
+        clock.earliest, clock.latest,
     )
     if deadline is not None and time.perf_counter() >= deadline:
         return None
     graph._arrival_bound_geometry = result
     return result
+
+
+def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeometry | None:
+    """Cache the completed unpriced table on this clock-bound flight graph."""
+    cached = getattr(graph, "_arrival_bound_geometry", None)
+    if cached is not None:
+        return cached
+    if getattr(graph, "_offline_arrival_record", None) is not None:
+        from .offline_flight import load_arrival
+        load_arrival(graph, deadline=deadline)
+        cached = getattr(graph, "_arrival_bound_geometry", None)
+        if cached is not None:
+            return cached
+        if deadline is not None and time.perf_counter() >= deadline:
+            return None
+    spatial = _arrival_spatial(graph, deadline)
+    if spatial is None:
+        return None
+    clock = _arrival_clock(graph, spatial)
+    if clock is None:
+        return None
+    arrays = _window_rows(graph, clock.first_bin, clock.delta, clock.bins, deadline)
+    if arrays is None:
+        return None
+    return _finish_geometry(graph, spatial, clock, arrays, deadline)
 
 
 @dataclass(slots=True)
@@ -475,9 +595,8 @@ class ArrivalBound:
     ) -> float:
         """Lower-bound every canonical completion, discounting rows already paid once.
 
-        _arrival_floor_kernel mirrors the non-terminal branch operation for operation, so
-        an edit here must be made there too; the parity asserts in
-        tests/test_zeta_search.py (_check_anyangle_completion_bounds) compare both bit for bit.
+        The compact kernel skips bins dominated by earlier charges. Its directed rounding
+        must agree with this full scan. Tests compare the two floors bit for bit.
 
         Parameters
         ------------

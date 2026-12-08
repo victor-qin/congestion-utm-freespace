@@ -129,6 +129,9 @@ class LatticeDistanceBound:
         )
         if not math.isfinite(correction):
             return None
+        if options.hub_distance:
+            from .hub_distance import HubDistanceBound
+            return HubDistanceBound(graph, correction, deadline)
         return cls(graph, correction)
 
     def remaining(self, source: Cell, goal: Cell) -> float:

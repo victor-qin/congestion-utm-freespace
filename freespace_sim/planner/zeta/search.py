@@ -8,11 +8,12 @@ over the configured finite route and timing choices.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import heapq
 import itertools
 import math
 import operator
+from pathlib import Path
 import time
 from typing import AbstractSet
 
@@ -62,6 +63,13 @@ class ZetaOptions:
       origin-to-destination XY direction on every cruise waypoint link.
     - lattice_distance_bound (bool): strengthen remaining distance on supported
       twelve-direction step sets, with conservative numerical and endpoint guards.
+    - hub_distance (bool): use guarded reverse-Dijkstra distances on the flight corridor
+      wherever the lattice-distance proof applies.
+    - arrival_pruning (str): "off", "eager", or "lazy". Eager and lazy use arrival
+      prices only to prune and certify the compact best-first search, preserving its
+      distance order. Lazy activates after arrival_pruning_after expansions.
+    - arrival_pruning_after (int): expansion threshold for in-place lazy activation.
+    - offline_cache_dir (str | None): trusted, immutable directory of prepared geometry.
     - merge_shorter_histories (bool): retain guarded equal-price prefixes no longer
       in either accumulated length, with the same whole-route numerical allowance.
     - traversal (str): ``best_first`` (default, recommended for column-generation pricing)
@@ -115,6 +123,15 @@ class ZetaOptions:
     turn_below_90: bool = False
     price_snap: bool = False
     target_cutoff: bool = False
+    hub_distance: bool = False
+    arrival_pruning: str = "off"
+    arrival_pruning_after: int = 128
+    offline_cache_dir: str | None = None
+
+    @property
+    def requested_bounds(self) -> tuple[str, ...]:
+        """Include the arrival proof when requested solely for pruning."""
+        return ("arrival",) if self.arrival_pruning != "off" else self.completion_bounds
 
     def __post_init__(self) -> None:
         """Reject nonfinite geometry and invalid enabled compute limits."""
@@ -166,6 +183,15 @@ class ZetaOptions:
         if (len(set(choices)) != len(choices)
                 or any(name not in {"arrival", "resource", "selected", "crossing"} for name in choices)):
             raise ValueError("completion_bounds must contain distinct supported bound names")
+        if self.arrival_pruning not in ("off", "eager", "lazy"):
+            raise ValueError("arrival_pruning must be 'off', 'eager' or 'lazy'")
+        if self.arrival_pruning != "off" and (
+            self.backend != "compiled" or self.traversal != "best_first"
+            or choices not in ((), ("arrival",))
+        ):
+            raise ValueError("arrival_pruning requires compiled best_first with only the arrival bound")
+        if operator.index(self.arrival_pruning_after) < 0:
+            raise ValueError("arrival_pruning_after must be nonnegative")
         object.__setattr__(self, "completion_bounds", choices)
 
 
@@ -249,6 +275,7 @@ class _Part:
     duration: float
     length: float
     terminal_id: object
+    offline_cells: tuple[tuple[int, int, int], ...] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,7 +489,17 @@ class ZetaGraph:
         """
         key = source, target, first, last
         if key in self._edges:
-            return self._edges[key]
+            cached = self._edges[key]
+            reader = getattr(self, "_offline_leg_reader", None)
+            if reader is not None and cached and cached[0].offline_cells is None:
+                stored = reader.get(source, target)
+                if stored is not None:
+                    # Seeding may have already checked the wall/terminal roles for this edge.
+                    self._edges[key] = cached = tuple(
+                        replace(part, offline_cells=cells)
+                        for part, cells in zip(cached, stored[1], strict=True)
+                    )
+            return cached
         if source not in self.cells or target not in self.neighbors(source):
             return None
         a, b = self.point(source), self.point(target)
@@ -474,7 +511,13 @@ class ZetaGraph:
         total = math.sqrt(dx * dx + dy * dy)
         nsub = max(1, math.ceil(total / cfg.corridor_segment_len_m))
         shared = None
-        if self.options.leg_cache:
+        offline_cells = None
+        offline = getattr(self, "_offline_leg_reader", None)
+        if offline is not None:
+            stored = offline.get(source, target)
+            if stored is not None:
+                shared, offline_cells = stored
+        if shared is None and self.options.leg_cache:
             from .leg_cache import get_leg
             shared = get_leg(a, b, cfg)
         parts = []
@@ -508,7 +551,8 @@ class ZetaGraph:
             if self._hits_static_wall(volume):
                 self._edges[key] = None
                 return None
-            parts.append(_Part(volume.shape, duration, length, tag))
+            parts.append(_Part(volume.shape, duration, length, tag,
+                               None if offline_cells is None else offline_cells[k - 1]))
         self._edges[key] = tuple(parts)
         return self._edges[key]
 
@@ -696,6 +740,9 @@ def search(
       A threshold discovery can return incomplete. ``no_improvement`` certifies the
       supplied target only; setting target_cost=None seeks the best route.
     """
+    if graph.options.offline_cache_dir:
+        from .offline_flight import attach_flight
+        attach_flight(graph, Path(graph.options.offline_cache_dir), deadline=deadline)
     if not graph.options.leg_cache and not graph.options.persistent_timing_cache:
         return _search(graph, prices, settings, known_routes=known_routes,
                            forbidden_rows=forbidden_rows, deadline=deadline)
@@ -1024,7 +1071,7 @@ def _search(
         # Roots are not built yet; retain the same global floor used on interrupted setup.
         return finish(False, "improving_column", global_floor)
 
-    if graph.options.lattice_distance_bound:
+    if graph.options.lattice_distance_bound or graph.options.hub_distance:
         from .lattice_bound import LatticeDistanceBound
         bound_started = time.perf_counter()
         lattice_bound = LatticeDistanceBound.build(graph, model, prices, history_guard,

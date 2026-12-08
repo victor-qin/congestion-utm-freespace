@@ -46,6 +46,70 @@ def test_near_best_queue_prefers_closest_and_preserves_the_global_bound() -> Non
     assert not queue
 
 
+def test_lazy_activation_preserves_pending_scans_ready_labels_and_serials():
+    """Activating after a pop must conserve the remaining work, eligibility and FIFO ties."""
+    from freespace_sim.planner.zeta.priority import ClosestFirstQueue, PruningQueue
+
+    order = ClosestFirstQueue()
+    for label in range(6):
+        order.push(1.0 if label != 5 else 1.01, 3., label, ("ready", label))
+    assert order.pop(order.floor(), 100.) == ("ready", 0)
+    order.push(1.0, 3., 0, ("scan", 0))
+    order.push(1.0, 3., 2, ("scan", 2))
+    order.discard(3)
+    proof = PruningQueue.from_pending(order, [3., 3., 3., 0., 3., 1.01])
+    assert proof.floor() == 1.01
+    assert proof.pop(proof.floor(), 100.) == ("ready", 1)
+    proof.push(1.0, 3., 1, ("scan", 1))
+    assert [proof.pop(proof.floor(), 100.) for _ in range(4)] == [
+        ("ready", 4), ("scan", 0), ("scan", 2), ("scan", 1),
+    ]
+    assert proof.pop(proof.floor(), 100.) == ("ready", 5)
+    assert not proof
+
+
+def test_lazy_activation_shared_cap_and_build_deadline(monkeypatch):
+    """A cutoff skips setup when capped; a deadline during setup retains the original frontier."""
+    from freespace_sim.planner.zeta.completion import CompletionBounds
+
+    cfg = _cfg(max_ground_delay_s=8., max_detour_factor=2.)
+    fg, params = _graph(cfg, dest=(2, 0), overrun=1)
+    rows = network_mod.RowIndex()
+    opts = ZetaOptions(backend="compiled", compiled_loop=True, arrival_pruning="lazy",
+                       arrival_pruning_after=1,
+                       max_expansions=1, lazy_successors=True, turn_below_90=True)
+    columns = _exhaustive_anyangle_columns(fg, cfg, params, rows, 480., opts)
+    universe = sorted({r for c in columns for r in c.claims})
+    prices = {r:(-0.25 if i % 19 == 0 else 1.25 if i % 5 == 0 else .5)
+              for i,r in enumerate(universe)}
+    optimum = max(params.M - c.delay_s - math.fsum(prices[r] for r in c.claims) for c in columns)
+    clock = time.perf_counter
+    expired = False
+    deadline = clock() + 30.
+    monkeypatch.setattr(time, "perf_counter", lambda: deadline + 1 if expired else clock())
+    prepare = CompletionBounds.build
+    attempts = []
+
+    def prepare_once(*args):
+        """Advance the controlled clock just after an actual priced table becomes available."""
+        nonlocal expired
+        attempts.append(True)
+        table = prepare(*args)
+        assert table.table_states > 0
+        expired = True
+        return table
+
+    monkeypatch.setattr(CompletionBounds, "build", staticmethod(prepare_once))
+    before = price_zeta(ZetaGraph(fg, cfg, rows, opts), prices, 0., params, deadline=deadline)
+    assert before.reason == "search_cap" and not before.complete
+    assert before.expanded == 1 and not attempts and before.upper_bound >= optimum - 1e-8
+    after = price_zeta(ZetaGraph(fg, cfg, rows, replace(opts,max_expansions=None)),
+                       prices, 0., params, deadline=deadline)
+    assert after.reason == "deadline" and not after.complete
+    assert attempts == [True] and after.expanded == before.expanded and after.generated == before.generated
+    assert after.upper_bound == before.upper_bound and after.upper_bound >= optimum - 1e-8
+
+
 def _cfg(**overrides) -> SimConfig:
     values = {
         "planner": "colgen",
@@ -63,6 +127,61 @@ def _cfg(**overrides) -> SimConfig:
 def _point(cell, cfg):
     x, y = hg.hex_center(*cell, hg.circumradius(cfg))
     return vec(x, y, cfg.ground_level_m)
+
+
+@pytest.mark.parametrize("backend,native,traversal", [
+    ("reference", False, "best_first"), ("compiled", False, "best_first"),
+    ("compiled", True, "best_first"), ("compiled", True, "forward_dp"),
+])
+@pytest.mark.parametrize("snap", [False, True])
+def test_gain_stop_keeps_full_price_bound_and_exact_search(
+    backend: str, native: bool, traversal: str, snap: bool,
+) -> None:
+    """A strict gain threshold may leave work open, including withheld signed prices."""
+    if backend == "compiled":
+        pytest.importorskip("numba")
+    if native:
+        pytest.importorskip("Cython")
+    cfg = _cfg(max_ground_delay_s=0.0)
+    fg, params = _graph(cfg, dest=(2, 0), overrun=1)
+    rows = network_mod.RowIndex()
+    opts = ZetaOptions(backend=backend, compiled_loop=native, traversal=traversal,
+                       forward_cruise=True, connection_mode="hex12", early_return=True,
+                       price_snap=snap)
+    graph = ZetaGraph(fg, cfg, rows, opts)
+    seed = graph.seed_columns(params)[0]
+    prices = {row: 1.0 for row in seed.claims if row[1:3] == fg.dest_cell}
+    assert prices
+    credit = min(seed.claims - prices.keys())
+    prices[credit] = -5e-5
+    pi_f = params.M - 0.0005
+    routes = _exhaustive_anyangle_columns(fg, cfg, params, rows, opts.connection_radius_m, opts)
+    optimum = max(params.M - pi_f - c.delay_s - math.fsum(prices.get(r, 0) for r in c.claims)
+                  for c in routes)
+
+    bounded = price_zeta(graph, prices, pi_f, params, known_columns=(seed,))
+    assert bounded.reason == "gain_bound" and not bounded.complete
+    assert params.epsilon < bounded.upper_bound < params.zeta_pricing_gain_stop
+    assert bounded.upper_bound >= optimum
+    assert bounded.expanded == 0
+    assert bounded.snapped_negative_mass == (-5e-5 if snap else 0.0)
+
+    # Equality must explore the next prefix. Switching off the rule must keep the
+    # stricter pricing verdict, and asking for the exact optimum must bypass the rule.
+    equal = price_zeta(graph, prices, pi_f, replace(params, zeta_pricing_gain_stop=bounded.upper_bound),
+                       known_columns=(seed,))
+    assert equal.expanded > bounded.expanded
+    exact = price_zeta(ZetaGraph(fg, cfg, rows, replace(opts, early_return=False)), prices, pi_f,
+                       params, known_columns=(seed,))
+    assert exact.reduced_cost == pytest.approx(optimum, abs=1e-8)
+    strict = price_zeta(graph, prices, pi_f, replace(params, zeta_pricing_gain_stop=0.0),
+                        known_columns=(seed,))
+    assert strict.complete and strict.upper_bound <= params.epsilon
+
+    # An already discovered new route above the master's epsilon is still offered.
+    offer = price_zeta(graph, {}, pi_f, params)
+    assert offer.column is not None and params.epsilon < offer.reduced_cost < params.zeta_pricing_gain_stop
+    assert offer.reason in ("optimal", "improving_column")
 
 
 def _graph(cfg, origin=(0, 0), dest=(4, -1), overrun=4, flight_id=1, **kw):
@@ -180,6 +299,8 @@ def _check_price_snap(
     --------
     - output (None): asserts exact reporting, sound and decided certificates.
     """
+    # Isolate the uncertainty due to withheld prices from approximate pricing exits.
+    params = replace(params, zeta_pricing_gain_stop=0)
     model = cost_model(cfg, params)
     eps = params.epsilon
     legal = [c for c in columns if c.claims.isdisjoint(forbidden)]
@@ -303,6 +424,8 @@ def _check_target_cutoff(
     --------
     - output (None): asserts decided verdicts, sound bounds and no extra expansions.
     """
+    # Both arms must decide improvement at the master's epsilon.
+    params = replace(params, zeta_pricing_gain_stop=0)
     model = cost_model(cfg, params)
     eps = params.epsilon
     legal = [c for c in columns if c.claims.isdisjoint(forbidden)]
@@ -649,6 +772,8 @@ def test_anyangle_cancelling_prices_preserve_improvements_and_certificates(
     ("compiled-turn", True, True, False, ("arrival", "resource", "selected", "crossing")),
     ("reference-turn", True, True, False, ("arrival",)),
     ("compiled-turn", True, True, True, ("arrival",)),
+    ("compiled-hex12-turn-prune-eager", True, True, False, ()),
+    ("compiled-hex12-turn-prune-lazy", True, True, True, ()),
 ], ids=["reference-eager", "reference-lazy", "compiled-eager", "compiled-lazy",
         "reference-pruned-snapped", "compiled-pruned-snapped",
         "compiled-loop-eager", "compiled-loop-pruned-snapped", "arrival-bound",
@@ -661,7 +786,8 @@ def test_anyangle_cancelling_prices_preserve_improvements_and_certificates(
         "lattice-radius240-compact", "lattice-forward-hex12-native", "turn-reference-eager",
         "turn-compact-lazy", "turn-native-strong-history", "turn-hex12-reference",
         "turn-lattice-radius240-compact", "turn-lattice-forward-hex12-native",
-        "turn-all-bounds-compact", "turn-arrival-reference", "turn-arrival-native"])
+        "turn-all-bounds-compact", "turn-arrival-reference", "turn-arrival-native",
+        "arrival-prune-eager", "arrival-prune-lazy"])
 def test_anyangle_exact_pricing_matches_exhaustive_physical_walks(
     objective, forbid, merge, terminal, backend, lazy, prune_snap, compiled_loop, completion_bounds,
 ):
@@ -670,6 +796,7 @@ def test_anyangle_exact_pricing_matches_exhaustive_physical_walks(
     Turn variants compare against an independent exhaustive walk over the restricted domain:
     every interior cruise waypoint deflects strictly below 90 degrees.
     """
+    backend, _, arrival_pruning = backend.partition("-prune-")
     turn = backend.endswith("-turn")
     backend = backend.removesuffix("-turn")
     lattice_distance_bound = backend.endswith("-lattice")
@@ -718,6 +845,8 @@ def test_anyangle_exact_pricing_matches_exhaustive_physical_walks(
                           completion_bounds=completion_bounds,
                           leg_cache=shared, persistent_timing_cache=shared,
                           connection_mode=connection_mode, forward_cruise=forward_cruise,
+                          hub_distance=bool(arrival_pruning),
+                          arrival_pruning=arrival_pruning or "off", arrival_pruning_after=2,
                           lattice_distance_bound=lattice_distance_bound, turn_below_90=turn)
     graph = ZetaGraph(fg, cfg, row_index, options)
     columns = _exhaustive_anyangle_columns(fg, cfg, params, row_index, radius, options)
@@ -882,7 +1011,8 @@ def test_anyangle_exact_pricing_matches_exhaustive_physical_walks(
             near_pi = params.M - priced_best - multiple * params.epsilon
             near_optimum = max(params.M - near_pi - column.delay_s
                                - math.fsum(prices[row] for row in column.claims) for column in legal)
-            near = price_zeta(early_graph, prices, near_pi, params, known_columns=(worst,))
+            near = price_zeta(early_graph, prices, near_pi, replace(params, zeta_pricing_gain_stop=0),
+                              known_columns=(worst,))
             assert near.column in legal
             assert near.upper_bound >= near_optimum - 1e-9
             if multiple < 1.0:
@@ -907,9 +1037,14 @@ def test_anyangle_exact_pricing_matches_exhaustive_physical_walks(
             benefit=params.M, cost=0.0, dual_cost=threshold_prices[required_row], pi_f=threshold_pi,
         )
         assert accepted_score <= params.epsilon < search_score
-        borderline = price_zeta(threshold_graph, threshold_prices, threshold_pi, params)
+        borderline = price_zeta(threshold_graph, threshold_prices, threshold_pi,
+                                replace(params, zeta_pricing_gain_stop=0))
         assert borderline.complete and borderline.reason == "optimal"
         assert borderline.reduced_cost == search_score
+        bounded = price_zeta(threshold_graph, threshold_prices, threshold_pi, params)
+        assert bounded.reason in ("optimal", "gain_bound")
+        assert bounded.complete == (bounded.reason == "optimal")
+        assert search_score <= bounded.upper_bound < params.zeta_pricing_gain_stop
 
     # Limits within a sweep must include all unexamined continuations in the certificate.
     capped_runs = [(replace(options, max_expansions=cap), None) for cap in (1, 4, 16)]

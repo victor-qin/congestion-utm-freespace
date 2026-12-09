@@ -2899,11 +2899,9 @@ def test_the_objective_stat_says_which_currency_it_is_in():
 
     assert delay.stats["objective_name"] == "total_delay"
     assert cost.stats["objective_name"] == "total_cost"
-    # One extra hop of air: 4.0 s raw, and cost_air_lateral_per_s = 3.0 against a ground
-    # numeraire of 1.0, so the identical schedule is reported as 12.0 under the weighted
-    # objective. Same seconds flown, a number 3x larger -- which is exactly the trap.
-    assert delay.stats["objective"] == pytest.approx(4.0, abs=1e-8)
-    assert cost.stats["objective"] == pytest.approx(12.0, abs=1e-8)
+    # Both objectives select one extra horizontal hop on this instance.
+    assert delay.stats["objective"] == pytest.approx(cfg.dt_s, abs=1e-8)
+    assert cost.stats["objective"] == pytest.approx(cfg.cost_air_lateral_per_s * cfg.dt_s, abs=1e-8)
 
 
 def test_the_air_time_ceiling_forbids_the_loop_the_ellipse_allows():

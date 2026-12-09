@@ -1,8 +1,8 @@
 """Shared route objective, in one place.
 
 Every reduced cost, every admissible bound, and every master coefficient in column
-generation is built from the same two quantities: seconds spent waiting on the ground and
-seconds spent in the air beyond the reference trajectory (the en-route detour ruler; see
+generation is built from the same quantities: seconds of ground waiting, airborne holding, and
+excess horizontal travel beyond the reference trajectory (the en-route detour ruler; see
 context/figures/enroute_rulers.png).  Because a pricing bound IS the objective as far as
 dominance is concerned, a weight that goes stale at even one call site fails silently: it
 discards the true optimum while the search still reports it proved optimality.
@@ -32,16 +32,24 @@ class CostModel:
     """Weights turning (ground seconds, air seconds) into the quantity colgen minimises.
 
     ``ground_weight`` prices time held on the pad; ``air_weight`` prices time flown beyond
-    the reference trajectory, and equally the loiter that ``air_hold_s`` reports.
+    the reference trajectory. Generated columns have no hover arcs. Translated intents
+    may include airborne holds, which use the configured hover price.
 
     Attributes
     ------------
     - ground_weight (float): cost per second of ground delay.
-    - air_weight (float): cost per second of excess air travel or hold.
+    - air_weight (float): cost per second of excess horizontal travel.
+    - hold_weight (float | None): cost per second of hovering; defaults to air_weight.
     """
 
     ground_weight: float = 1.0
     air_weight: float = 1.0
+    hold_weight: float | None = None
+
+    @property
+    def hover_per_s(self) -> float:
+        """Preserve the common air price for callers supplying only two weights."""
+        return self.air_weight if self.hold_weight is None else self.hold_weight
 
     def evaluate(
         self,
@@ -58,7 +66,7 @@ class CostModel:
 
         return (
             self.ground_weight * ground_s
-            + self.air_weight * air_hold_s
+            + self.hover_per_s * air_hold_s
             + self.air_weight * air_detour_s
         )
 
@@ -80,7 +88,7 @@ class CostModel:
 
 
 #: The equal-weight objective: one second of ground delay costs the same as one second of
-#: excess flight.  This is NOT the cost model the A* planner uses (config's 1:3:3:4
+#: excess flight.  This is NOT the cost model the A* planner uses (config's
 #: per-second weights), nor is it the colgen default -- ``ColGenParams.objective`` ships
 #: ``"total_cost"``.  It stays the module default so every function taking
 #: ``model: CostModel = DELAY_MODEL`` keeps its historical behaviour when called without
@@ -109,8 +117,7 @@ def cost_model(cfg: Any, params: Any = None) -> CostModel:
     Return
     --------
     - output (CostModel): :data:`DELAY_MODEL` for the delay objective, else a model carrying
-      the config's ground/air weights.  Raises ``ValueError`` if the config's air-hold and
-      lateral weights differ, or if either resolved weight is non-positive.
+      the config's ground, lateral, and hold weights. Raises ``ValueError`` for nonpositive weights.
     """
 
     objective = getattr(params, "objective", "total_delay")
@@ -120,15 +127,6 @@ def cost_model(cfg: Any, params: Any = None) -> CostModel:
     ground = float(cfg.cost_ground_delay_per_s)
     lateral = float(cfg.cost_air_lateral_per_s)
     hold = float(cfg.cost_air_hold_per_s)
-    # One air scalar has to cover both, because the model carries a single air weight
-    # and pricing charges it per step of flight.  Config ships them equal (3.0 each); if
-    # that ever diverges, pricing would silently value loiter as cruise, so refuse rather
-    # than guess -- splitting them means splitting the weight, not reinterpreting one.
-    if hold != lateral:
-        raise ValueError(
-            "objective='total_cost' needs cost_air_hold_per_s == cost_air_lateral_per_s "
-            f"(got {hold} and {lateral}); the cost model carries one air weight per step"
-        )
-    if not (ground > 0.0 and lateral > 0.0):
+    if not (ground > 0.0 and lateral > 0.0 and hold > 0.0):
         raise ValueError("cost weights must be positive")
-    return CostModel(ground_weight=ground, air_weight=lateral)
+    return CostModel(ground_weight=ground, air_weight=lateral, hold_weight=hold)

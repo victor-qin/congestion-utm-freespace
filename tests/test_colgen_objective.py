@@ -86,7 +86,7 @@ def test_evaluate_applies_ground_and_air_weights_separately():
 
 
 def test_cost_model_defaults_to_the_configs_weights_not_to_equal_ones():
-    """A default-constructed ``ColGenParams`` prices what the config says, 1:3.
+    """A default-constructed ``ColGenParams`` prices ground, cruise, and hover using the configured rates.
 
     This is the assertion that changed when the default moved off ``total_delay``, and it
     is worth stating as a ratio rather than as an identity: equal weights make
@@ -100,7 +100,7 @@ def test_cost_model_defaults_to_the_configs_weights_not_to_equal_ones():
     assert model is not DELAY_MODEL
     assert model.ground_weight == cfg.cost_ground_delay_per_s
     assert model.air_weight == cfg.cost_air_lateral_per_s
-    assert model.air_weight == 3.0 * model.ground_weight
+    assert model.hover_per_s == cfg.cost_air_hold_per_s
 
     # No params at all still means the historical model: `cost_model` reads
     # `getattr(params, "objective", "total_delay")`, and a caller with no params object is
@@ -110,17 +110,11 @@ def test_cost_model_defaults_to_the_configs_weights_not_to_equal_ones():
     assert cost_model(cfg, ColGenParams(objective="total_delay")) is DELAY_MODEL
 
 
-def test_total_cost_refuses_a_config_the_cost_model_cannot_express():
-    """One air scalar has to cover cruise and loiter, so divergence must raise.
-
-    ``CostModel`` carries a single air weight and pricing charges it per step.  Were hold
-    priced differently from lateral, it would silently bill loiter as cruise -- exactly
-    the class of silent mismatch this module exists to prevent.
-    """
-
+def test_total_cost_prices_hover_independently_of_cruise():
+    """An imported intent may include hovering even though generated columns never hover."""
     cfg = _cfg(cost_air_hold_per_s=5.0, cost_air_lateral_per_s=3.0)
-    with pytest.raises(ValueError, match="cost_air_hold_per_s"):
-        cost_model(cfg, ColGenParams(objective="total_cost"))
+    model = cost_model(cfg, ColGenParams(objective="total_cost"))
+    assert model.evaluate(ground_s=2, air_hold_s=7, air_detour_s=11) == 2 + 5 * 7 + 3 * 11
 
 
 # --------------------------------------------------------- the model reaches every site

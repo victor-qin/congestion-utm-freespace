@@ -107,13 +107,9 @@ class ColGenParams:
     # candidate cap from this (x16), unrelated to rounding -- worth knowing before changing it,
     # since that stage walks flights in order and the cap truncates how many it reaches.
     n_heuristic_tries: int = 16
-    # What the master minimises. `total_cost` weights ground:air 1:3 to match the config dials
-    # (`cost_ground_delay_per_s`, `cost_air_lateral_per_s`); `total_delay` weights them equally,
-    # which is degenerate: `ground + flown` is invariant under a ground-for-air swap, so many
-    # columns tie EXACTLY and the label DP's dominance cannot separate labels the real objective
-    # strictly orders. total_cost also prunes far more (its completion envelope is ~3x shorter),
-    # so benchmarking pricing under total_delay measures the weakest pruning regime, not the
-    # shipped one. See pricing.py.
+    # total_cost prices ground delay and excess cruise time at the configured rates.
+    # total_delay assigns equal weight, so exchanging equal amounts of ground and air
+    # delay creates a tie and can reduce pruning during pricing.
     objective: str = "total_cost"
     # Which scale the lp_gap / ip_gap thresholds use.
     #   "revenue" -- the paper's eqs (10)/(11): (UB - RMP)/RMP on the maximize objective, whose

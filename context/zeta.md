@@ -278,6 +278,15 @@ The bound applies the current call's arithmetic allowance and falls back to the
 ordinary distance estimate for unsupported geometry or an interrupted build.
 It supports hex12 and compatible full-radius graphs up to two pitches.
 
+`ZetaGraph.cells` stays lazy in the parent process so creating flight graphs does
+not materialize corridor sets serially. In `ZetaPricingPool` (and serial
+`build_seed_columns` / `seed_routes`), each worker materializes its assigned
+corridors and precomputes per-goal reverse-Dijkstra tables (`prepare_dijkstra`)
+in parallel during startup. Initial nominal-route seeding (`_static_shortest`)
+uses those precomputed distances and skips unreachable corridor cells, and later
+pricing rounds reuse the cached tables across LP dual updates in memory with no
+disk cache.
+
 With the compiled best-first backend, `arrival_pruning=eager` prepares the
 arrival bound before search. It strengthens pruning and the reported bound while
 preserving distance-based queue order. Pair it with `hub_distance=true` for
@@ -287,102 +296,54 @@ legs, histories, work caps and the original deadline carry through activation.
 The default `arrival_pruning=off` retains the existing behavior of
 `completion_bounds`, including arrival in the queue order when explicitly selected.
 
-### Prepare and reuse geometry
-
-The FAA cohort runner checks the persistent cache before starting a Zeta solve.
-It prepares missing records for enabled features and pins the resulting
-selection of records for the run. The default store is
-`$XDG_CACHE_HOME/congestion-utm/zeta`, or `~/.cache/congestion-utm/zeta`.
-Set `offline_cache_dir` to share a particular store between runs.
-
-| Data | What identifies a record | When it is used |
-|---|---|---|
-| Directed cruise leg and footprint | Source and target hex, grid dimensions, cruise altitude, altitude bands, box dimensions and nominal speed | Constructing or checking an edge during seeding and pricing |
-| Reverse-Dijkstra distances | Allowed cells, directed offsets, pitch and destination hexes | Looking up shortest remaining metres when ranking a partial route |
-| Unpriced landing template | Spatial graph, endpoint geometry and destination row identities, route length budget, speed range, time grid and landing dwell | Binding the actual departure window and pricing its possible landing periods |
-
-A later departure or a different demand seed can reuse all three when these
-inputs match. A wider permitted speed range can rebuild just the landing
-template. A new cohort can reuse individual directed legs from earlier flights.
-Records are versioned by simulator source and numerical runtime. The store must
-be trusted because the flight records use Python pickle.
-
 ```sh
-uv run python -m experiments.prepare_offline_flights \
-  --input experiments/worker_seed_full_input.json --count 100 \
-  --workers 4 --output results/zeta-cache-100
-
 uv run python -m experiments.colgen_full_cohort \
   --input experiments/worker_seed_full_input.json --count 100 \
-  --pricing zeta --workers 4 --out results/zeta-100.json \
+  --pricing zeta --workers 12 --gurobi-threads 12 --out results/zeta-100.json \
   --param gap_metric=revenue --zeta-option hub_distance=true \
-  --zeta-option arrival_pruning=eager \
-  --zeta-option offline_cache_dir=results/zeta-cache-100
+  --zeta-option arrival_pruning=eager
 ```
-
-The standalone preparation command can prewarm all three kinds in advance.
-Both commands accept the same parameter and geometry overrides. For an on-demand
-control, use `--no-offline-precompute` without specifying a cache directory.
-With an explicit store directory, that flag reads matching records from any
-cohort already prepared there. Supply the view directory from a preparation
-report to restrict reuse to that selection. Both paths are read-only during
-pricing, and missing records use the existing on-demand builders.
-
-`offline_prepare_s` measures the entire offline check and fill, including
-any wait for another writer. `offline_cache` reports hits and misses per
-kind. Both `solve_s` and pricing wall time start after this phase. The
-full solve includes worker startup, loading records, live route checks, binding
-the actual clock and applying current LP prices. When shifting a landing
-template would change a numerical boundary, the worker computes that window
-on the actual clock. `entry_to_audit_s` records elapsed time from entry to
-completion of the external schedule audit, including offline preparation.
-
-In the December 8 fixed-price study with 12 fresh workers per observation,
-on-demand and prepared storage agreed on routes, claims, bounds and search work
-in all 5,600 calls. For 400 flights, first-round pricing with eager arrival
-pruning took 51.92 s on demand and 42.68 s prepared. Building the 400-flight
-cache took 56.56 s and 783 MB. In the round-23 replay, prepared Dijkstra alone
-took 66.38 s with 68 expansion caps. Adding eager arrival pruning took 71.82 s
-with 50 caps and reduced the gap between the entering LP objective and the
-round upper bound from 0.033481% to 0.027691%. These timings cover the tested
-prototype and exclude offline preparation from pricing time.
 
 ### FAA400 full solves on a second demand seed
 
 On the first 400 outbound requests in FCFS order from FAA Wing/Zipline demand seed 1, PR #171
-used **96.6% less wall time in pricing** and **94.0% less wall time for the full solve**
-relative to its base. Both runs started with the same 13,989 seed columns. The base used its
-existing Zeta search and ordinary LP duals. The PR used closest-first ordering and the
-0.001-point gain stop, reverse Dijkstra, eager arrival pruning, minimum-norm LP duals and
-prepared geometry. The comparison measures their combined effect.
+used **97.8% less wall time in pricing**, **95.4% less wall time for the full solve**, and
+**95.3% less end-to-end command time** relative to its base, running completely in memory with
+no offline disk cache. Both runs constructed 13,989 seed columns from the same 400 requests.
+The base used its existing Zeta search and ordinary LP duals. The PR used lazy parent corridors,
+parallel worker-startup reverse Dijkstra (also guiding seed A*), closest-first ordering and the
+0.001-point gain stop, eager arrival pruning, and minimum-norm LP duals. The comparison measures
+their combined effect.
 
-| Seed 1, 400 flights | Base `a94f1486` | PR `c0ad9724` |
+| Seed 1, 400 flights | Base `a94f1486` | PR `76ad452f` |
 |---|---:|---:|
-| Pricing wall time (s) | 1,593.16 | 53.73 |
-| Full solve wall time (s) | 1,729.21 | 103.34 |
-| Full command including startup, warm-up and external audit (s) | 1,734.38 | 108.26 |
-| Pricing rounds | 30 | 2 |
+| Pricing wall time (s) | 1,593.16 | 35.53 |
+| Full solve wall time (s) | 1,729.21 | 79.23 |
+| Full command including startup, warm-up and external audit (s) | 1,734.38 | 82.01 |
+| Pricing rounds | 30 | 1 |
 | Stopping reason | `max_iterations` | `lp_gap` |
-| First-round pricing wall time (s) | 60.21 | 29.39 |
-| First-round expansions | 3,554,139 | 506,221 |
-| Expansions across rounds | 247,731,359 | 1,365,849 |
-| Pricing calls stopped by a search cap | 1,647 | 5 |
+| First-round pricing wall time (s) | 60.21 | 35.53 |
+| First-round expansions | 3,554,139 | 849,422 |
+| Expansions across rounds | 247,731,359 | 849,422 |
+| Pricing calls stopped by a search cap | 1,647 | 3 |
 | Flights served | 400 | 400 |
-| Final LP objective (higher is better) | 3,988,940.81 | 3,988,871.98 |
-| Certified maximization upper bound | 4,000,000.00 | 3,990,108.09 |
-| Final integer objective (higher is better) | 3,988,237.73 | 3,988,093.51 |
-| Final LP gap to the certified upper bound | 0.27725% | 0.03099% |
-| Integer gap to the same bound | 0.29492% | 0.05051% |
+| Final LP objective (higher is better) | 3,988,940.81 | 3,988,681.76 |
+| Certified maximization upper bound | 4,000,000.00 | 3,991,153.71 |
+| Final integer objective (higher is better) | 3,988,237.73 | 3,987,882.97 |
+| Final LP gap to the certified upper bound | 0.27725% | 0.06197% |
+| Integer gap to the same bound | 0.29492% | 0.08202% |
 
-Over the first two rounds, pricing took 101.76 s on the base and 53.73 s on the PR (47.2%
-less). The full-solve difference also includes the 28 additional rounds on the base. With the
-stronger upper bound the PR met the target at round two. The base returned a feasible integer
-objective 144.22 points higher after 30 rounds. All cap exits were at 100,000 expansions.
-Neither run exhausted all flight searches. Both PR rounds used the selected minimum-norm duals.
-
-Building the seed-1 cache took 66.70 s from command start to exit and wrote 845 MB. The first
-PR run therefore took **174.97 s** with preparation, startup and audit, versus **1,734.38 s**
-on the base (89.9% less elapsed time). Later runs can reuse the prepared files.
+Parent graph setup dropped to 0.11 s, and parallel worker startup plus seeding took 28.18 s
+(`17.71 GiB` peak process-tree RSS, zero disk preparation). Guiding seed A* with reverse-Dijkstra
+distances preserved optimal physical seed lengths while choosing equal-length `hex12` shortest
+paths with lower initial contention, raising the Round-1 entering LP objective from
+3,987,547.11 to 3,987,979.74 (+432.63 points). Round 1 certified an upper bound of 3,991,153.71
+(`0.07959%` entering LP gap, below the `0.1%` target) in 35.53 s versus 60.21 s on the base
+(41.0% less first-round pricing time), and adding its 312 columns lifted the final LP objective
+to 3,988,681.76 (`0.06197%` final LP gap). The base returned a feasible integer objective 354.76
+points higher after 29 additional rounds (`1,729.21 s` vs `79.23 s`). All cap exits were at
+100,000 expansions, neither run exhausted all flight searches, and the PR round used the selected
+minimum-norm duals.
 
 Each configuration ran once in a fresh process on an Apple M1 Ultra with 12 pricing workers and
 12 Gurobi 13.0.2 threads. The base ran first. Native binaries were compiled before timing. Full

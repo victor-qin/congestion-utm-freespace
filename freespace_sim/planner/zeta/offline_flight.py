@@ -155,53 +155,77 @@ def load_arrival(graph: ZetaGraph, deadline: float | None = None) -> None:
         graph.__dict__.pop("_offline_arrival_record", None)
 
 
-def _attach_view(graph: ZetaGraph, directory: Path, manifest: dict, deadline: float | None) -> None:
-    """Attach independently keyed records from the prepared cohort.
+def _attach_records(
+    graph: ZetaGraph, directory: Path, manifest: dict | None, deadline: float | None
+) -> bool:
+    """Attach independently keyed records from a pinned view or a versioned store.
 
     Parameters
     ------------
     - graph (ZetaGraph): resolved geometry and the options enabled for this search.
-    - directory (Path): directory containing the selected view's manifest.
-    - manifest (dict): verified index of directed legs, distances, and landing templates.
+    - directory (Path): selected view or compatible source/runtime namespace.
+    - manifest (dict | None): pinned view index, or None for per-key lookup in the store.
     - deadline (float | None): absolute pricing cutoff, including reads.
 
     Return
     --------
-    - output (None): install available records independently on this graph.
+    - output (bool): all requested records were available or explicitly unsupported.
     """
-    from .offline_keys import UnsupportedArrivalKey, arrival_key, distance_key
-    from .offline_legs import attach_legs
+    from .offline_keys import UnsupportedArrivalKey, arrival_key, distance_key, record_index_path
+    from .offline_legs import attach_legs, leg_identity, leg_store_path
 
-    records_dir = directory / manifest["records_dir"]
-    if manifest["legs"] is not None:
+    if manifest is None:
+        records_dir = directory / "records"
+        legs = (
+            leg_store_path(directory, leg_identity(graph.cfg, graph.fg.levels[0]))
+            if graph.options.leg_cache
+            else None
+        )
+    else:
+        records_dir = directory / manifest["records_dir"]
+        legs = directory / manifest["legs"] if manifest["legs"] is not None else None
+
+    def lookup(kind: str, key: str) -> dict | None:
+        """A published null marks an unsupported arrival; a missing key raises."""
+        if manifest is not None:
+            return manifest[kind][key]
+        return json.loads(record_index_path(records_dir, kind, key).read_bytes())
+
+    complete = True
+    if legs is not None:
         try:
-            attach_legs(graph, directory / manifest["legs"])
+            attach_legs(graph, legs)
         except _CACHE_ERRORS:
-            pass
+            complete = False
     if deadline is not None and time.perf_counter() >= deadline:
-        return
+        return False
     if graph.options.hub_distance:
         key = distance_key(graph)
-        if record := manifest["distance"].get(key):
-            try:
-                tables = _read_distances(graph, records_dir, record, key)
-                if deadline is None or time.perf_counter() < deadline:
-                    graph._hub_distance_tables = tables
-            except _CACHE_ERRORS:
-                pass
+        try:
+            record = lookup("distance", key)
+            if record is None:
+                raise ValueError("missing offline distance table")
+            tables = _read_distances(graph, records_dir, record, key)
+            if deadline is None or time.perf_counter() < deadline:
+                graph._hub_distance_tables = tables
+        except _CACHE_ERRORS:
+            complete = False
     if "arrival" in graph.options.requested_bounds:
         if deadline is not None and time.perf_counter() >= deadline:
-            return
+            return False
         try:
             key = arrival_key(graph)
         except UnsupportedArrivalKey:
-            return  # An opaque terminal identity can only be resolved on the live graph.
-        if key in manifest["arrival"]:
-            record = manifest["arrival"][key]
-            if record is None:
-                graph._offline_arrival_unsupported = True
-            else:
-                graph._offline_arrival_record = records_dir, record, f"{key}.arrival.pkl"
+            return complete  # An opaque terminal identity can only be resolved on the live graph.
+        try:
+            record = lookup("arrival", key)
+        except _CACHE_ERRORS:
+            return False
+        if record is None:
+            graph._offline_arrival_unsupported = True
+        else:
+            graph._offline_arrival_record = records_dir, record, f"{key}.arrival.pkl"
+    return complete
 
 
 def attach_flight(graph: ZetaGraph, directory: Path, *, deadline: float | None = None) -> None:
@@ -226,14 +250,26 @@ def attach_flight(graph: ZetaGraph, directory: Path, *, deadline: float | None =
     ):
         return
     try:
+        namespace = directory / "v2" / source_signature()
+        shared = (namespace / "views").is_dir()
+        if shared:
+            complete = _attach_records(graph, namespace, None, deadline)
+            if deadline is not None and time.perf_counter() >= deadline:
+                return
+            if complete:
+                graph._offline_checked = directory
+                return
+        # A store may also have an independently published archive at its root.
         manifest = _manifest(directory)
         if manifest["schema"] == 2:
-            _attach_view(graph, directory, manifest, deadline)
-            if deadline is None or time.perf_counter() < deadline:
+            complete = _attach_records(graph, directory, manifest, deadline)
+            if (complete or not shared) and (deadline is None or time.perf_counter() < deadline):
                 graph._offline_checked = directory
             return
         key = graph_signature(graph)
         records = manifest["flights"].get(key)
+        if shared and records is None:
+            return  # A later preparation may publish the missing keys.
         if records is not None:
             if deadline is not None and time.perf_counter() >= deadline:
                 return

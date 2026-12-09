@@ -7,10 +7,58 @@ from pathlib import Path
 
 import pytest
 
+from experiments import colgen_full_cohort as cohort
 from experiments import prepare_offline_flights as offline
-from freespace_sim.planner.colgen.zeta import ZetaOptions
+from freespace_sim.planner.colgen.network import RowIndex, build_flight_graph
+from freespace_sim.planner.colgen.zeta import ZetaGraph, ZetaOptions
+from freespace_sim.planner.zeta.offline_flight import attach_flight, load_arrival
 from freespace_sim.types import Terminal
 from .test_zeta_search import _cfg, _graph, _point
+
+
+def test_cache_only_cli_reuses_store_across_cohorts(tmp_path: Path, monkeypatch) -> None:
+    """Two cohorts sharing a store must reopen their own prepared geometry without prewarming."""
+    cfg = _cfg(max_ground_delay_s=8.0)
+    fg, params = _graph(cfg, dest=(3, 0), overrun=1)
+    store = tmp_path / "cache"
+    monkeypatch.setattr("freespace_sim.planner.zeta.native.prepare_compiled_loop", lambda: None)
+    args = ["--pricing", "zeta", "--workers", "1", "--stop-after", "prepare"]
+    for option in (f"offline_cache_dir={store}", "hub_distance=true", "arrival_pruning=eager"):
+        args.extend(("--zeta-option", option))
+    inputs = []
+    for i, dest in enumerate(((3, 0), (0, 5))):
+        request = replace(fg.request, dest=_point(dest, cfg))
+        source, out = tmp_path / f"input-{i}.json", tmp_path / f"prepared-{i}.json"
+        capture = dict(config=cfg, requests=[request], static_terminals=[], params=params)
+        source.write_text(json.dumps(cohort.json_safe(capture)))
+        cohort.main([*args, "--input", str(source), "--out", str(out)])
+        prepared = json.loads(out.read_text())
+        inputs.append((request, source, Path(prepared["zeta_options"]["offline_cache_dir"])))
+
+    def file_versions() -> dict:
+        """Detect any precomputation or publication during the cache-only pass."""
+        return {p: p.stat().st_mtime_ns for p in store.rglob("*") if p.is_file()}
+
+    prepared_files = file_versions()
+    for i, (request, source, _) in enumerate(inputs):
+        out = tmp_path / f"reopened-{i}.json"
+        cohort.main([*args, "--input", str(source), "--out", str(out), "--no-offline-precompute"])
+        report = json.loads(out.read_text())
+        assert report["offline_prepare_s"] == 0 and report["offline_cache"] is None
+        options = ZetaOptions(**report["zeta_options"])
+        graph = ZetaGraph(build_flight_graph(request, cfg, (), params), cfg, RowIndex(), options)
+        attach_flight(graph, Path(options.offline_cache_dir))
+        neighbor = next(iter(graph.neighbors(fg.origin_cell)))
+        assert graph._offline_leg_reader.get(fg.origin_cell, neighbor)
+        assert set(graph._hub_distance_tables) == {goal for _, goal in graph.destinations}
+        load_arrival(graph)
+        assert graph._arrival_bound_geometry
+
+        pinned = ZetaGraph(graph.fg, cfg, RowIndex(), options)
+        attach_flight(pinned, inputs[1 - i][2])
+        assert not getattr(pinned, "_hub_distance_tables", None)
+        assert not hasattr(pinned, "_offline_arrival_record")
+    assert file_versions() == prepared_files
 
 
 def test_concurrent_preparation_and_changed_cohort(tmp_path: Path) -> None:
@@ -37,7 +85,12 @@ def test_concurrent_preparation_and_changed_cohort(tmp_path: Path) -> None:
     assert a["legs"] == a["arrival"] == {"hits": 0, "misses": 0}
 
     changed = replace(first, flight_id=71, dest=_point((0, 3), cfg))
+    graph = ZetaGraph(build_flight_graph(changed, cfg, (), params), cfg, RowIndex(), opts)
+    attach_flight(graph, store)
+    assert not getattr(graph, "_hub_distance_tables", None)
     expanded_view, summary = run([later, changed], view, workers=2)
+    attach_flight(graph, store)
+    assert graph._hub_distance_tables
     assert expanded_view.parent == view.parent and expanded_view != view
     assert summary["distance"] == {"hits": 1, "misses": 1}
     assert len(json.loads((view / "manifest.json").read_bytes())["distance"]) == 1

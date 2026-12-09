@@ -5,12 +5,18 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ...volumes import column_dwell_s
 
 if TYPE_CHECKING:
     from .search import ZetaGraph
+
+
+def record_index_path(records: Path, kind: str, key: str) -> Path:
+    """Locate a published distance or arrival record independently of the cohort view."""
+    return records / "index" / key[:2] / f"{key}.{kind}.json"
 
 
 class UnsupportedArrivalKey(TypeError):

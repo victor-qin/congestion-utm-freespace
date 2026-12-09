@@ -323,7 +323,10 @@ uv run python -m experiments.colgen_full_cohort \
 The standalone preparation command can prewarm all three kinds in advance.
 Both commands accept the same parameter and geometry overrides. For an on-demand
 control, use `--no-offline-precompute` without specifying a cache directory.
-With an explicit directory, that flag reads the supplied cache as-is.
+With an explicit store directory, that flag reads matching records from any
+cohort already prepared there. Supply the view directory from a preparation
+report to restrict reuse to that selection. Both paths are read-only during
+pricing, and missing records use the existing on-demand builders.
 
 `offline_prepare_s` measures the entire offline check and fill, including
 any wait for another writer. `offline_cache` reports hits and misses per

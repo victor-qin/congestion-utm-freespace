@@ -38,7 +38,7 @@ _CHECKSUM = Struct("<I")
 _SHARDS = 24
 
 
-def _identity(cfg: SimConfig, altitude: float) -> list:
+def leg_identity(cfg: SimConfig, altitude: float) -> list:
     """Identify the lattice, cruise band, box geometry and spatial row conversion."""
     return [
         float(cfg.dt_s),
@@ -54,6 +54,11 @@ def _identity(cfg: SimConfig, altitude: float) -> list:
 def _shard(q: int, r: int) -> int:
     """Keep spatially adjacent sources together for footprint and disk locality."""
     return ((q // 16) * 7 + r // 32) % _SHARDS
+
+
+def leg_store_path(namespace: Path, identity: list) -> Path:
+    """Locate the shared directed-leg shards for one grid and cruise altitude."""
+    return namespace / hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 def _encode(parts: tuple[LegPart, ...], cfg: SimConfig, key_crc: int) -> bytes:
@@ -158,7 +163,7 @@ def _build_shard(job: tuple) -> dict[str, int]:
     """
     directory, number, sources, offsets, cfg, altitude, shared = job
     radius = hexgrid.circumradius(cfg)
-    grid_crc = crc32(json.dumps(_identity(cfg, altitude)).encode())
+    grid_crc = crc32(json.dumps(leg_identity(cfg, altitude)).encode())
 
     @lru_cache(maxsize=8192)
     def point(q: int, r: int) -> tuple[float, float, float]:
@@ -250,7 +255,7 @@ class LegBuilder:
 
     def add_graph(self, graph: ZetaGraph) -> None:
         """Collect admitted cells/offsets without retaining a reference to the graph."""
-        signature = _identity(graph.cfg, graph.fg.levels[0])
+        signature = leg_identity(graph.cfg, graph.fg.levels[0])
         if self.identity is None:
             self.cfg, self.identity = graph.cfg, signature
         elif self.identity != signature:
@@ -323,8 +328,7 @@ class LegBuilder:
         --------
         - output (tuple): absolute root for attach_legs and requested edge hit/miss counts.
         """
-        key = hashlib.sha256(json.dumps(self.identity).encode()).hexdigest()
-        root = (store / key).resolve()
+        root = leg_store_path(store, self.identity).resolve()
         destination = root / "legs"
         destination.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".legs-", dir=root) as directory:
@@ -461,7 +465,7 @@ def attach_legs(graph: ZetaGraph, cache_root: Path) -> LegReader:
     """
     directory = (Path(cache_root) / "legs").resolve()
     reader = _reader(directory, (directory / "manifest.json").read_bytes())
-    if reader.identity != _identity(graph.cfg, graph.fg.levels[0]):
+    if reader.identity != leg_identity(graph.cfg, graph.fg.levels[0]):
         raise ValueError("offline leg geometry settings do not match the search graph")
     graph._offline_leg_reader = reader
     return reader

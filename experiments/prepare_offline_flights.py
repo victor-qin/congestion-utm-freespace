@@ -24,7 +24,12 @@ from freespace_sim.planner.colgen.zeta import ZetaGraph, ZetaOptions
 from freespace_sim.planner.colgen.zeta_solver import _terminal_catalog
 from freespace_sim.planner.zeta.hub_distance import reverse_distances
 from freespace_sim.planner.zeta.offline_flight import save_record, source_signature
-from freespace_sim.planner.zeta.offline_keys import UnsupportedArrivalKey, arrival_key, distance_key
+from freespace_sim.planner.zeta.offline_keys import (
+    UnsupportedArrivalKey,
+    arrival_key,
+    distance_key,
+    record_index_path,
+)
 from freespace_sim.planner.zeta.offline_legs import LegBuilder
 from freespace_sim.types import FlightRequest, Terminal
 
@@ -42,15 +47,10 @@ def _write_json(path: Path, value: object) -> None:
             staged.unlink(missing_ok=True)
 
 
-def _index_path(records: Path, kind: str, key: str) -> Path:
-    """Find a key's persistent index independently of the cohorts that use it."""
-    return records / "index" / key[:2] / f"{key}.{kind}.json"
-
-
 def _cached_record(records: Path, kind: str, key: str) -> tuple[bool, dict | None]:
     """Check the complete payload before counting a reusable record or unsupported arrival."""
     try:
-        entry = json.loads(_index_path(records, kind, key).read_bytes())
+        entry = json.loads(record_index_path(records, kind, key).read_bytes())
         if entry is None and kind == "arrival":
             return True, None
         digest = entry["sha256"]
@@ -92,7 +92,7 @@ def _prepare_flight(task: _Work) -> dict[str, tuple[str, dict | None]]:
 
             payload = build_template(graph)
         entry = save_record(records, f"{key}.{kind}.pkl", payload) if payload is not None else None
-        _write_json(_index_path(records, kind, key), entry)
+        _write_json(record_index_path(records, kind, key), entry)
         entries[kind] = key, entry
     return entries
 

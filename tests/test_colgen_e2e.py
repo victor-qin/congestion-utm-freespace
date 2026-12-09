@@ -974,7 +974,11 @@ def test_colgen_not_worse_than_astar_on_full_colgen_test():
         "iteration_limit",
         "ip_not_proven",
     }
-    assert stats["time_limit_overrun_s"] < 0.25 * solver_time_limit_s
+    assert stats["time_limit_overrun_s"] < 0.25 * solver_time_limit_s, (
+        f"solve ran {stats['elapsed_s']:.1f}s against a {solver_time_limit_s:.1f}s cap; "
+        "a single synchronous geometry/backend call cannot be preempted, so a small "
+        "overrun is expected and a large one means a stage stopped checking its deadline"
+    )
 
     terminal_capacity = spec.demand.pads_per_hub[COLGEN_USS]
     by_terminal: dict[object, list[tuple[float, float]]] = {}

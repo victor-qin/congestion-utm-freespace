@@ -2,9 +2,10 @@
 
 The pure-Python ``SIPPPlanner`` (``sipp_ref``) is the oracle — already proven cost-equivalent to A*
 (see ``test_sipp.py``). The compiled ``sipp`` must reproduce it **exactly**, including fixed-terminal
-lane choice. These tests assert
-``compiled == reference`` (cost + accept + centerline), that the kernel actually runs (low fallback),
-and that absent numba degrades to the reference. Per-plan window parity lives in
+lane choice. Single-flight grid/lane tests assert ``compiled == reference`` (cost + accept + centerline),
+multi-flight scenario replays assert exact accept-set and optimal-cost parity (where equal-cost weight
+ties may pick distinct optimal routes) plus low fallback, and absent numba degrades to the reference.
+Per-plan window parity lives in
 ``tests/test_sipp_window.py``, which compares the per-plan build against ``blocked_py``. If numba is
 unavailable every plan falls back, so equivalence still holds trivially.
 """
@@ -371,9 +372,7 @@ def _replay_cc(scenario, lam, H, seed, region=None):
         c = sipp.plan(rq, led, cfg)
         r = sref.plan(rq, led, cfg)
         usses[rq.uss_id].handle_request(rq)
-        rows.append((c.accepted, r.accepted, c.cost, r.cost,
-                     len(c.centerline) if c.centerline is not None else -1,
-                     len(r.centerline) if r.centerline is not None else -1))
+        rows.append((c.accepted, r.accepted, c.cost, r.cost))
     return rows, sipp._sfb
 
 
@@ -381,10 +380,10 @@ def _replay_cc(scenario, lam, H, seed, region=None):
 def test_compiled_replay_exact_metro(lam):
     rows, fb = _replay_cc("metro_uniform", lam, 600.0, 0)
     assert rows
-    assert all(ca == ra for ca, ra, _, _, _, _ in rows), "accept-set mismatch"
+    assert all(ca == ra for ca, ra, _, _ in rows), "accept-set mismatch"
     # Folded takeoff seeding vs lazy ground-wait expansion can pick different equal-cost routes
     # when ground/cruise/climb weights tie (e.g. 1 : 1.5 : 2); optimal cost parity is exact.
-    assert all(abs(cc - rc) < 1e-9 for ca, _, cc, rc, _, _ in rows if ca), "cost mismatch vs reference"
+    assert all(abs(cc - rc) < 1e-9 for ca, _, cc, rc in rows if ca), "cost mismatch vs reference"
     if _COMPILED:
         assert fb < 0.10 * len(rows), f"kernel fell back too often ({fb}/{len(rows)})"
 
@@ -438,9 +437,9 @@ def test_compiled_replay_dallas_terminal():
     exact destination-lane scoring must keep their terminal costs identical."""
     rows, fb = _replay_cc("dallas_hub_2uss_large", 150.0, 1200.0, 0)
     assert rows
-    assert all(ca == ra for ca, ra, _, _, _, _ in rows), "accept-set mismatch vs reference"
+    assert all(ca == ra for ca, ra, _, _ in rows), "accept-set mismatch vs reference"
     assert sum(1 for r in rows if r[0]) > 20, "too few accepted flights to exercise the exit-lane fold"
-    assert all(abs(cc - rc) < 1e-9 for ca, _, cc, rc, _, _ in rows if ca), "cost mismatch vs reference"
+    assert all(abs(cc - rc) < 1e-9 for ca, _, cc, rc in rows if ca), "cost mismatch vs reference"
     if _COMPILED:
         assert fb < 0.15 * len(rows), f"kernel fell back too often ({fb}/{len(rows)})"
 

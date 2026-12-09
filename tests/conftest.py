@@ -29,24 +29,15 @@ from dataclasses import replace  # noqa: E402
 import importlib.util  # noqa: E402
 import sys  # noqa: E402
 from typing import Any  # noqa: E402
+import warnings  # noqa: E402
 
 import pytest  # noqa: E402
 
 
-class _XdistDistForwarder:
-    """
-    Forward controller-selected ``--dist`` mode into xdist worker ``workerinput``.
-
-    Attributes
-    ------------
-    - None: Stateless hook container registered only when ``pytest-xdist`` is active.
-
-    """
-
-    @pytest.hookimpl
-    def pytest_configure_node(self, node: Any) -> None:
-        """Record the controller's active distribution mode on each spawned worker."""
-        node.workerinput["dist"] = node.config.option.dist
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node: Any) -> None:
+    """Forward the controller's active ``--dist`` mode into each spawned xdist worker."""
+    node.workerinput["dist"] = node.config.option.dist
 
 
 def _warm_zeta_numba_kernels() -> None:
@@ -180,15 +171,15 @@ def pytest_cmdline_main(config: pytest.Config) -> None:
             config.option, "distload", False
         ):
             config.option.dist = "loadgroup"
-        # pytest-xdist 3.8 LoadGroupScheduling deadlocks if it restarts a worker after the
-        # initial workqueue drains; fail fast on worker crash unless explicitly overridden.
+        # pytest-xdist 3.8 LoadScopeScheduling/LoadGroupScheduling hangs when replacing a crashed
+        # worker after the initial workqueue has drained; fail fast unless explicitly overridden.
         if getattr(config.option, "maxworkerrestart", None) is None:
             config.option.maxworkerrestart = "0"
 
 
 def pytest_configure(config: pytest.Config) -> None:
     """
-    Configure xdist worker thread caps and ``loadgroup`` marker suffixing when active.
+    Enable ``loadgroup`` item suffixing on xdist workers when the controller defaulted ``--dist``.
 
     Parameters
     ------------
@@ -196,19 +187,10 @@ def pytest_configure(config: pytest.Config) -> None:
 
     Return
     --------
-    - output (None): Registers the node forwarder on the controller or applies worker settings.
+    - output (None): Sets ``config.option.loadgroup`` on workers receiving ``dist="loadgroup"``.
     """
-    if hasattr(config, "workerinput"):
-        _apply_worker_thread_defaults()
-        if config.workerinput.get("dist") == "loadgroup":
-            config.option.loadgroup = True
-    elif config.pluginmanager.hasplugin("xdist") and not config.pluginmanager.hasplugin(
-        "freespace-xdist-dist-forwarder"
-    ):
-        config.pluginmanager.register(
-            _XdistDistForwarder(),
-            name="freespace-xdist-dist-forwarder",
-        )
+    if hasattr(config, "workerinput") and config.workerinput.get("dist") == "loadgroup":
+        config.option.loadgroup = True
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -222,11 +204,19 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
     Return
     --------
-    - output (None): Skips worker processes and ``--collect-only`` invocations.
+    - output (None): Skips worker processes and ``--collect-only`` invocations; degrades to a
+      warning if an optional compiler toolchain fails so unrelated tests can still run.
     """
     if hasattr(session.config, "workerinput") or session.config.getoption("collectonly", False):
         return
-    _prewarm_compiled_caches()
+    try:
+        _prewarm_compiled_caches()
+    except Exception as exc:  # pragma: no cover - defensive fallback for partial toolchains
+        warnings.warn(
+            f"Controller compiled-cache pre-warm skipped after error: {exc!r}",
+            RuntimeWarning,
+            stacklevel=1,
+        )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

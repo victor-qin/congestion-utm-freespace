@@ -2,7 +2,7 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
-- 2026-12-09T21:35Z [CODE/TOOL] `signal.pthread_sigmask(SIG_BLOCK, ...)` is inherited across `fork`
+- 2026-12-09T21:35Z [CODE] `signal.pthread_sigmask(SIG_BLOCK, ...)` is inherited across `fork`
   and `exec` by `subprocess.Popen` children. Spawning `pytest` while `SIGTERM` is blocked masks
   `SIGTERM` in every descendant worker, turning `multiprocessing.Process.terminate()` into a silent
   no-op in pool teardown and crash-handling tests. Spawn children outside any `pthread_sigmask`

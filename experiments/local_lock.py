@@ -31,6 +31,9 @@ import sys
 import tempfile
 import threading
 import time
+from typing import IO, Any, Literal
+
+LockMode = Literal["shared", "exclusive"]
 
 LOCK_PATH = Path("~/.config/congestion-utm/local-compute.lock").expanduser()
 LEGACY_REL_LOCK_PATH = Path(".agent/gpu-followups-20261106/metal-benchmark.lock")
@@ -54,7 +57,7 @@ class HolderRecord:
     ------------
     - pid (int): Wrapper process ID holding ``fcntl.flock``.
     - child_pid (int | None): Root child PID (and process-group ID) of the guarded command.
-    - mode (str): ``"shared"`` (``LOCK_SH``) or ``"exclusive"`` (``LOCK_EX``).
+    - mode (LockMode): ``"shared"`` (``LOCK_SH``) or ``"exclusive"`` (``LOCK_EX``).
     - reason (str): Caller-supplied explanation of why the lock is held.
     - cwd (str): Working directory from which the command was launched.
     - worktree (str): Enclosing git worktree root, or ``cwd`` outside git.
@@ -67,7 +70,7 @@ class HolderRecord:
 
     pid: int
     child_pid: int | None
-    mode: str
+    mode: LockMode
     reason: str
     cwd: str
     worktree: str
@@ -95,6 +98,21 @@ def _sigterm_held() -> Iterator[None]:
 def state_dir_for(lock_path: Path) -> Path:
     """Return the sidecar holder-metadata directory paired with ``lock_path``."""
     return lock_path.with_name(f"{lock_path.stem}-holders")
+
+
+def gate_path_for(lock_path: Path) -> Path:
+    """Return the turnstile gate-lock path giving waiting ``--exclusive`` callers priority."""
+    return lock_path.with_name(f"{lock_path.name}.gate")
+
+
+def _inode_matches(fh: IO[str], path: Path) -> bool:
+    """Return True when open file ``fh`` still refers to the current inode at ``path``."""
+    try:
+        fd_stat = os.fstat(fh.fileno())
+        path_stat = os.stat(path)
+    except OSError:
+        return False
+    return (fd_stat.st_dev, fd_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
 
 
 def _git_output(cwd: Path, *args: str) -> str | None:
@@ -264,10 +282,14 @@ def load_live_holders(state_dir: Path) -> list[HolderRecord]:
     for entry in sorted(state_dir.glob("*.json")):
         try:
             raw = json.loads(entry.read_text(encoding="utf-8"))
+            raw_mode = str(raw["mode"])
+            if raw_mode not in ("shared", "exclusive"):
+                raise ValueError(f"unexpected lock mode {raw_mode!r}")
+            mode_val: LockMode = "shared" if raw_mode == "shared" else "exclusive"
             record = HolderRecord(
                 pid=int(raw["pid"]),
                 child_pid=int(raw["child_pid"]) if raw.get("child_pid") is not None else None,
-                mode=str(raw["mode"]),
+                mode=mode_val,
                 reason=str(raw["reason"]),
                 cwd=str(raw["cwd"]),
                 worktree=str(raw.get("worktree") or raw["cwd"]),
@@ -315,6 +337,19 @@ def probe_lock_state(target_path: Path) -> str:
         return "free"
 
 
+def probe_gate_locked(gate_path: Path) -> bool:
+    """Return True when an ``--exclusive`` waiter is holding the turnstile gate lock."""
+    if not gate_path.exists():
+        return False
+    with open(gate_path, "a+") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return False
+
+
 def _elapsed_str(started_at: str) -> str:
     """Format elapsed seconds since an ISO-8601 UTC timestamp for status output."""
     try:
@@ -354,6 +389,7 @@ def format_status(lock_path: Path, legacy_path: Path | None) -> str:
     """
     active_path = reconcile_lock_path(lock_path, legacy_path)
     state_dir = state_dir_for(lock_path)
+    gate_locked = probe_gate_locked(gate_path_for(lock_path))
     holders = load_live_holders(state_dir)
     kernel_state = probe_lock_state(active_path)
     # Reconcile between probe and sidecar read: if the only holder exited right before probe,
@@ -361,7 +397,8 @@ def format_status(lock_path: Path, legacy_path: Path | None) -> str:
     if kernel_state == "free" and holders:
         holders = load_live_holders(state_dir)
 
-    lines = [f"lock: {active_path}  state: {kernel_state}"]
+    gate_note = " (exclusive waiter queued)" if gate_locked else ""
+    lines = [f"lock: {active_path}  state: {kernel_state}{gate_note}"]
     if legacy_path is not None:
         if legacy_path.is_symlink() and legacy_path.exists() and os.path.samefile(
             legacy_path, lock_path
@@ -389,16 +426,23 @@ def format_status(lock_path: Path, legacy_path: Path | None) -> str:
     return "\n".join(lines)
 
 
-def sample_process_tree_rss(root_pid: int) -> tuple[set[int], int]:
+def sample_process_tree_rss(
+    root_pid: int,
+    *,
+    include_root: bool = True,
+) -> tuple[set[int], int]:
     """
     Collect every PID in ``root_pid``'s process tree/group and their summed RSS in bytes.
 
     Includes both ``ppid`` descendants (covering grandchildren that called ``setsid``) and
-    members of process group ``root_pid`` (covering grandchildren reparented to PID 1).
+    members of process group ``root_pid`` (covering grandchildren reparented to PID 1). When
+    ``include_root`` is False (after ``root_pid`` has been reaped and its PID could be recycled
+    by an unrelated process), seeds membership strictly from process group ``root_pid``.
 
     Parameters
     ------------
     - root_pid (int): Root child PID (also its session/process-group leader ID).
+    - include_root (bool): Whether ``root_pid`` itself is un-reaped and safe to match by PID.
 
     Return
     --------
@@ -427,7 +471,9 @@ def sample_process_tree_rss(root_pid: int) -> tuple[set[int], int]:
             continue
 
     members: set[int] = {
-        pid for pid, _ppid, pgid, _rss in rows if pid == root_pid or pgid == root_pid
+        pid
+        for pid, _ppid, pgid, _rss in rows
+        if pgid == root_pid or (include_root and pid == root_pid)
     }
     changed = True
     while changed:
@@ -459,17 +505,16 @@ def reap_process_tree(
     - output (None): Guarantees ``proc`` and any discovered descendants are terminated.
     """
     root_pid = proc.pid
-    members, _ = sample_process_tree_rss(root_pid)
-    if proc.poll() is None:
+    root_alive = proc.poll() is None
+    members, _ = sample_process_tree_rss(root_pid, include_root=root_alive)
+    if root_alive:
         members.add(root_pid)
     if not members:
         return
 
     try:
         os.killpg(root_pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    except PermissionError:
+    except (ProcessLookupError, PermissionError):
         pass
     for pid in members:
         try:
@@ -479,34 +524,38 @@ def reap_process_tree(
 
     deadline = time.monotonic() + max(0.0, grace_s)
     while time.monotonic() < deadline:
-        remaining, _ = sample_process_tree_rss(root_pid)
-        if proc.poll() is None:
+        still_alive = proc.poll() is None
+        remaining, _ = sample_process_tree_rss(root_pid, include_root=still_alive)
+        if still_alive:
             remaining.add(root_pid)
         if not remaining:
-            return
+            break
         time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
-
-    survivors, _ = sample_process_tree_rss(root_pid)
-    if proc.poll() is None:
-        survivors.add(root_pid)
-    try:
-        os.killpg(root_pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-    for pid in survivors:
+    else:
+        still_alive = proc.poll() is None
+        survivors, _ = sample_process_tree_rss(root_pid, include_root=still_alive)
+        if still_alive:
+            survivors.add(root_pid)
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.killpg(root_pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-    try:
-        proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        pass
+        for pid in survivors:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def run_locked_command(
     *,
-    mode: str,
+    mode: LockMode,
     reason: str,
     command: Sequence[str],
     max_rss_gib: float,
@@ -518,9 +567,13 @@ def run_locked_command(
     """
     Acquire the local compute lock, register holder metadata, and guard ``command``'s RSS.
 
+    Uses a turnstile gate lock (``<lock_path>.gate``) in front of the main lock so waiting
+    ``--exclusive`` benchmarks drain active ``--shared`` holders without being starved by newly
+    arriving ``--shared`` runs.
+
     Parameters
     ------------
-    - mode (str): ``"shared"`` (``LOCK_SH``) or ``"exclusive"`` (``LOCK_EX``).
+    - mode (LockMode): ``"shared"`` (``LOCK_SH``) or ``"exclusive"`` (``LOCK_EX``).
     - reason (str): Non-empty human-readable description of the workload.
     - command (Sequence[str]): Executable and arguments to run in a dedicated session.
     - max_rss_gib (float): Maximum allowed process-tree RSS in GiB before termination.
@@ -548,39 +601,78 @@ def run_locked_command(
         raise LocalLockError(f"--poll-interval-s must be finite and positive, got {poll_interval_s!r}")
 
     active_path = reconcile_lock_path(lock_path, legacy_path)
+    gate_path = gate_path_for(lock_path)
+    gate_path.parent.mkdir(parents=True, exist_ok=True)
+    gate_path.touch(exist_ok=True)
     state_dir = state_dir_for(lock_path)
     flock_op = fcntl.LOCK_SH if mode == "shared" else fcntl.LOCK_EX
     max_rss_bytes = int(max_rss_gib * _GIB)
 
-    with open(active_path, "a+") as lock_fh:
+    lock_fh = open(active_path, "a+")
+    lock_held = False
+    try:
         wait_started = time.monotonic()
         next_wait_log = wait_started
         waited = False
-        while True:
+        with open(gate_path, "a+") as gate_fh:
+            gate_held = False
             try:
-                fcntl.flock(lock_fh, flock_op | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                now = time.monotonic()
-                if timeout_s is not None and (now - wait_started) >= timeout_s:
-                    kernel_state = probe_lock_state(active_path)
-                    summary = _summarize_holders(state_dir, kernel_state)
-                    raise LocalLockError(
-                        f"timed out after {timeout_s:.1f}s waiting for {mode} lock on "
-                        f"{active_path} ({kernel_state}: {summary})"
-                    ) from None
-                if now >= next_wait_log:
-                    kernel_state = probe_lock_state(active_path)
-                    summary = _summarize_holders(state_dir, kernel_state)
-                    print(
-                        f"local_lock: waiting for {mode} lock on {active_path} "
-                        f"(currently {kernel_state}: {summary})",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    next_wait_log = now + _WAIT_LOG_INTERVAL_S
-                waited = True
-                time.sleep(0.2)
+                while True:
+                    try:
+                        if mode == "shared":
+                            fcntl.flock(gate_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            try:
+                                fcntl.flock(lock_fh, flock_op | fcntl.LOCK_NB)
+                            finally:
+                                fcntl.flock(gate_fh, fcntl.LOCK_UN)
+                        else:
+                            if not gate_held:
+                                fcntl.flock(gate_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                gate_held = True
+                            fcntl.flock(lock_fh, flock_op | fcntl.LOCK_NB)
+
+                        # Re-check that active_path was not concurrently replaced by legacy->symlink
+                        # migration while we waited on an unlocked descriptor.
+                        if not _inode_matches(lock_fh, active_path):
+                            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                            lock_fh.close()
+                            active_path = reconcile_lock_path(lock_path, legacy_path)
+                            lock_fh = open(active_path, "a+")
+                            continue
+                        lock_held = True
+                        break
+                    except BlockingIOError:
+                        now = time.monotonic()
+                        gate_note = (
+                            " [exclusive waiter queued]"
+                            if mode == "shared" and probe_gate_locked(gate_path)
+                            else ""
+                        )
+                        if timeout_s is not None and (now - wait_started) >= timeout_s:
+                            kernel_state = probe_lock_state(active_path)
+                            summary = _summarize_holders(state_dir, kernel_state)
+                            raise LocalLockError(
+                                f"timed out after {timeout_s:.1f}s waiting for {mode} lock on "
+                                f"{active_path} ({kernel_state}{gate_note}: {summary})"
+                            ) from None
+                        if now >= next_wait_log:
+                            kernel_state = probe_lock_state(active_path)
+                            summary = _summarize_holders(state_dir, kernel_state)
+                            print(
+                                f"local_lock: waiting for {mode} lock on {active_path} "
+                                f"(currently {kernel_state}{gate_note}: {summary})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            next_wait_log = now + _WAIT_LOG_INTERVAL_S
+                        waited = True
+                        time.sleep(0.2)
+            finally:
+                if gate_held:
+                    try:
+                        fcntl.flock(gate_fh, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
 
         if waited:
             print(
@@ -592,6 +684,7 @@ def run_locked_command(
         cwd = Path.cwd()
         holder_path = state_dir / f"{os.getpid()}-{secrets.token_hex(4)}.json"
         proc: subprocess.Popen[bytes] | None = None
+        reaped = False
         try:
             load_live_holders(state_dir)
             record = HolderRecord(
@@ -632,9 +725,14 @@ def run_locked_command(
                 )
 
             run_started = time.monotonic()
-            _, peak_rss_bytes = sample_process_tree_rss(proc.pid)
+            _, peak_rss_bytes = sample_process_tree_rss(
+                proc.pid,
+                include_root=proc.poll() is None,
+            )
             if peak_rss_bytes > max_rss_bytes:
-                reap_process_tree(proc, grace_s=0.5)
+                with _sigterm_held():
+                    reap_process_tree(proc, grace_s=0.5)
+                    reaped = True
                 print(
                     f"local_lock: killed process tree (RSS {peak_rss_bytes / _GIB:.2f} GiB "
                     f"exceeded --max-rss-gib {max_rss_gib:.2f} GiB)",
@@ -648,10 +746,15 @@ def run_locked_command(
                     proc.wait(timeout=poll_interval_s)
                     break
                 except subprocess.TimeoutExpired:
-                    _, rss_bytes = sample_process_tree_rss(proc.pid)
+                    _, rss_bytes = sample_process_tree_rss(
+                        proc.pid,
+                        include_root=proc.poll() is None,
+                    )
                     peak_rss_bytes = max(peak_rss_bytes, rss_bytes)
                     if rss_bytes > max_rss_bytes:
-                        reap_process_tree(proc, grace_s=0.5)
+                        with _sigterm_held():
+                            reap_process_tree(proc, grace_s=0.5)
+                            reaped = True
                         print(
                             f"local_lock: killed process tree (RSS {rss_bytes / _GIB:.2f} GiB "
                             f"exceeded --max-rss-gib {max_rss_gib:.2f} GiB)",
@@ -660,8 +763,11 @@ def run_locked_command(
                         )
                         return 137
 
-            # Reap any orphan background subprocesses left in the child's process group.
-            reap_process_tree(proc, grace_s=0.5)
+            # Reap any orphan background subprocesses remaining in proc's process group (proc
+            # itself is already reaped, so include_root is False inside reap_process_tree).
+            with _sigterm_held():
+                reap_process_tree(proc, grace_s=0.5)
+                reaped = True
             wall_s = time.monotonic() - run_started
             raw_code = proc.returncode if proc.returncode is not None else 1
             exit_code = (128 - raw_code) if raw_code < 0 else raw_code
@@ -673,13 +779,18 @@ def run_locked_command(
             )
             return exit_code
         finally:
-            if proc is not None:
-                reap_process_tree(proc, grace_s=1.5)
-            holder_path.unlink(missing_ok=True)
-            try:
-                fcntl.flock(lock_fh, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            with _sigterm_held():
+                if proc is not None and not reaped:
+                    reap_process_tree(proc, grace_s=1.5)
+                holder_path.unlink(missing_ok=True)
+    finally:
+        with _sigterm_held():
+            if lock_held:
+                try:
+                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            lock_fh.close()
 
 
 def _parse_command(remainder: Sequence[str]) -> list[str]:
@@ -762,8 +873,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, _interrupt_on_sigterm)
+    prev_sigterm: Any = None
+    installed_sigterm = threading.current_thread() is threading.main_thread()
+    if installed_sigterm:
+        prev_sigterm = signal.signal(signal.SIGTERM, _interrupt_on_sigterm)
 
     lock_path = args.lock_path.expanduser() if args.lock_path is not None else LOCK_PATH
     legacy_path = default_legacy_lock_path(Path.cwd()) if args.lock_path is None else None
@@ -774,7 +887,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise LocalLockError("--status does not take a command")
             print(format_status(lock_path, legacy_path))
             return 0
-        mode = "shared" if args.shared else "exclusive"
+        mode: LockMode = "shared" if args.shared else "exclusive"
         default_rss = (
             DEFAULT_SHARED_MAX_RSS_GIB if mode == "shared" else DEFAULT_EXCLUSIVE_MAX_RSS_GIB
         )
@@ -796,6 +909,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("local_lock: interrupted; child processes reaped and lock released.", file=sys.stderr)
         return 130
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == "__main__":

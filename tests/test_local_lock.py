@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import fcntl
 import json
 import os
@@ -17,7 +18,7 @@ import pytest
 from experiments import local_lock
 
 
-def _wait_until(predicate, *, timeout_s: float = 10.0) -> None:
+def _wait_until(predicate: Callable[[], bool], *, timeout_s: float = 10.0) -> None:
     """Poll ``predicate`` briefly until true, failing with a timeout if never satisfied."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -100,9 +101,59 @@ def test_shared_locks_overlap_while_exclusive_serializes_and_prunes_stale_holder
         assert "timed out" in blocked_ex.stderr
         assert "pytest-a" in blocked_ex.stderr
 
-        release_shared.write_text("go")
-        assert shared_a.wait(timeout=10.0) == 0
-        assert shared_b.wait(timeout=10.0) == 0
+        # Once an exclusive benchmark queues at the gate lock, newly arriving shared callers
+        # must yield behind it rather than starving it.
+        order_file = tmp_path / "order.txt"
+        append_script = (
+            "from pathlib import Path; import sys; "
+            "p = Path(sys.argv[1]); "
+            "p.open('a', encoding='utf-8').write(sys.argv[2] + '\\n')"
+        )
+        queued_ex = subprocess.Popen(
+            [*base, "--exclusive", "--reason", "queued-bench", "--",
+             sys.executable, "-c", append_script, str(order_file), "exclusive"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        late_shared: subprocess.Popen[str] | None = None
+        try:
+            _wait_until(lambda: local_lock.probe_gate_locked(local_lock.gate_path_for(lock_path)))
+            assert "exclusive waiter queued" in local_lock.format_status(lock_path, None)
+
+            yielded_sh = subprocess.run(
+                [*base, "--shared", "--reason", "late-probe", "--timeout-s", "0.3", "--",
+                 sys.executable, "-c", "pass"],
+                capture_output=True,
+                text=True,
+            )
+            assert yielded_sh.returncode == 2
+            assert "exclusive waiter queued" in yielded_sh.stderr
+
+            late_shared = subprocess.Popen(
+                [*base, "--shared", "--reason", "late-suite", "--",
+                 sys.executable, "-c", append_script, str(order_file), "late_shared"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(0.35)
+            assert late_shared.poll() is None, "late --shared caller must wait behind queued --exclusive"
+
+            release_shared.write_text("go")
+            assert shared_a.wait(timeout=10.0) == 0
+            assert shared_b.wait(timeout=10.0) == 0
+            assert queued_ex.wait(timeout=10.0) == 0
+            assert late_shared.wait(timeout=10.0) == 0
+            assert order_file.read_text(encoding="utf-8").splitlines() == [
+                "exclusive",
+                "late_shared",
+            ]
+        finally:
+            for waiter in (queued_ex, late_shared):
+                if waiter is not None and waiter.poll() is None:
+                    waiter.kill()
+                    waiter.wait()
     finally:
         release_shared.write_text("go")
         for proc in (shared_a, shared_b):
@@ -212,6 +263,7 @@ def test_rss_guard_and_sigterm_reap_descendants_and_release_lock(tmp_path: Path)
         child.wait()
         """
     )
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
     rc = local_lock.main(
         [
             "--lock-path", str(lock_path),
@@ -224,6 +276,7 @@ def test_rss_guard_and_sigterm_reap_descendants_and_release_lock(tmp_path: Path)
         ]
     )
     assert rc == 137
+    assert signal.getsignal(signal.SIGTERM) == orig_sigterm
     grandchild_pid = int(grandchild_pid_file.read_text())
     _wait_until(lambda: not local_lock._pid_is_alive(grandchild_pid))
     assert local_lock.probe_lock_state(lock_path) == "free"

@@ -23,7 +23,13 @@ from .master import BackendLpResult, BackendTimeout, RestrictedMaster
 from .network import FlightGraphInfeasible, RowIndex, RowKey, StaticTerminalCatalog, build_flight_graph
 from .objective import cost_model
 from .params import ColGenParams
-from .solver import _real_dual_lp, _relative_cost_gap, _relative_revenue_gap
+from .solver import (
+    _check_dual_rule_backend,
+    _real_dual_lp,
+    _relative_cost_gap,
+    _relative_revenue_gap,
+    _select_pricing_duals,
+)
 from .translate import Column
 from .zeta import ZetaGraph, ZetaOptions, ZetaPricingResult, price_zeta
 from .zeta_pool import ZetaPricingPool, ZetaSeedResult, build_seed_columns, search_label_cap
@@ -204,11 +210,7 @@ def solve_zeta(
         else params.min_norm_duals
     )
     dual_rule = "min_norm" if use_min_norm else None
-    if dual_rule and master.backend_name != "gurobi":
-        raise ValueError(
-            "min_norm_duals needs the Gurobi backend, but this solve resolved to "
-            f"{master.backend_name!r}. Set solver='gurobi' or turn min_norm_duals off."
-        )
+    _check_dual_rule_backend(dual_rule, master.backend_name)
     forbidden = frozenset(row for row, load in fixed_loads.items() if load >= row_index.cap(row))
     graphs: dict[int, ZetaGraph] = {}
     infeasible: dict[int, str] = {}
@@ -320,30 +322,18 @@ def solve_zeta(
                 lp_s += time.monotonic() - lp_started
                 break
             lp_current = True
-            flight_duals = master.flight_duals
-            dual_selection, dual_selection_status = "lp", None
-            dual_selection_s = 0.0
-            dual_objective = lp_objective
             if dual_rule:
                 # Zeta materializes all bindable rows before solving. This ordinary LP is
                 # already the final-pool LP if no further column is inserted.
-                real_dual_lp = BackendLpResult(lp_objective, flight_duals, duals, x)
-                remaining_s = pricing_deadline - time.monotonic()
-                if remaining_s > 0:
-                    master.backend.time_limit_s = remaining_s
-                    selection_started = time.monotonic()
-                    selection = master.select_duals(dual_rule)
-                    dual_selection_s = time.monotonic() - selection_started
-                    dual_selection_status = selection.status
-                    if selection.row_duals is not None:
-                        dual_selection = dual_rule
-                        dual_objective = selection.dual_objective
-                        duals, flight_duals = selection.row_duals, master.flight_duals
-                    else:
-                        dual_selection = "fallback"
-                        dual_selection_fallbacks += 1
-                else:
-                    dual_selection_status = "pricing_deadline"
+                real_dual_lp = BackendLpResult(lp_objective, master.flight_duals, duals, x)
+            chosen_duals = _select_pricing_duals(
+                master, dual_rule, lp_objective, duals, pricing_deadline,
+            )
+            duals, flight_duals = chosen_duals.row_duals, chosen_duals.flight_duals
+            dual_objective = chosen_duals.dual_objective
+            dual_selection, dual_selection_status = chosen_duals.selection, chosen_duals.status
+            dual_selection_s = chosen_duals.elapsed_s
+            dual_selection_fallbacks += int(chosen_duals.fell_back)
             lp_s += time.monotonic() - lp_started
             incumbent = _keep_incumbent(master, incumbent, master.round_heuristic(x, rng))
             proposals: list[Column] = []

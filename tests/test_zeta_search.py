@@ -2368,6 +2368,7 @@ def test_forward_dp_matches_exhaustive_union_prices_and_interrupted_bounds(
     assert found.column is not None and found.reduced_cost > params.epsilon
     assert found.reason == "improving_column" and not found.complete
     discovered = ZetaGraph(fg, cfg, rows, replace(options, early_return=True))
+    discovered.prepare()
     monkeypatch.setattr(discovered, "seed_routes", lambda *_args: ())
     import heapq
     with monkeypatch.context() as no_queue:

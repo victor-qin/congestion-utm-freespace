@@ -611,8 +611,9 @@ def test_zeta_pricing_uses_one_dual_vector_and_its_objective(
 
     params = ColGenParams(M=100.0, max_iterations=rounds, n_pricing_workers=workers,
                           time_limit_s=10.0, ip_reserve_s=2.0, lp_gap=0.0)
-    if status is not None:
-        params = replace(params, min_norm_duals=True)
+    assert params.min_norm_duals is None
+    if status is None:
+        params = replace(params, min_norm_duals=False)
     row = RowKey.cell((0, 0), 0, 0)
     seed = Column(1, 1, 0, None, None, ((0, 0), (1, 0)), 30.0, frozenset({row}))
     offer = replace(seed, departure_step=0, delay_s=20.0)
@@ -743,7 +744,7 @@ def test_zeta_min_norm_convergence_covers_a_better_departure(monkeypatch: pytest
     params = ColGenParams(
         solver="gurobi", objective="total_cost", M=100.0, epsilon=1e-6, lp_gap=0.0,
         gap_metric="revenue", ip_gap=0.0, n_pricing_workers=0, seed_nominal_routes=False,
-        zeta_pricing_gain_stop=0.0, max_air_overrun_hops=0,
+        zeta_pricing_gain_stop=0.0, max_air_overrun_hops=0, min_norm_duals=False,
     )
     options = ZetaOptions(connection_mode="hex12", early_return=True)
 
@@ -848,9 +849,11 @@ def test_zeta_min_norm_convergence_covers_fractional_routes(monkeypatch: pytest.
 
 
 def test_zeta_min_norm_requires_a_gurobi_master():
-    """Reject the unsupported backend before building graphs or starting workers."""
+    """Reject an explicit non-Gurobi request while keeping non-Gurobi defaults unblocked."""
     from freespace_sim.planner.colgen.zeta_solver import solve_zeta
 
+    fallback = solve_zeta([], SimConfig(), (), ColGenParams(solver="highs"))
+    assert fallback.stats["dual_rule"] is None
     with pytest.raises(ValueError, match="min_norm_duals needs the Gurobi backend"):
         solve_zeta([], SimConfig(), (), ColGenParams(solver="highs", min_norm_duals=True))
 

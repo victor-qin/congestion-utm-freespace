@@ -451,12 +451,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "optimal duals with the smallest total capacity price and price against "
                         "those. Answer-affecting; a round whose re-solve fails keeps the LP's "
                         "duals and is counted in dual_selection_fallbacks")
-    p.add_argument("--colgen-min-norm-duals", action="store_true", default=None,
+    p.add_argument("--colgen-min-norm-duals", action=argparse.BooleanOptionalAction,
+                   default=None,
                    help="colgen (Gurobi only; excludes --colgen-min-price-duals): after each "
                         "master LP, price against the optimal duals whose capacity prices have "
-                        "the smallest Euclidean norm (minimum-norm multipliers). The final IP is "
-                        "paired with a plain LP whose own duals the solver returns. "
-                        "Answer-affecting; failed re-solves count in dual_selection_fallbacks")
+                        "the smallest Euclidean norm (minimum-norm multipliers; default off for "
+                        "DP, on for Zeta with Gurobi). The final IP is paired with a plain LP "
+                        "whose own duals the solver returns. Answer-affecting; failed re-solves "
+                        "count in dual_selection_fallbacks")
     p.add_argument("--colgen-emptiest-airspace", action=argparse.BooleanOptionalAction,
                    default=None,
                    help="colgen: break pricing's price ties toward the routes through the least "

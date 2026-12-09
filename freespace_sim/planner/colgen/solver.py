@@ -67,7 +67,7 @@ _EMPTIEST_AIRSPACE_DELTA = 1e-7
 def _dual_rule(params: ColGenParams) -> str | None:
     """The rule `master.select_duals` applies after every complete LP, or ``None``."""
     return ("min_price" if params.min_price_duals
-            else "min_norm" if params.min_norm_duals else None)
+            else "min_norm" if params.min_norm_duals is True else None)
 
 
 def _pricing_selection_stats(params: ColGenParams) -> dict[str, Any]:

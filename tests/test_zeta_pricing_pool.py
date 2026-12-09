@@ -627,9 +627,10 @@ def test_zeta_startup_dijkstra_guides_seeding_and_keeps_parent_corridors_lazy(mo
         connection_mode="hex12", turn_below_90=True, lattice_distance_bound=True,
         arrival_snap_s=1.0, early_return=True,
     )
-    euclid_graph = ZetaGraph(fg_a, cfg, row_index, base_opts)
+    assert base_opts.hub_distance is True and base_opts.arrival_pruning == "off"
+    euclid_graph = ZetaGraph(fg_a, cfg, row_index, replace(base_opts, hub_distance=False))
     dijkstra_graph = ZetaGraph(build_flight_graph(req_a, cfg, [blocker], params), cfg, row_index,
-                               replace(base_opts, hub_distance=True))
+                               base_opts)
     assert dijkstra_graph._cells is None and not dijkstra_graph.fg.corridor_cells.is_materialized
     euclid_seeds = euclid_graph.seed_columns(params)
     dijkstra_seeds = dijkstra_graph.seed_columns(params)

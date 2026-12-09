@@ -198,7 +198,12 @@ def solve_zeta(
         row_index.register_terminal(terminal)
     fixed_loads = Counter(row for claims in fixed_claims for row in frozenset(claims))
     master = RestrictedMaster(flight_ids, row_index, params, fixed_loads=fixed_loads)
-    dual_rule = "min_norm" if params.min_norm_duals else None
+    use_min_norm = (
+        master.backend_name == "gurobi" and not params.min_price_duals
+        if params.min_norm_duals is None
+        else params.min_norm_duals
+    )
+    dual_rule = "min_norm" if use_min_norm else None
     if dual_rule and master.backend_name != "gurobi":
         raise ValueError(
             "min_norm_duals needs the Gurobi backend, but this solve resolved to "

@@ -65,13 +65,16 @@ widened bound still enters the Lagrangian bound. Any remaining price-rounding un
 stays incomplete even when the result also reports a merge allowance. Both cost and revenue gaps are recorded;
 `gap_metric` selects the same threshold scale as DP.
 
-With Gurobi, `--param min_norm_duals=true` selects optimal duals with the
-smallest Euclidean norm of capacity prices. Both serial and pool pricing use
-the selected flight and capacity duals. The round upper bound starts from the
-objective of that same dual vector and adds the positive flight gain bounds.
-Selection failure uses the ordinary LP duals. The round history records the
-selection status and objective, and `result.real_dual_lp` exposes the ordinary
-final-pool LP when the time budget permits it.
+With Gurobi, `solve_zeta` selects optimal duals with the smallest Euclidean norm
+of capacity prices by default (`ColGenParams.min_norm_duals=None` enables it on
+Gurobi Zeta masters unless `min_price_duals` is set, while DP keeps ordinary LP
+duals unless `min_norm_duals=True`; pass `--param min_norm_duals=false` to opt
+out in Zeta). Both serial and pool pricing use the selected flight and capacity
+duals. The round upper bound starts from the objective of that same dual vector
+and adds the positive flight gain bounds. Selection failure uses the ordinary LP
+duals. The round history records the selection status and objective, and
+`result.real_dual_lp` exposes the ordinary final-pool LP when the time budget
+permits it.
 
 Pricing workers keep flight graphs between sweeps, rebalance owners longest-first from the
 previous sweep's task times, receive only columns they lack, and may release least recently
@@ -272,8 +275,10 @@ limit and price rounding on, 700k-label cap) the bound halved pricing work:
 
 ### Reverse distances and arrival pruning
 
-Set `hub_distance=true` to use reverse Dijkstra on the flight's directed corridor
-for each destination waypoint. Distances use downward-rounded micrometres.
+`hub_distance=True` (default) runs reverse Dijkstra on the flight's directed
+corridor for each destination waypoint (`--zeta-option hub_distance=false` opts
+out). Distances use downward-rounded micrometres around static corridor obstacles
+and excluded foreign terminal walls.
 The bound applies the current call's arithmetic allowance, returns `math.inf`
 for cells absent from a completed table so dead-end roots and continuations are
 pruned immediately, and falls back to the ordinary distance estimate on
@@ -291,23 +296,23 @@ uses those precomputed distances and skips unreachable corridor cells, and later
 pricing rounds reuse the cached tables across LP dual updates in memory with no
 disk cache.
 
-With the compiled best-first backend, `arrival_pruning=eager` prepares the
-arrival bound before search. It strengthens pruning and the reported bound while
-preserving distance-based queue order (ties within the 0.001-point floor band
-still use Euclidean `goal_distance`). Pair it with `hub_distance=true` for
-tighter corridor-distance floors entering that band. `arrival_pruning=lazy`
-starts the same search and attempts setup after `arrival_pruning_after`
-expansions (default 128). Pending labels, deferred legs, histories, work caps
-and the original deadline carry through activation. The default
-`arrival_pruning=off` retains the existing behavior of `completion_bounds`,
-including arrival in the queue order when explicitly selected.
+With the compiled best-first backend, opt-in `arrival_pruning=eager` prepares
+the arrival bound before search. It strengthens pruning and the reported bound
+while preserving distance-based queue order (ties within the 0.001-point floor
+band still use Euclidean `goal_distance`, while default `hub_distance=True`
+supplies tighter corridor-distance floors entering that band).
+`arrival_pruning=lazy` starts the same search and attempts setup after
+`arrival_pruning_after` expansions (default 128). Pending labels, deferred legs,
+histories, work caps and the original deadline carry through activation. The
+default `arrival_pruning=off` skips arrival-table construction and retains the
+existing behavior of `completion_bounds`, including arrival in the queue order
+when explicitly selected.
 
 ```sh
 uv run python -m experiments.colgen_full_cohort \
   --input experiments/worker_seed_full_input.json --count 100 \
   --pricing zeta --workers 12 --gurobi-threads 12 --out results/zeta-100.json \
-  --param gap_metric=revenue --zeta-option hub_distance=true \
-  --zeta-option arrival_pruning=eager
+  --param gap_metric=revenue
 ```
 
 ### FAA400 full solves on a second demand seed
@@ -366,6 +371,29 @@ SHA-256 was `9fe03cd8f3b84ad7540b262d93762fb8a4841b235c8b0b924732021e44f7950b`.
 
 [Per-round measurements](../analysis/colgen/zeta_faa400_seed1_rounds.csv) include the entering
 LP objective, best upper bound, pricing time and work counts.
+
+### Matched 48-core SuperCloud solves across Seeds 0 and 1 (default Updates 1–3 vs opt-in `arrival_pruning=eager`)
+
+On exclusive 48-core SuperCloud `xeon-p8` nodes (`44` pricing workers, `32` Gurobi threads,
+`100,000` expansions, `250,000` labels, `turn_below_90=True`, `price_snap=True`, `0.1%`
+maximization LP-gap target, `max_iterations=30`), the default Updates 1–3 configuration
+(`ClosestFirstQueue` 0.001 band, `zeta_pricing_gain_stop=0.001`, `min_norm_duals=True`,
+`hub_distance=True`, `arrival_pruning="off"`) converged both Seed 0 and Seed 1 in **1 round**
+(`400/400` served, zero collisions or capacity violations):
+
+| Seed | Arm | Run ID | Rounds (Stop) | Pricing (s) | Full Solve (s) | Graph / Seed (s) | Expansions | Caps | Final LP `J` | Certified UB | Final IP `J` | LP Gap |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **0** | Base `8f98a6b5` | `20261209T205958Z-base-faa400-seed0-0e98b7` | 3 (`lp_gap`) | 213.88 | 320.00 | 11.59 / 41.57 | 13,994,692 | 68 | 3,988,973.98 | 3,991,537.44 | 3,987,926.49 | 0.06426% |
+| **0** | **Default (Updates 1–3, `off`)** | `20261209T205854Z-pr1to3-faa400-seed0-45f45a` | **1** (`lp_gap`) | **65.98** | **141.86** | **0.23** / 39.97 | **692,380** | **2** | 3,988,718.34 | 3,991,549.18 | 3,987,695.51 | 0.07097% |
+| **0** | Opt-in `arrival_pruning=eager` | `20261209T212758Z-pr1to4-faa400-seed0-bf3b49` | **1** (`lp_gap`) | **60.47** | **136.63** | **0.30** / 40.63 | **516,831** | **1** | 3,988,718.34 | 3,991,530.86 | 3,987,695.51 | 0.07051% |
+| **1** | Base `8f98a6b5` | `20261209T205958Z-base-faa400-seed1-21b0fc` | 30 (`max_iterations`) | 1,478.62 | 1,748.11 | 12.00 / 41.02 | 245,548,289 | 1,662 | 3,988,940.84 | 4,000,000.00 | 3,988,161.62 | 0.27725% |
+| **1** | **Default (Updates 1–3, `off`)** | `20261209T205854Z-pr1to3-faa400-seed1-15e46a` | **1** (`lp_gap`) | **65.95** | **134.94** | **0.23** / 39.15 | **904,787** | **5** | 3,988,680.97 | 3,991,199.77 | 3,987,882.97 | 0.06315% |
+| **1** | Opt-in `arrival_pruning=eager` | `20261209T212758Z-pr1to4-faa400-seed1-d80656` | **1** (`lp_gap`) | **77.03** | **145.44** | **0.30** / 40.06 | **806,384** | **4** | 3,988,680.97 | 3,991,153.57 | 3,987,882.97 | 0.06199% |
+
+Adding `arrival_pruning=eager` cut expansions (`-25.4%` on Seed 0, `-10.9%` on Seed 1) and cleared
+one additional search cap per seed with identical final integer objectives, while trading off
+destination-landing table setup against saved expansions on the slowest worker (`-5.5 s` on Seed 0,
+`+11.1 s` on Seed 1); it stays opt-in (`arrival_pruning="off"`).
 
 ## Comparing fleet policies
 

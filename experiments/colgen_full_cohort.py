@@ -88,7 +88,7 @@ for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
 # native index, with no fixed work caps; the memory-derived label cap still applies.
 ZETA_DEFAULTS: dict[str, Any] = dict(
     connection_mode="hex12", forward_cruise=False, traversal="best_first",
-    lattice_distance_bound=True, max_expansions=None, max_labels=None,
+    lattice_distance_bound=True, hub_distance=True, max_expansions=None, max_labels=None,
     lazy_successors=True, expire_history=True, history_dominance=True,
     strong_history_dominance=True, history_group_skips=True,
     merge_equivalent_histories=True, merge_shorter_histories=True,

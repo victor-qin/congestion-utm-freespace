@@ -63,7 +63,7 @@ class ZetaOptions:
     - lattice_distance_bound (bool): strengthen remaining distance on supported
       twelve-direction step sets, with conservative numerical and endpoint guards.
     - hub_distance (bool): use guarded reverse-Dijkstra distances on the flight corridor
-      wherever the lattice-distance proof applies.
+      wherever the lattice-distance proof applies (default True).
     - arrival_pruning (str): "off", "eager", or "lazy". Eager and lazy use arrival
       prices only to prune and certify the compact best-first search, preserving its
       distance order. Lazy activates after arrival_pruning_after expansions.
@@ -121,7 +121,7 @@ class ZetaOptions:
     turn_below_90: bool = False
     price_snap: bool = False
     target_cutoff: bool = False
-    hub_distance: bool = False
+    hub_distance: bool = True
     arrival_pruning: str = "off"
     arrival_pruning_after: int = 128
 

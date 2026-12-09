@@ -249,8 +249,10 @@ class ColGenParams:
     # minimum-norm multiplier of Su et al., Mathematics 14(6):931, 2026; see
     # `GurobiBackend.select_min_norm_duals`). Same fallback, answer-affecting and bound rules
     # as `min_price_duals`. DP supports both rules. Zeta supports minimum-norm selection.
+    # None (default) = on for Zeta when the resolved master backend is Gurobi (unless
+    # `min_price_duals` is set), off for DP and non-Gurobi backends.
     # When available, result.real_dual_lp holds the final pool's LP with its own duals.
-    min_norm_duals: bool = False
+    min_norm_duals: bool | None = None
     # Price against the round's duals plus a tiny nudge on every row the master LP uses,
     # proportional to its load / capacity (`solver._emptiest_airspace_duals`). Rows below
     # capacity are always unpriced, so real prices cannot tell an empty cell from a 90%-used
@@ -440,10 +442,11 @@ class ColGenParams:
 
         for name in ("iteration_ip_eager", "iteration_ip_search", "cheap_pricing",
                      "seed_nominal_routes", "pricing_work_stealing", "min_price_duals",
-                     "min_norm_duals", "worker_seed_routes",
-                     "turn_below_90"):
+                     "worker_seed_routes", "turn_below_90"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a boolean")
+        if self.min_norm_duals is not None and not isinstance(self.min_norm_duals, bool):
+            raise TypeError("min_norm_duals must be a boolean or None")
         budget = self.zeta_worker_cache_bytes
         if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int)
                                    or budget < 0):

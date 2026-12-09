@@ -285,10 +285,11 @@ def test_role_specific_wall_arcs_survive_pricing_dominance():
         duals.get(row, 0.0) for row in expected.claims
     )
 
-    # 3x the unweighted 21.45534857624976: this cfg pins `max_ground_delay_s=0.0`, so the
-    # whole cost is air and `w_air` scales all of it.
-    assert expected.delay_s == pytest.approx(64.36604572874928)
-    assert expected_reduced_cost == pytest.approx(1_004_934.6339542712)
+    # `max_ground_delay_s=0.0` puts all delay in the air, so `cost_air_lateral_per_s` scales
+    # the unweighted 21.45534857624976 s air detour directly.
+    unweighted_air_delay_s = 21.45534857624976
+    assert expected.delay_s == pytest.approx(cfg.cost_air_lateral_per_s * unweighted_air_delay_s)
+    assert expected_reduced_cost == pytest.approx(params.M - expected.delay_s + 4999.0)
     assert reduced_cost == pytest.approx(expected_reduced_cost)
     assert column == expected
 
@@ -346,10 +347,9 @@ def test_negative_dual_disables_the_seed_locality_shortcut():
 
     assert column is not None
     assert credited in column.claims
-    # 5 hops x dt(4 s) x w_air(3) under the config's 1:3 weighting.  Same column as before
-    # the objective default moved -- the `credited in column.claims` assertion above is what
-    # this test is really about, and it is unchanged.
-    assert column.delay_s == pytest.approx(60.0)
+    # 5 excess hops x dt_s x cost_air_lateral_per_s; `credited in column.claims` above is the
+    # core locality-shortcut contract.
+    assert column.delay_s == pytest.approx(5 * cfg.dt_s * cfg.cost_air_lateral_per_s)
     assert reduced_cost == pytest.approx(
         params.M - column.delay_s + 100.0,
         abs=1e-7,

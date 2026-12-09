@@ -13,6 +13,7 @@ so three things have to be exact before any pool exists:
 See ``context/lns_plan.md`` and the DROP-LNS design record for why each of these is load-bearing.
 """
 
+from dataclasses import replace
 import hashlib
 import multiprocessing as mp
 import time
@@ -156,7 +157,9 @@ def test_injected_unimpeded_cost_must_cover_every_movable_flight():
 def test_apply_delta_moves_a_replica_onto_an_accepted_repair_and_back():
     """The worker-sync round trip: a replica told "the incumbent moved" must land byte-exactly
     where the state that did the repair is, and its inverse must restore it exactly."""
-    res = run(_congested(lam=400.0, horizon=240.0))
+    # Pin 3.0x air weight so initial FCFS holds conflicting flights instead of taking cheap
+    # detours, leaving recoverable delay for a 4-6 flight neighborhood within 60 tries.
+    res = run(replace(_congested(lam=400.0, horizon=240.0), cost_air_lateral_per_s=3.0))
     base = LNSState(res.config, res.ledger, res.intents,
                     static_terms=res.ledger.static_terminals())
     intents = base.final_intents()
@@ -241,7 +244,7 @@ def test_reject_path_carries_no_payload():
 @pytest.mark.slow
 def test_report_only_repair_returns_candidate_without_adopting_or_indexing_it(monkeypatch):
     """Workers report successes but retain only coordinator-blessed state between tasks."""
-    res = run(_congested(lam=400.0, horizon=240.0))
+    res = run(replace(_congested(lam=400.0, horizon=240.0), cost_air_lateral_per_s=3.0))
     base = LNSState(res.config, res.ledger, res.intents,
                     static_terms=res.ledger.static_terminals())
     rep = LNSState.replica(

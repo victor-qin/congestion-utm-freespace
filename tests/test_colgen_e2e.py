@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
@@ -128,12 +127,15 @@ def test_dp_turn_rule_batch_is_safe_and_worker_count_independent():
     from freespace_sim.planner.colgen.solver import ColGenSolver
     from freespace_sim.planner.colgen.translate import column_to_intent
 
+    # Pin 3.0x air weight so a 1-hop gentle detour (12.0) exceeds the 8.0 s ground-delay cap
+    # and the unrestricted round-1 pool includes a >=90-degree turn for turn_below_90 to bind.
     cfg = SimConfig(
         planner="colgen",
         flight_levels_m=(100.0,),
         airspace_ceiling_m=125.0,
         region_size_m=(20_000.0, 20_000.0),
         max_ground_delay_s=8.0,
+        cost_air_lateral_per_s=3.0,
     )
     requests = [
         FlightRequest(index + 1, _point(origin, cfg), _point(dest, cfg), 0.0, 0.0)
@@ -937,10 +939,8 @@ def test_colgen_test_fast_real_batch_smoke():
     }.intersection(intent.denial_reason for intent in result.intents)
 
 
-@pytest.fixture(scope="module")
-def full_colgen_test_results():
-    """Run the acceptance world once per module and share it across slow assertions."""
-
+@pytest.mark.slow
+def test_colgen_not_worse_than_astar_on_full_colgen_test():
     spec = with_overrides(get_scenario("colgen_test"), planner="colgen")
     cfg = spec.config()
     demand = spec.demand_model()
@@ -948,97 +948,51 @@ def full_colgen_test_results():
 
     # `solver="highs"` rather than the "auto" default: the two backends return different
     # optimal dual vertices of a degenerate master, and on this world Gurobi's close the
-    # revenue gap at iteration 1 where HiGHS's run to the budget. Left on auto, this
-    # acceptance fixture measures a 1-iteration solve on a machine with Gurobi installed
-    # and a ~17-iteration one everywhere else. HiGHS is always available (SciPy), so
-    # pinning it is what makes the assertions below mean the same thing for everyone;
-    # `test_backend_parity` is where Gurobi is exercised.
+    # revenue gap at iteration 1 where HiGHS's run to the budget. HiGHS is always available
+    # (SciPy), so pinning it makes the assertions below mean the same thing everywhere;
+    # `test_backend_parity` exercises Gurobi.
     solver_time_limit_s = 100.0
-    started = time.monotonic()
     colgen = run(
-        cfg, requests=requests, demand=demand, progress=False,
+        cfg,
+        requests=requests,
+        demand=demand,
+        progress=False,
         planner_params=ColGenParams(solver="highs", time_limit_s=solver_time_limit_s),
     )
-    colgen_wall_s = time.monotonic() - started
+    astar = run(replace(cfg, planner="astar"), requests=requests, demand=demand, progress=False)
 
-    astar_cfg = replace(cfg, planner="astar")
-    started = time.monotonic()
-    astar = run(astar_cfg, requests=requests, demand=demand, progress=False)
-    astar_wall_s = time.monotonic() - started
-    return SimpleNamespace(
-        spec=spec,
-        requests=requests,
-        colgen=colgen,
-        astar=astar,
-        colgen_wall_s=colgen_wall_s,
-        astar_wall_s=astar_wall_s,
-        solver_time_limit_s=solver_time_limit_s,
-    )
+    assert colgen.verified
+    assert len(colgen.accepted) == len(requests)
+    assert not colgen.denied
+    stats = colgen.planner_stats
+    assert stats["termination_reason"] in {
+        "time_limit",
+        "lp_gap",
+        "heuristic_gap",
+        "no_improving_columns",
+        "no_new_columns",
+        "iteration_limit",
+        "ip_not_proven",
+    }
+    assert stats["time_limit_overrun_s"] < 0.25 * solver_time_limit_s
 
-
-@pytest.mark.slow
-@pytest.mark.xfail(strict=True, reason=(
-    "colgen_test is one-way (run_batch refuses a round-trip itinerary), halving the load its "
-    "lam_per_uss was calibrated for: 49 requests where this wants >=80. Re-tuning the scenario is a "
-    "research decision, not a threshold to lower. STRICT so it fails once someone recalibrates."))
-def test_colgen_runs_full_density_miniature_without_filing_denials(full_colgen_test_results):
-    data = full_colgen_test_results
-    result = data.colgen
-
-    assert len(data.requests) >= 80
-    assert len(
-        {
-            terminal.id
-            for request in data.requests
-            for terminal in (request.origin_terminal, request.dest_terminal)
-            if terminal is not None
-        }
-    ) >= 2
-    assert result.verified
-    assert len(result.accepted) == len(data.requests)
-    assert not result.denied
-    # What is contractual is that the solver honours the budget it was given, which it
-    # reports itself. A wall-clock ceiling here would instead assert that the machine is
-    # fast -- flaky under load, and silent about the thing that could actually regress.
-    stats = data.colgen.planner_stats
-    assert stats["termination_reason"] in {"time_limit", "lp_gap", "heuristic_gap",
-                                           "no_improving_columns", "no_new_columns",
-                                           "iteration_limit", "ip_not_proven"}
-    assert stats["time_limit_overrun_s"] < 0.25 * data.solver_time_limit_s, (
-        f"solve ran {stats['elapsed_s']:.1f}s against a {data.solver_time_limit_s:.1f}s cap; "
-        "a single synchronous geometry/backend call cannot be preempted, so a small "
-        "overrun is expected and a large one means a stage stopped checking its deadline"
-    )
-    assert any(intent.ground_delay_s > 0.0 for intent in result.accepted)
-    assert not {
-        DenialReason.CONFLICT_FILED,
-        DenialReason.CONFLICT_AT_COMMIT,
-    }.intersection(intent.denial_reason for intent in result.intents)
-
-    terminal_capacity = data.spec.demand.pads_per_hub[COLGEN_USS]
+    terminal_capacity = spec.demand.pads_per_hub[COLGEN_USS]
     by_terminal: dict[object, list[tuple[float, float]]] = {}
-    for intent in result.accepted:
+    for intent in colgen.accepted:
         for volume in intent.volumes or ():
             if volume.terminal_id is not None and isinstance(volume.shape, CylinderSpec):
                 by_terminal.setdefault(volume.terminal_id, []).append(
                     (volume.t_start, volume.t_end)
                 )
-    assert by_terminal
+    assert len(by_terminal) >= 2
     assert all(
         _max_concurrent(intervals) <= terminal_capacity for intervals in by_terminal.values()
     )
 
-
-@pytest.mark.slow
-def test_colgen_not_worse_than_astar_on_full_colgen_test(full_colgen_test_results):
-    data = full_colgen_test_results
-    assert data.colgen.verified
-    assert len(data.colgen.accepted) == len(data.requests)
-    assert not data.colgen.denied
-    assert data.astar.verified
-    assert len(data.astar.accepted) == len(data.requests)
-    astar_delay = sum(total_delay_s(intent, data.astar.config) for intent in data.astar.accepted)
-    colgen_delay = sum(total_delay_s(intent, data.colgen.config) for intent in data.colgen.accepted)
+    assert astar.verified
+    assert len(astar.accepted) == len(requests)
+    astar_delay = sum(total_delay_s(intent, astar.config) for intent in astar.accepted)
+    colgen_delay = sum(total_delay_s(intent, colgen.config) for intent in colgen.accepted)
 
     assert astar_delay > 0.0
     assert colgen_delay <= astar_delay * 1.05

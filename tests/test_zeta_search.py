@@ -2245,8 +2245,19 @@ def test_anyangle_route_coverage_cache_reprices_complete_unions(
             assert view.price(claims) == expected_extreme
 
 
-@pytest.mark.parametrize("backend", ["reference", "compact", "native-indexed", "forward12-native"])
-@pytest.mark.parametrize("domain", ["adjacent", "hex12"])
+@pytest.mark.parametrize(
+    "backend,domain",
+    [
+        ("reference", "adjacent"),
+        ("reference", "hex12"),
+        ("compact", "adjacent"),
+        ("compact", "hex12"),
+        ("native-indexed", "adjacent"),
+        ("native-indexed", "hex12"),
+        # Forward DP is defined only on the twelve-link graph.
+        ("forward12-native", "hex12"),
+    ],
+)
 @pytest.mark.parametrize("history", [False, True])
 def test_turn_rule_keeps_heading_distinct_arrivals_under_sparse_prices(backend, domain, history):
     """Equal prefixes arriving from different headings must not merge or dominate.
@@ -2261,8 +2272,6 @@ def test_turn_rule_keeps_heading_distinct_arrivals_under_sparse_prices(backend, 
     native = backend.endswith("native") or backend == "native-indexed"
     if native:
         pytest.importorskip("Cython")
-    if backend == "forward12-native" and domain != "hex12":
-        pytest.skip("forward DP is defined on the twelve-link graph")
     cfg = _cfg(max_ground_delay_s=4.0, max_detour_factor=3.0)
     dest, radius, mode = ((3, 0), 120.0, "full") if domain == "adjacent" else ((3, -1), 480.0, "hex12")
     fg, params = _graph(cfg, dest=dest, overrun=2)

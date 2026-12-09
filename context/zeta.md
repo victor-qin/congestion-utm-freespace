@@ -274,27 +274,33 @@ limit and price rounding on, 700k-label cap) the bound halved pricing work:
 
 Set `hub_distance=true` to use reverse Dijkstra on the flight's directed corridor
 for each destination waypoint. Distances use downward-rounded micrometres.
-The bound applies the current call's arithmetic allowance and falls back to the
-ordinary distance estimate for unsupported geometry or an interrupted build.
-It supports hex12 and compatible full-radius graphs up to two pitches.
+The bound applies the current call's arithmetic allowance, returns `math.inf`
+for cells absent from a completed table so dead-end roots and continuations are
+pruned immediately, and falls back to the ordinary distance estimate on
+unsupported geometry or an interrupted build. It supports hex12 and compatible
+full-radius graphs up to two pitches (`lattice_bound_supported`).
 
 `ZetaGraph.cells` stays lazy in the parent process so creating flight graphs does
 not materialize corridor sets serially. In `ZetaPricingPool` (and serial
-`build_seed_columns` / `seed_routes`), each worker materializes its assigned
-corridors and precomputes per-goal reverse-Dijkstra tables (`prepare_dijkstra`)
-in parallel during startup. Initial nominal-route seeding (`_static_shortest`)
+`build_seed_columns` / `seed_routes`), each worker materializes a flight's
+corridor and precomputes supported per-goal reverse-Dijkstra tables
+(`ZetaGraph.prepare`) when it first receives that flight (during the initial
+parallel seed sweep, and again if a graph is later evicted under
+`zeta_worker_cache_bytes`). Initial nominal-route seeding (`_static_shortest`)
 uses those precomputed distances and skips unreachable corridor cells, and later
 pricing rounds reuse the cached tables across LP dual updates in memory with no
 disk cache.
 
 With the compiled best-first backend, `arrival_pruning=eager` prepares the
 arrival bound before search. It strengthens pruning and the reported bound while
-preserving distance-based queue order. Pair it with `hub_distance=true` for
-Dijkstra order. `arrival_pruning=lazy` starts the same search and attempts setup
-after `arrival_pruning_after` expansions (default 128). Pending labels, deferred
-legs, histories, work caps and the original deadline carry through activation.
-The default `arrival_pruning=off` retains the existing behavior of
-`completion_bounds`, including arrival in the queue order when explicitly selected.
+preserving distance-based queue order (ties within the 0.001-point floor band
+still use Euclidean `goal_distance`). Pair it with `hub_distance=true` for
+tighter corridor-distance floors entering that band. `arrival_pruning=lazy`
+starts the same search and attempts setup after `arrival_pruning_after`
+expansions (default 128). Pending labels, deferred legs, histories, work caps
+and the original deadline carry through activation. The default
+`arrival_pruning=off` retains the existing behavior of `completion_bounds`,
+including arrival in the queue order when explicitly selected.
 
 ```sh
 uv run python -m experiments.colgen_full_cohort \
@@ -307,22 +313,22 @@ uv run python -m experiments.colgen_full_cohort \
 ### FAA400 full solves on a second demand seed
 
 On the first 400 outbound requests in FCFS order from FAA Wing/Zipline demand seed 1, PR #171
-used **97.8% less wall time in pricing**, **95.4% less wall time for the full solve**, and
-**95.3% less end-to-end command time** relative to its base, running completely in memory with
+used **97.8% less wall time in pricing**, **95.5% less wall time for the full solve**, and
+**95.4% less end-to-end command time** relative to its base, running completely in memory with
 no offline disk cache. Both runs constructed 13,989 seed columns from the same 400 requests.
 The base used its existing Zeta search and ordinary LP duals. The PR used lazy parent corridors,
-parallel worker-startup reverse Dijkstra (also guiding seed A*), closest-first ordering and the
+parallel worker reverse Dijkstra (also guiding seed A*), closest-first ordering and the
 0.001-point gain stop, eager arrival pruning, and minimum-norm LP duals. The comparison measures
 their combined effect.
 
-| Seed 1, 400 flights | Base `a94f1486` | PR `76ad452f` |
+| Seed 1, 400 flights | Base `a94f1486` | PR `576a23e4` |
 |---|---:|---:|
-| Pricing wall time (s) | 1,593.16 | 35.53 |
-| Full solve wall time (s) | 1,729.21 | 79.23 |
-| Full command including startup, warm-up and external audit (s) | 1,734.38 | 82.01 |
+| Pricing wall time (s) | 1,593.16 | 34.92 |
+| Full solve wall time (s) | 1,729.21 | 76.99 |
+| Full command including startup, warm-up and external audit (s) | 1,734.38 | 79.70 |
 | Pricing rounds | 30 | 1 |
 | Stopping reason | `max_iterations` | `lp_gap` |
-| First-round pricing wall time (s) | 60.21 | 35.53 |
+| First-round pricing wall time (s) | 60.21 | 34.92 |
 | First-round expansions | 3,554,139 | 849,422 |
 | Expansions across rounds | 247,731,359 | 849,422 |
 | Pricing calls stopped by a search cap | 1,647 | 3 |
@@ -333,15 +339,15 @@ their combined effect.
 | Final LP gap to the certified upper bound | 0.27725% | 0.06197% |
 | Integer gap to the same bound | 0.29492% | 0.08202% |
 
-Parent graph setup dropped to 0.11 s, and parallel worker startup plus seeding took 28.18 s
-(`17.71 GiB` peak process-tree RSS, zero disk preparation). Guiding seed A* with reverse-Dijkstra
+Parent graph setup dropped to 0.11 s, and parallel worker initialization plus seeding took 27.43 s
+(`17.56 GiB` peak process-tree RSS, zero disk preparation). Guiding seed A* with reverse-Dijkstra
 distances preserved optimal physical seed lengths while choosing equal-length `hex12` shortest
 paths with lower initial contention, raising the Round-1 entering LP objective from
 3,987,547.11 to 3,987,979.74 (+432.63 points). Round 1 certified an upper bound of 3,991,153.71
-(`0.07959%` entering LP gap, below the `0.1%` target) in 35.53 s versus 60.21 s on the base
-(41.0% less first-round pricing time), and adding its 312 columns lifted the final LP objective
+(`0.07959%` entering LP gap, below the `0.1%` target) in 34.92 s versus 60.21 s on the base
+(42.0% less first-round pricing time), and adding its 312 columns lifted the final LP objective
 to 3,988,681.76 (`0.06197%` final LP gap). The base returned a feasible integer objective 354.76
-points higher after 29 additional rounds (`1,729.21 s` vs `79.23 s`). All cap exits were at
+points higher after 29 additional rounds (`1,729.21 s` vs `76.99 s`). All cap exits were at
 100,000 expansions, neither run exhausted all flight searches, and the PR round used the selected
 minimum-norm duals.
 

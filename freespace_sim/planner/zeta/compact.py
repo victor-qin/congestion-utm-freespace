@@ -38,6 +38,10 @@ from .priority import ClosestFirstQueue, PruningQueue
 from .forward import ForwardFrontier, ForwardLimit, ForwardTopology
 
 
+class _QueuedDestinationStop(Exception):
+    """Interrupt a successor batch while its pre-pop bound still covers all siblings."""
+
+
 class _Labels:
     """Growing numeric prefix storage; paths and reservation unions are never copied here."""
 
@@ -226,6 +230,9 @@ def search_compact(
         # Expired native loading returns the ordinary interrupted-setup bound below;
         # the existing deadline checks prohibit a search with an uncompiled helper.
     route_prices = graph.route_coverage.bind(prices) if graph.options.route_coverage_cache else None
+    check_queued = early_return and graph.options.queue_destination_check
+    queued_checks = 0
+    queued_check_s = 0.0
     early_candidate_ready = False
     expanded = generated = edge_evaluations = successor_pops = 0
     tol: float = min(1e-7, settings.epsilon * 0.1)
@@ -282,7 +289,17 @@ def search_compact(
     row_ends = np.asarray([(row.step + 1) * cfg.dt_s for row in table.rows])
     expired_rows = 0
     completion_bounds = None
+    suffix_bound = None
     prune_only = False
+    endpoint_dp_at: cython.int = (
+        graph.options.endpoint_dp_after
+        if (early_return and graph.options.endpoint_dp_check and not forward_dp)
+        else -1
+    )
+    endpoint_dp_floor: float = -math.inf
+    endpoint_dp_states = 0
+    endpoint_dp_checks = endpoint_dp_stops = endpoint_dp_handoffs = 0
+    endpoint_dp_s = 0.0
     activate_at = (graph.options.arrival_pruning_after
                    if graph.options.arrival_pruning == "lazy" else -1)
     lattice_bound = None
@@ -327,15 +344,32 @@ def search_compact(
             complete, reason = snap_certificate(
                 complete, reason, raw, cost, upper, settings.target_cost,
                 improvement_tolerance, tol, reported_improves)
-        return SearchResult(route, cost,
-                                 (math.nextafter(raw - uncertainty, -math.inf)
-                                  if uncertainty > 0 else raw), complete, reason,
+        lower = math.nextafter(raw - uncertainty, -math.inf) if uncertainty > 0.0 else raw
+        if (
+            math.isfinite(endpoint_dp_floor)
+            and endpoint_dp_floor <= cost
+            and (endpoint_dp_floor > lower or pricing_margin - endpoint_dp_floor < upper)
+        ):
+            raw = endpoint_dp_floor
+            lower = endpoint_dp_floor
+            uncertainty = 0.0
+            upper = pricing_margin - endpoint_dp_floor
+            if early_return and upper <= improvement_tolerance and reason in (
+                "no_improvement", "gain_bound", "merge_uncertainty", "snap_uncertainty", "search_cap",
+            ):
+                complete = True
+                reason = "no_improvement"
+        total_table_states = (
+            (0 if completion_bounds is None else completion_bounds.table_states)
+            + endpoint_dp_states
+        )
+        return SearchResult(route, cost, lower, complete, reason,
                                  expanded, generated, time.perf_counter() - started,
                                  edge_evaluations, successor_pops,
                                  0 if history is None else history.pruned, expired_rows,
                                  0 if history is None else history.comparisons,
                                  bound_build_s,
-                                 0 if completion_bounds is None else completion_bounds.table_states,
+                                 total_table_states,
                                  bound_lookups, bound_pruned,
                                  cache_hits, cache_misses, cache_peak,
                                  strong_history_pruned=0 if history is None else history.strong_pruned,
@@ -355,14 +389,22 @@ def search_compact(
                                  heading_states=state_marks.count(1),
                                  snapped_rows=0 if snap is None else snap.rows,
                                  snapped_positive_mass=0.0 if snap is None else snap.positive_mass,
-                                 snapped_negative_mass=0.0 if snap is None else snap.negative_mass)
+                                 snapped_negative_mass=0.0 if snap is None else snap.negative_mass,
+                                 queued_destination_checks=queued_checks,
+                                 queued_destination_check_s=queued_check_s,
+                                 endpoint_dp_checks=endpoint_dp_checks,
+                                 endpoint_dp_stops=endpoint_dp_stops,
+                                 endpoint_dp_handoffs=endpoint_dp_handoffs,
+                                 endpoint_dp_s=endpoint_dp_s)
 
-    def accept(column: Route, *, known: bool = False) -> None:
+    def accept(column: Route, *, known: bool = False, queued: bool = False) -> None:
         """Use only canonical full-volume coefficients to update the feasible cutoff."""
         nonlocal best, incumbent, early_candidate_ready, limit
         nonlocal reported, reported_cost, reported_improves
         canonical = graph.canonical_route(column, model)
         if canonical is None or not canonical.claims.isdisjoint(forbidden_rows):
+            return
+        if queued and canonical in known_canonical:
             return
         if early_return and known:
             known_canonical.add(canonical)
@@ -381,23 +423,53 @@ def search_compact(
                 exact_claim_prices[canonical.claims] = exact_cost
             exact_value = canonical.physical_cost + exact_cost
             if exact_value < reported_cost:
-                reported, reported_cost = canonical, exact_value
-                reported_improves = (pricing_margin - exact_value > settings.epsilon
-                                     and settings.accepts(canonical.physical_cost, exact_cost))
+                improves = (pricing_margin - exact_value > settings.epsilon
+                            and settings.accepts(canonical.physical_cost, exact_cost))
+                if queued and not improves:
+                    return
+                reported, reported_cost, reported_improves = canonical, exact_value, improves
                 early_candidate_ready = (early_return and reported_improves
                                          and canonical not in known_canonical)
+            elif queued:
+                return
             if value < best:
                 best, incumbent = value, canonical
                 limit = min(best, cut)
             return
         if value < best:
+            # Both associations must pass epsilon, or the driver could reject an early exit.
+            improves = (early_return and canonical not in known_canonical
+                        and pricing_margin - value > settings.epsilon
+                        and settings.accepts(canonical.physical_cost, dual_cost))
+            if queued and not improves:
+                return
             best, incumbent = value, canonical
             limit = min(best, cut)
-            # Both associations must pass epsilon, or the driver could reject an early exit.
-            early_candidate_ready = (early_return
-                                     and canonical not in known_canonical
-                                     and (settings.target_cost or 0.0) - best > settings.epsilon
-                                     and settings.accepts(canonical.physical_cost, dual_cost))
+            early_candidate_ready = improves
+
+    def check_destination(label: int, *, queued: bool = False) -> None:
+        """Rebuild and validate the sink with the same canonical claims at insertion and pop."""
+        context = labels.int_view[2, label]
+        dep, oi, di, _goal, _ground, _fold = contexts[context]
+        path = labels.path(label, cells)
+        column = Route(fg.request.flight_id, dep, 0, oi, di, path, 0.0)
+        canonical = graph.canonical_route(column, model)
+        if canonical is not None:
+            sink_rows = graph.rows(graph.endpoint(False, labels.float_view[0, label]))
+            paid = set(paid_arrays[labels.int_view[3, label]])
+            paid.update(table.ids[row] for row in sink_rows if row in prices)
+            canonical_paid = {table.ids[row] for row in canonical.claims if row in prices}
+            if history is None:
+                matches = paid == canonical_paid
+            else:
+                cutoff = labels.float_view[0, label] - max(0.0, cfg.time_buffer_s)
+                canonical_live = ({row for row in canonical_paid if row_ends[row] > cutoff}
+                                  if graph.options.expire_history else canonical_paid)
+                matches = (paid == canonical_live and labels.retired[label]
+                           + history.charge(paid) == history.charge(canonical_paid))
+            if not matches:
+                raise AssertionError("compiled and canonical reservation prices disagree")
+            accept(canonical, queued=queued)
 
     def bound(context: int, length: float, remaining: float, positive: float) -> float:
         """Use the reference's admissible geometric and all-negative-credit relaxation."""
@@ -424,7 +496,7 @@ def search_compact(
         canonical_length: float = 0.0, retired: int = 0, heading: int = 0,
     ) -> None:
         """Expire paid rows and apply the reference's exact future-state comparisons."""
-        nonlocal generated, expired_rows, bound_lookups, bound_pruned
+        nonlocal generated, expired_rows, bound_lookups, bound_pruned, queued_checks, queued_check_s
         if graph.options.expire_history:
             cutoff = stamp - max(0.0, cfg.time_buffer_s)
             if compiled_search:
@@ -444,6 +516,17 @@ def search_compact(
             floor = max(floor, completion_bounds.floor_ids(
                 cells[node], contexts[context][3], stamp, length, positive,
                 contexts[context][4], negative, contexts[context][5], paid, terminal,
+            ))
+            if floor >= limit:
+                bound_pruned += 1
+                return
+        if suffix_bound is not None:
+            bound_lookups += 1
+            if parent >= 0:
+                floor = max(floor, labels.floors[parent])
+            floor = max(floor, suffix_bound.floor_ids(
+                cells[node], contexts[context], stamp, length, positive,
+                paid, terminal, first, heading,
             ))
             if floor >= limit:
                 bound_pruned += 1
@@ -491,7 +574,7 @@ def search_compact(
             seen.add(exact)
         label = labels.add(node, parent, context, paid_id, sequence, terminal, first,
                            stamp, length, positive, canonical_length, retired,
-                           floor if completion_bounds is not None else -math.inf)
+                           floor if (completion_bounds is not None or suffix_bound is not None) else -math.inf)
         if forward_dp:
             frontier.add(node, label, floor)
         else:
@@ -500,6 +583,18 @@ def search_compact(
         generated += 1
         node_marks[node] = 1
         state_marks[state_node] = 1
+        if terminal and check_queued:
+            check_started = time.perf_counter()
+            if deadline is not None and check_started >= deadline:
+                raise _QueuedDestinationStop("deadline")
+            check_destination(label, queued=True)
+            checked_at = time.perf_counter()
+            queued_check_s += checked_at - check_started
+            queued_checks += 1
+            if deadline is not None and checked_at >= deadline:
+                raise _QueuedDestinationStop("deadline")
+            if early_candidate_ready:
+                raise _QueuedDestinationStop("improving_column")
         if forward_dp and graph.options.max_labels is not None and generated >= graph.options.max_labels:
             raise ForwardLimit("search_cap")
 
@@ -849,6 +944,111 @@ def search_compact(
                     or (graph.options.max_labels is not None
                         and generated >= graph.options.max_labels)):
                 return finish(False, "search_cap", floor)
+            if endpoint_dp_at >= 0 and expanded >= endpoint_dp_at:
+                endpoint_dp_at = -1
+                from .endpoint_dp import run_endpoint_dp_check
+                dp_outcome = run_endpoint_dp_check(
+                    graph, exact_prices, settings, forbidden_rows, known_canonical,
+                    deadline=deadline,
+                )
+                endpoint_dp_checks += 1
+                endpoint_dp_s += dp_outcome.elapsed_s
+                bound_build_s += dp_outcome.elapsed_s
+                endpoint_dp_states += dp_outcome.table_states
+                if deadline is not None and time.perf_counter() >= deadline:
+                    return finish(False, "deadline", floor)
+                if dp_outcome.route is not None:
+                    accept(dp_outcome.route)
+                active_cost = best if snap is None else reported_cost
+                if math.isfinite(dp_outcome.cost_floor) and dp_outcome.cost_floor <= active_cost + 1e-8:
+                    endpoint_dp_floor = max(endpoint_dp_floor, min(dp_outcome.cost_floor, active_cost))
+                if math.isfinite(endpoint_dp_floor):
+                    dp_upper = pricing_margin - endpoint_dp_floor
+                    if early_return and dp_upper <= improvement_tolerance:
+                        endpoint_dp_stops += 1
+                        return finish(True, "no_improvement", floor)
+                    if early_candidate_ready:
+                        endpoint_dp_stops += 1
+                        return finish(False, "improving_column", floor)
+                    if early_return and dp_upper < gain_stop:
+                        endpoint_dp_stops += 1
+                        return finish(False, "gain_bound", floor)
+                elif early_candidate_ready:
+                    endpoint_dp_stops += 1
+                    return finish(False, "improving_column", floor)
+                if graph.options.endpoint_dp_table_handoff and dp_outcome.suffix_bound is not None:
+                    endpoint_dp_handoffs += 1
+                    activate_at = -1
+                    dp_outcome.suffix_bound.bind(table.rows, prices, negative, price_error, tol)
+                    suffix_bound = dp_outcome.suffix_bound
+                    prune_only = False
+                    live_entries = sorted(
+                        (entry for entry in queue._raw if queue._live.get(entry[2]) == entry[1]),
+                        key=lambda entry: entry[1],
+                    )
+                    rebuilt = ClosestFirstQueue()
+                    for old_floor, _serial, lbl, work in live_entries:
+                        lbl_kind, _lbl_id, lbl_idx = work
+                        lbl_node = int(labels.int_view[0, lbl])
+                        lbl_ctx = int(labels.int_view[2, lbl])
+                        lbl_paid = paid_arrays[int(labels.int_view[3, lbl])]
+                        lbl_term = bool(labels.int_view[5, lbl])
+                        lbl_first = bool(labels.int_view[6, lbl])
+                        lbl_stamp = float(labels.float_view[0, lbl])
+                        lbl_len = float(labels.float_view[1, lbl])
+                        lbl_pos = float(labels.float_view[2, lbl])
+                        lbl_hdg = 0 if lbl_term else heading_of(lbl)
+                        bound_lookups += 1
+                        sb_val = suffix_bound.floor_ids(
+                            cells[lbl_node], contexts[lbl_ctx], lbl_stamp, lbl_len,
+                            lbl_pos, lbl_paid, lbl_term, lbl_first, lbl_hdg,
+                        )
+                        if lbl_kind == 0:
+                            new_lbl_floor = max(old_floor, labels.floors[lbl], sb_val)
+                        else:
+                            new_lbl_floor = max(labels.floors[lbl], sb_val)
+                        if new_lbl_floor >= limit:
+                            bound_pruned += 1
+                            if lbl_kind:
+                                scans.pop(lbl, None)
+                            continue
+                        labels.floors[lbl] = new_lbl_floor
+                        goal_cell = contexts[lbl_ctx][3]
+                        if lbl_kind == 0:
+                            rebuilt.push(
+                                new_lbl_floor,
+                                graph.goal_distance(cells[lbl_node], goal_cell),
+                                lbl,
+                                work,
+                            )
+                        elif compiled_search:
+                            s_entries, s_indices, s_floors = scans[lbl]
+                            np.maximum(s_floors, new_lbl_floor, out=s_floors)
+                            if lbl_idx < len(s_floors) and s_floors[lbl_idx] < limit:
+                                tgt_cell = cells[s_entries[s_indices[lbl_idx]][1]]
+                                rebuilt.push(
+                                    float(s_floors[lbl_idx]),
+                                    graph.goal_distance(tgt_cell, goal_cell),
+                                    lbl,
+                                    (1, lbl, lbl_idx),
+                                )
+                            else:
+                                scans.pop(lbl, None)
+                        else:
+                            s_cand = tuple((max(fl, new_lbl_floor), ent) for fl, ent in scans[lbl])
+                            scans[lbl] = s_cand
+                            if lbl_idx < len(s_cand) and s_cand[lbl_idx][0] < limit:
+                                tgt_cell = cells[s_cand[lbl_idx][1][1]]
+                                rebuilt.push(
+                                    s_cand[lbl_idx][0],
+                                    graph.goal_distance(tgt_cell, goal_cell),
+                                    lbl,
+                                    (1, lbl, lbl_idx),
+                                )
+                            else:
+                                scans.pop(lbl, None)
+                    queue = rebuilt
+                continue
             if activate_at >= 0 and expanded >= activate_at:
                 activate_at = -1
                 prepare_completion()
@@ -874,30 +1074,10 @@ def search_compact(
                 expand(label, entry)
                 continue
             expanded += 1
-            context = labels.int_view[2, label]
             if labels.int_view[5, label]:
-                dep, oi, di, _goal, _ground, _fold = contexts[context]
-                path = labels.path(label, cells)
-                column = Route(fg.request.flight_id, dep, 0, oi, di, path, 0.0)
-                canonical = graph.canonical_route(column, model)
-                if canonical is not None:
-                    sink_rows = graph.rows(graph.endpoint(False, labels.float_view[0, label]))
-                    paid = set(paid_arrays[labels.int_view[3, label]])
-                    paid.update(table.ids[row] for row in sink_rows if row in prices)
-                    canonical_paid = {table.ids[row] for row in canonical.claims if row in prices}
-                    if history is None:
-                        matches = paid == canonical_paid
-                    else:
-                        cutoff = labels.float_view[0, label] - max(0.0, cfg.time_buffer_s)
-                        canonical_live = ({row for row in canonical_paid if row_ends[row] > cutoff}
-                                          if graph.options.expire_history else canonical_paid)
-                        matches = (paid == canonical_live and labels.retired[label]
-                                   + history.charge(paid) == history.charge(canonical_paid))
-                    if not matches:
-                        raise AssertionError("compiled and canonical reservation prices disagree")
-                    accept(canonical)
-                    if forward_dp and early_candidate_ready:
-                        return finish(False, "improving_column", frontier.floor)
+                check_destination(label)
+                if forward_dp and early_candidate_ready:
+                    return finish(False, "improving_column", frontier.floor)
                 continue
             if lazy:
                 schedule(label, 0)
@@ -908,6 +1088,9 @@ def search_compact(
             # Exhausted below the target: nothing improves, but the incumbent is not proven optimal.
             return finish(True, "no_improvement", limit)
         return finish(True, "optimal" if incumbent else "infeasible", best)
+    except _QueuedDestinationStop as stopped:
+        # The pre-pop minimum covers the active edge's second role and any unscanned siblings.
+        return finish(False, str(stopped), floor)
     except ForwardLimit as stopped:
         # The active parent covers every child omitted by an interrupted successor batch.
         return finish(False, str(stopped), min(active_floor, frontier.floor))
@@ -915,3 +1098,4 @@ def search_compact(
         # Cython closure environments retain helpers that point back to the whole search.
         # Break those references on every exit so arenas are released without waiting for GC.
         bound = enqueue = intern_paid = prepared_edge = targets = heading_of = None
+        check_destination = accept = suffix_bound = None

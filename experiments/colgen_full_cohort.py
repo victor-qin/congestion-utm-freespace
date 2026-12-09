@@ -85,10 +85,10 @@ for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
     os.environ.setdefault(_name, "1")
 
 # The measured Zeta configuration: twelve directions, best-first, both history merges and the
-# native index, with no fixed work caps; the memory-derived label cap still applies.
+# native index. Use the standard expansion cap and size the label cap from worker memory.
 ZETA_DEFAULTS: dict[str, Any] = dict(
     connection_mode="hex12", forward_cruise=False, traversal="best_first",
-    lattice_distance_bound=True, hub_distance=True, max_expansions=None, max_labels=None,
+    lattice_distance_bound=True, hub_distance=True, max_labels=None,
     lazy_successors=True, expire_history=True, history_dominance=True,
     strong_history_dominance=True, history_group_skips=True,
     merge_equivalent_histories=True, merge_shorter_histories=True,
@@ -96,6 +96,7 @@ ZETA_DEFAULTS: dict[str, Any] = dict(
     route_coverage_cache=True, compiled_route_coverage=True, native_state_index=True,
     leg_cache=True, persistent_timing_cache=True,
     arrival_snap_s=1.0, speed_fraction=0.05, early_return=True,
+    queue_destination_check=True, endpoint_dp_check=True,
 )
 
 
@@ -610,6 +611,9 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
             warm_cfg, warm_requests, warm_params = warm_case(cfg, params)
             _mark("warmup_start")
             warm_started = time.monotonic()
+            if options is not None and options.endpoint_dp_check:
+                from freespace_sim.planner.zeta.endpoint_dp import warm_endpoint_dp
+                warm_endpoint_dp()
             warm_result = solve(warm_requests, warm_cfg, (), warm_params)
             if _events is not None:
                 _mark("warm_result", stats={k: v for k, v in warm_result.stats.items()

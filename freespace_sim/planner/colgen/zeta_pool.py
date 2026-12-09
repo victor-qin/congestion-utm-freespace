@@ -898,6 +898,9 @@ class ZetaPricingPool:
                                 "expanded", "generated", "history_pruned", "history_expired_rows",
                                 "history_comparisons", "bound_build_s", "bound_table_states",
                                 "bound_lookups", "bound_pruned",
+                                "queued_destination_checks", "queued_destination_check_s",
+                                "endpoint_dp_checks", "endpoint_dp_stops",
+                                "endpoint_dp_handoffs", "endpoint_dp_s",
                             )
                         })
                     self._rss[worker] = max(self._rss.get(worker, 0), int(rss))

@@ -190,6 +190,138 @@ def _graph(cfg, origin=(0, 0), dest=(4, -1), overrun=4, flight_id=1, **kw):
     return build_flight_graph(request, cfg, (), params), params
 
 
+@pytest.fixture
+def queued_landing_case() -> tuple[ZetaGraph, ColGenParams, list[Column], dict[RowKey, float]]:
+    """Enumerate a small graph where waiting four seconds at departure earns more."""
+    pytest.importorskip("numba")
+    pytest.importorskip("Cython")
+    cfg = _cfg(max_ground_delay_s=8.0, max_detour_factor=2.0)
+    fg, params = _graph(cfg, dest=(2, 0), overrun=1)
+    rows = network_mod.RowIndex()
+    options = ZetaOptions(
+        backend="compiled", compiled_loop=True, native_state_index=True, hub_distance=True,
+        forward_cruise=True, connection_mode="hex12", lazy_successors=True, early_return=True,
+        price_snap=True,
+    )
+    routes = _exhaustive_anyangle_columns(fg, cfg, params, rows, options.connection_radius_m, options)
+    nominal = min(routes, key=lambda c: c.delay_s)
+    landing = min(row for row in nominal.claims if row[1:3] == fg.dest_cell)
+    return ZetaGraph(fg, cfg, rows, options), params, routes, {landing: 9.0, min(nominal.claims): -1e-5}
+
+
+@pytest.mark.parametrize("lazy", [False, True], ids=["immediate-legs", "deferred-legs"])
+def test_queued_destination_offers_a_legal_full_price_column_before_the_cap(queued_landing_case, lazy):
+    """Price the first generated landing while other departures can still earn more."""
+    graph, params, routes, prices = queued_landing_case
+    graph.options = options = replace(graph.options, lazy_successors=lazy)
+    nominal = min(routes, key=lambda c: c.delay_s)
+    known = max(routes, key=lambda c: c.delay_s)
+    pi_f = params.M - known.delay_s
+
+    def gain(column: Column) -> float:
+        """Reprice the independent enumeration's canonical reservations."""
+        return params.M - pi_f - column.delay_s - math.fsum(prices.get(r, 0.0) for r in column.claims)
+
+    optimum = max(map(gain, routes))
+    ordinary = price_zeta(graph, prices, pi_f, params, known_columns=(known,))
+    assert ordinary.reduced_cost == pytest.approx(optimum)
+    assert ordinary.queued_destination_checks == ordinary.queued_destination_check_s == 0
+
+    graph.options = replace(options, queue_destination_check=True, max_expansions=ordinary.expanded - 1)
+    offer = price_zeta(graph, prices, pi_f, params, known_columns=(known,))
+    assert offer.column == nominal and offer.reason == "improving_column" and not offer.complete
+    assert offer.expanded < ordinary.expanded and (offer.successor_pops > 0) == lazy
+    assert offer.queued_destination_checks == 1 and 0 < offer.queued_destination_check_s <= offer.wall_s
+    assert offer.reduced_cost == pytest.approx(gain(offer.column), abs=1e-10)
+    assert params.epsilon < offer.reduced_cost < optimum <= offer.upper_bound
+    assert offer.snapped_negative_mass == -1e-5
+
+    graph.options = replace(graph.options, queue_destination_check=False)
+    capped = price_zeta(graph, prices, pi_f, params, known_columns=(known,))
+    assert capped.reason == "search_cap" and not capped.complete and capped.upper_bound >= optimum
+
+    # A supplied column can improve on the master but cannot qualify as a new discovery.
+    graph.options = replace(options, queue_destination_check=True)
+    duplicate = replace(nominal, delay_s=-100.0, claims=frozenset())
+    fresh = price_zeta(graph, prices, pi_f, params, known_columns=(duplicate, known, duplicate))
+    assert fresh.column in routes and fresh.column != nominal and fresh.reduced_cost > offer.reduced_cost
+
+    # This endpoint reservation belongs to every legal landing, including the preloaded routes.
+    blocked = max(row for row in nominal.claims if row[1:3] == graph.fg.dest_cell)
+    assert all(blocked in c.claims for c in routes)
+    blocked_result = price_zeta(graph, prices, pi_f, params, known_columns=(known,),
+                                forbidden_rows=frozenset({blocked}))
+    assert blocked_result.column is None and blocked_result.queued_destination_checks > 0
+    graph.options = options
+    control = price_zeta(graph, prices, pi_f, params, known_columns=(known,),
+                         forbidden_rows=frozenset({blocked}))
+    assert (blocked_result.complete, blocked_result.reason, blocked_result.expanded,
+            blocked_result.generated, blocked_result.upper_bound) == (
+                control.complete, control.reason, control.expanded, control.generated, control.upper_bound)
+
+    graph.options = replace(options, queue_destination_check=True, early_return=False)
+    exact = price_zeta(graph, prices, pi_f, params, known_columns=(known,))
+    assert exact.complete and exact.reduced_cost == pytest.approx(optimum)
+    assert exact.queued_destination_checks == 0
+
+
+def test_queued_destination_worker_keeps_landing_pruning_out_of_queue_order(queued_landing_case) -> None:
+    """The worker must certify with landing prices while keeping the distance discovery order."""
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool
+
+    graph, params, routes, prices = queued_landing_case
+    nominal = min(routes, key=lambda c: c.delay_s)
+    landing_rows = sorted(row for row in nominal.claims if row[1:3] == graph.fg.dest_cell)
+    prices[landing_rows[2]] = prices.pop(landing_rows[0])
+    known = max(routes, key=lambda c: c.delay_s)
+    pi_f = params.M - known.delay_s
+    fid = graph.fg.request.flight_id
+    graph.options = replace(graph.options, queue_destination_check=True, completion_bounds=("arrival",))
+    reordered = price_zeta(graph, prices, pi_f, params, known_columns=(known,))
+    assert reordered.column.departure_step > nominal.departure_step
+    graph.options = replace(graph.options, arrival_pruning="eager")
+    serial = price_zeta(graph, prices, pi_f, params, known_columns=(known,))
+    assert serial.column == nominal and serial.bound_lookups > 0
+    with ZetaPricingPool({fid: graph}, replace(params, n_pricing_workers=1)) as pool:
+        sweep = pool.run_sweep(prices, {fid: pi_f}, {fid: (known,)})
+    assert sweep.complete and sweep.failure is None
+    ((returned_fid, worker),) = sweep.results
+    assert returned_fid == fid and worker.queued_destination_checks > 0
+    assert (worker.column, worker.reduced_cost, worker.upper_bound, worker.expanded, worker.generated,
+            worker.reason, worker.queued_destination_checks, worker.bound_lookups) == (
+                serial.column, serial.reduced_cost, serial.upper_bound, serial.expanded, serial.generated,
+                serial.reason, serial.queued_destination_checks, serial.bound_lookups)
+    assert sweep.flight_records[0]["queued_destination_check_s"] == worker.queued_destination_check_s > 0
+
+
+@pytest.mark.parametrize("lazy", [False, True], ids=["immediate-legs", "deferred-legs"])
+def test_queued_destination_honors_guard_and_deadline(queued_landing_case, monkeypatch, lazy) -> None:
+    """A qualifying route still needs the driver's numerical guard and a live deadline."""
+    from freespace_sim.planner.colgen.zeta import _route
+    from freespace_sim.planner.zeta import SearchSettings, search
+
+    graph, params, routes, prices = queued_landing_case
+    graph.options = replace(graph.options, queue_destination_check=True, lazy_successors=lazy)
+    known = max(routes, key=lambda c: c.delay_s)
+    clock = time.perf_counter
+    deadline = clock() + 60.0
+    expired = False
+    monkeypatch.setattr(time, "perf_counter", lambda: deadline + 1.0 if expired else clock())
+
+    def guard(physical: float, _reservation: float) -> bool:
+        """Reject the first improvement, then expire during the next acceptable check."""
+        nonlocal expired
+        expired = physical > 0.0
+        return expired
+
+    result = search(graph, prices, SearchSettings(cost_model(graph.cfg, params), params.epsilon,
+                    known.delay_s, guard), known_routes=(_route(known),), deadline=deadline)
+    assert expired and result.reason == "deadline" and not result.complete
+    assert result.queued_destination_checks >= 2
+    cheapest = min(c.delay_s + math.fsum(prices.get(r, 0) for r in c.claims) for c in routes)
+    assert result.lower_bound <= cheapest
+
+
 def _exhaustive_anyangle_columns(
     graph: network_mod.FlightGraph,
     cfg: SimConfig,
@@ -2534,3 +2666,384 @@ def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
         assert hub_on.column.cell_path[-1] != blocked_goal
         assert hub_on.reduced_cost == pytest.approx(hub_off.reduced_cost, abs=1e-9)
         assert hub_on.upper_bound == pytest.approx(hub_off.upper_bound, abs=1e-9)
+
+
+def _endpoint_dp_corridor_graph(
+    *,
+    dest_q: int = 18,
+    max_ground_delay_s: float = 36.0,
+    overrun_hops: int = 6,
+    price_snap: bool = True,
+    endpoint_dp_after: int = 6,
+    table_handoff: bool = True,
+) -> tuple[ZetaGraph, ColGenParams]:
+    """Build an origin-hub-to-customer hex12 ZetaGraph exercising Endpoint DP and SuffixTableBound."""
+    pytest.importorskip("numba")
+    pytest.importorskip("Cython")
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(30_000.0, 30_000.0),
+        terminal_airspace_always_active=True,
+        max_ground_delay_s=max_ground_delay_s,
+        max_detour_factor=4.0,
+    )
+
+    def pt(cell: tuple[int, int]):
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x + 6_000.0, y + 6_000.0, cfg.ground_level_m)
+
+    hub = Terminal("endpoint_dp_hub#0", capacity=40, radius=180.0)
+    req = FlightRequest(101, pt((0, 0)), pt((dest_q, 0)), 200.0, 200.0, origin_terminal=hub, dest_terminal=None)
+    params = ColGenParams(
+        solver="highs",
+        turn_below_90=True,
+        zeta_pricing_gain_stop=0.001,
+        max_air_overrun_hops=overrun_hops,
+    )
+    fg = build_flight_graph(req, cfg, [(req.origin, hub)], params)
+    row_index = network_mod.RowIndex()
+    row_index.register_terminal(hub)
+    opts = ZetaOptions(
+        connection_mode="hex12",
+        forward_cruise=False,
+        traversal="best_first",
+        lattice_distance_bound=True,
+        hub_distance=True,
+        lazy_successors=True,
+        expire_history=True,
+        history_dominance=True,
+        strong_history_dominance=True,
+        history_group_skips=True,
+        merge_equivalent_histories=True,
+        merge_shorter_histories=True,
+        backend="compiled",
+        compiled_loop=True,
+        compiled_history=True,
+        route_coverage_cache=True,
+        compiled_route_coverage=True,
+        native_state_index=True,
+        leg_cache=True,
+        persistent_timing_cache=True,
+        arrival_snap_s=1.0,
+        speed_fraction=0.05,
+        early_return=True,
+        turn_below_90=True,
+        price_snap=price_snap,
+        queue_destination_check=True,
+        endpoint_dp_check=True,
+        endpoint_dp_after=endpoint_dp_after,
+        endpoint_dp_table_handoff=table_handoff,
+    )
+    return ZetaGraph(fg, cfg, row_index, opts), params
+
+
+def _replay_prefix_states(
+    graph: ZetaGraph,
+    col: Column,
+    search_prices: dict[RowKey, float],
+    row_table: object,
+) -> list[dict[str, object]]:
+    """Replay Zeta*'s exact prefix timestamps, lengths, positive subtotals, and live paid arrays along col."""
+    from freespace_sim.planner.zeta.timing import edge_end_times
+    from freespace_sim.volumes import Volume4D
+
+    cfg, fg = graph.cfg, graph.fg
+    lane_steps = dict((oi, steps) for oi, _, steps in graph.origins)[col.origin_lane_idx]
+    ground = float((col.departure_step - fg.base_step) * cfg.dt_s)
+    fold_m = graph.fold_length(col.origin_lane_idx, col.dest_lane_idx)
+    goal = col.cell_path[-1]
+    context_tuple = (col.departure_step, col.origin_lane_idx, col.dest_lane_idx, goal, ground, fold_m)
+
+    row_ends = np.asarray([(r.step + 1) * cfg.dt_s for r in row_table.rows], dtype=np.float64)
+    origin_rows = graph.rows(graph.endpoint(True, col.departure_step * cfg.dt_s))
+    live_ids = sorted(row_table.ids[r] for r in origin_rows if r in search_prices)
+    positive = math.fsum(search_prices[r] for r in origin_rows if search_prices.get(r, 0.0) > 0.0)
+    stamp = float((col.departure_step + fg.takeoff_steps[0] + lane_steps) * cfg.dt_s)
+    length = 0.0
+
+    states: list[dict[str, object]] = [dict(
+        step_idx=0, cell=col.cell_path[0], context=context_tuple, stamp=stamp, length=length,
+        positive=positive, paid=np.asarray(live_ids, dtype=np.int64), terminal=False, first=True, heading=0,
+    )]
+    seen_ever = set(live_ids)
+    n_links = len(col.cell_path) - 1
+    for k in range(n_links):
+        u, v = col.cell_path[k], col.cell_path[k + 1]
+        is_first = k == 0
+        is_terminal = k == n_links - 1
+        parts = graph.parts(u, v, is_first, is_terminal)
+        assert parts is not None
+        ds = tuple(p.duration for p in parts)
+        cur = stamp
+        edge_ids: set[int] = set()
+        for part, end_t in zip(
+            parts, edge_end_times(stamp, ds, graph.options.arrival_snap_s, graph.options.speed_fraction), strict=True,
+        ):
+            vol = Volume4D(part.shape, cur - cfg.time_buffer_s, end_t + cfg.time_buffer_s, terminal_id=part.terminal_id)
+            for r in graph.rows(vol):
+                if r in search_prices:
+                    edge_ids.add(row_table.ids[r])
+            length += part.length
+            cur = end_t
+        stamp = cur
+        new_ids = edge_ids - set(live_ids)
+        assert new_ids.isdisjoint(seen_ever)
+        positive += math.fsum(row_table.positive[i] for i in sorted(new_ids))
+        seen_ever.update(new_ids)
+        merged = sorted(set(live_ids) | new_ids)
+        cutoff = stamp - max(0.0, cfg.time_buffer_s)
+        live_ids = [i for i in merged if row_ends[i] > cutoff]
+        heading = 0 if is_terminal or graph.turns is None else graph.turns.heading(u, v)
+        states.append(dict(
+            step_idx=k + 1, cell=v, context=context_tuple, stamp=stamp, length=length,
+            positive=positive, paid=np.asarray(live_ids, dtype=np.int64),
+            terminal=is_terminal, first=False, heading=heading,
+        ))
+    return states
+
+
+@pytest.mark.parametrize("use_snap", [False, True])
+def test_endpoint_dp_suffix_table_no_double_counting_and_price_snap_admissibility(use_snap: bool) -> None:
+    """Shared (Link L-1, Link L) and (Link L, hover) rows must be charged once across expired and snapped prefixes."""
+    from freespace_sim.planner.zeta.compact import _RowTable
+    from freespace_sim.planner.zeta.endpoint_dp import build_suffix_table_bound
+    from freespace_sim.planner.zeta.price_floor import prepare_price_floor, snap_prices
+
+    graph, params = _endpoint_dp_corridor_graph(price_snap=use_snap)
+    model = cost_model(graph.cfg, params)
+    seed = graph.seed_columns(params)[0]
+    intent = graph.intent(seed)
+    assert len(intent.volumes) >= 10
+
+    early_rows = sorted(r for r in graph.rows(intent.volumes[2]) if r.kind == "cell")
+    interior_rows = {r for r in graph.rows(intent.volumes[5]) if r.kind == "cell"}
+    pre_final_rows = {r for r in graph.rows(intent.volumes[-3]) if r.kind == "cell"}
+    final_link_rows = {r for r in graph.rows(intent.volumes[-2]) if r.kind == "cell"}
+    hover_rows = {r for r in graph.rows(intent.volumes[-1]) if r.kind == "cell"}
+
+    shared_pre_and_final = sorted(pre_final_rows & final_link_rows)
+    shared_final_and_hover = sorted((final_link_rows & hover_rows) - set(shared_pre_and_final))
+    hover_only = sorted(hover_rows - final_link_rows - pre_final_rows)
+    interior_only = sorted(interior_rows - pre_final_rows - final_link_rows - hover_rows - set(early_rows))
+    assert early_rows and shared_pre_and_final and shared_final_and_hover and len(hover_only) >= 2 and interior_only
+
+    r_early = early_rows[0]
+    r_interior = interior_only[0]
+    r_pre_final = shared_pre_and_final[0]
+    r_final_hover = shared_final_and_hover[0]
+    r_hover_only = hover_only[0]
+    r_hover_sub_eps = hover_only[1]
+
+    exact_prices: dict[RowKey, float] = {
+        r_early: 9.5,
+        r_interior: 15.0,
+        r_pre_final: 25.0,
+        r_final_hover: 30.0,
+        r_hover_only: 12.0,
+    }
+    if use_snap:
+        exact_prices[r_hover_sub_eps] = 4e-7
+    for dt_step in range(1, 25):
+        cand_fh = RowKey(("cell", r_final_hover[1], r_final_hover[2], r_final_hover[3], r_final_hover.step + dt_step))
+        if cand_fh not in seed.claims:
+            exact_prices[cand_fh] = 30.0
+        cand_ho = RowKey(("cell", r_hover_only[1], r_hover_only[2], r_hover_only[3], r_hover_only.step + dt_step))
+        if cand_ho not in seed.claims:
+            exact_prices[cand_ho] = 12.0
+
+    search_prices = dict(exact_prices)
+    if use_snap:
+        search_prices, snap = snap_prices(exact_prices, params.epsilon)
+        assert snap.rows >= 1 and snap.positive_mass > 0.0
+
+    bound = build_suffix_table_bound(graph, exact_prices, model, margin=220.0)
+    assert bound is not None
+    assert r_pre_final in bound.suffix_keys and r_pre_final not in bound.sink_keys
+    assert r_final_hover in bound.suffix_keys and r_final_hover in bound.sink_keys
+    assert r_hover_only in bound.suffix_keys and r_hover_only in bound.sink_keys
+    assert r_interior not in bound.suffix_keys and r_early not in bound.suffix_keys
+
+    row_table = _RowTable(search_prices, frozenset())
+    neg, err = prepare_price_floor(search_prices.values())
+    bound.bind(row_table.rows, search_prices, neg, err, tol=1e-7)
+
+    snapped_cost = seed.delay_s + math.fsum(search_prices.get(r, 0.0) for r in seed.claims)
+    exact_cost = seed.delay_s + math.fsum(exact_prices.get(r, 0.0) for r in seed.claims)
+    states = _replay_prefix_states(graph, seed, search_prices, row_table)
+    assert row_table.ids[r_early] not in set(states[-2]["paid"].tolist())  # type: ignore[union-attr]
+    assert row_table.ids[r_pre_final] in set(states[-2]["paid"].tolist())  # type: ignore[union-attr]
+    assert row_table.ids[r_final_hover] in set(states[-1]["paid"].tolist())  # type: ignore[union-attr]
+
+    floors = [
+        bound.floor_ids(
+            s["cell"], s["context"], s["stamp"], s["length"], s["positive"],  # type: ignore[arg-type]
+            s["paid"], s["terminal"], s["first"], s["heading"],  # type: ignore[arg-type]
+        )
+        for s in states
+    ]
+    for idx, fl in enumerate(floors):
+        assert fl <= snapped_cost, f"Overshot snapped_cost at step {idx}: {fl} > {snapped_cost}"
+        assert fl <= exact_cost
+    if not use_snap:
+        assert floors[-2] == pytest.approx(exact_cost, abs=1e-4)
+        assert floors[-1] == pytest.approx(exact_cost, abs=1e-4)
+
+
+def test_endpoint_dp_checkpoint_settles_one_leg_two_end_and_declines_outside_envelope() -> None:
+    """Endpoint DP must settle 1-leg/2-end cases at the checkpoint and fall back cleanly when unsupported."""
+    from freespace_sim.planner.zeta.endpoint_dp import run_endpoint_dp_check
+    from freespace_sim.planner.zeta.model import SearchSettings
+
+    graph, params = _endpoint_dp_corridor_graph(dest_q=22, max_ground_delay_s=16.0, endpoint_dp_after=4)
+    model = cost_model(graph.cfg, params)
+    seeds = graph.seed_columns(params)
+    seed0 = seeds[0]
+    base_dep = seed0.departure_step
+    departures = [
+        c for d in range(base_dep, base_dep + 5)
+        if (c := graph.canonical_column(replace(seed0, departure_step=d), model)) is not None
+    ]
+    assert len(departures) == 5
+
+    # Case 1: 1-leg improving_column when early departures hit landing congestion and dep+4 is clear.
+    hover_last = graph.intent(departures[-1]).volumes[-1]
+    h_cell = next(r for r in sorted(graph.rows(hover_last)) if r.kind == "cell")
+    min_last_step = min(r.step for r in departures[-1].claims if r.kind == "cell" and r[1:4] == h_cell[1:4])
+    landing_duals = {
+        RowKey(("cell", h_cell[1], h_cell[2], h_cell[3], step_idx)): 50.0
+        for step_idx in range(max(0, min_last_step - 25), min_last_step)
+    }
+    pi_improve = params.M - (departures[-1].delay_s + 5.0)
+    res_improve = price_zeta(graph, landing_duals, pi_improve, params, known_columns=(departures[0],))
+    assert res_improve.reason == "improving_column" and res_improve.column is not None
+    assert res_improve.expanded == 4 and res_improve.endpoint_dp_checks == 1 and res_improve.endpoint_dp_stops == 1
+    assert res_improve.reduced_cost >= 5.0 - 1e-6
+
+    # Case 2: 2-end adaptive escalation certifies no_improvement when early departures hit landing
+    # congestion and the late departure hits first-two-link takeoff congestion across all exit lanes.
+    two_end_duals = dict(landing_duals)
+    takeoff_rows: list[RowKey] = []
+    for s in seeds:
+        s_late = graph.canonical_column(replace(s, departure_step=base_dep + 4), model)
+        if s_late is None:
+            continue
+        for vol in graph.intent(s_late).volumes[1:3]:
+            for row in sorted(graph.rows(vol)):
+                if row.kind == "cell" and row not in landing_duals:
+                    takeoff_rows.append(row)
+                    for dt_step in range(-4, 6):
+                        two_end_duals[RowKey(("cell", row[1], row[2], row[3], max(0, row.step + dt_step)))] = 40.0
+    assert takeoff_rows
+    margin_two_end = departures[-1].delay_s + 1.2
+    outcome_two_end = run_endpoint_dp_check(
+        graph,
+        two_end_duals,
+        SearchSettings(model, params.epsilon, margin_two_end, gain_stop=params.zeta_pricing_gain_stop),
+    )
+    assert outcome_two_end.two_end_used is True and outcome_two_end.upper_gain <= params.epsilon
+    pi_two_end = params.M - margin_two_end
+    res_two_end = price_zeta(graph, two_end_duals, pi_two_end, params, known_columns=tuple(departures))
+    assert res_two_end.complete and res_two_end.reason == "no_improvement"
+    assert res_two_end.upper_bound <= params.epsilon
+    assert res_two_end.expanded == 4 and res_two_end.endpoint_dp_checks == 1 and res_two_end.endpoint_dp_stops == 1
+
+    # Case 3: negative dual price declines Endpoint DP cleanly without altering ordinary Zeta* output.
+    neg_duals = {**landing_duals, takeoff_rows[0]: -0.25}
+    res_declined = price_zeta(graph, neg_duals, pi_improve, params, known_columns=(departures[0],))
+    graph_off = ZetaGraph(graph.fg, graph.cfg, graph.row_index, replace(graph.options, endpoint_dp_check=False))
+    res_control = price_zeta(graph_off, neg_duals, pi_improve, params, known_columns=(departures[0],))
+    assert res_declined.endpoint_dp_checks == 1 and res_declined.endpoint_dp_stops == 0
+    assert res_declined.endpoint_dp_handoffs == 0
+    assert (res_declined.column, res_declined.reason, res_declined.expanded) == (
+        res_control.column, res_control.reason, res_control.expanded,
+    )
+
+
+def test_endpoint_dp_table_handoff_reorders_queue_and_matches_worker_pool() -> None:
+    """Table handoff must prune congested early holds, find a mid-route detour with shared suffix rows, and match in workers."""
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool
+
+    graph, params = _endpoint_dp_corridor_graph(dest_q=22, max_ground_delay_s=24.0, overrun_hops=6, endpoint_dp_after=6)
+    model = cost_model(graph.cfg, params)
+    seed0 = graph.seed_columns(params)[0]
+    base_dep = seed0.departure_step
+    straight_cells = seed0.cell_path
+    mid_q, mid_r = straight_cells[10]
+
+    winning_col = None
+    bypass_row = mid_r - 1
+    cells_set = set(graph.cells)
+    for cand_mid, row_choice in (
+        ([(mid_q - 2, mid_r), (mid_q, mid_r - 1), (mid_q + 1, mid_r - 1), (mid_q + 2, mid_r)], mid_r - 1),
+        ([(mid_q - 2, mid_r), (mid_q - 1, mid_r + 1), (mid_q, mid_r + 1), (mid_q + 2, mid_r)], mid_r + 1),
+    ):
+        p = (
+            straight_cells[: straight_cells.index((mid_q - 2, mid_r))]
+            + tuple(cand_mid)
+            + straight_cells[straight_cells.index((mid_q + 2, mid_r)) + 1 :]
+        )
+        if all(c in cells_set for c in p):
+            c_try = graph.canonical_column(Column(101, base_dep + 5, 0, seed0.origin_lane_idx, None, p, 0.0), model)
+            if c_try is not None:
+                winning_col = c_try
+                bypass_row = row_choice
+                break
+    assert winning_col is not None
+
+    duals: dict[RowKey, float] = {}
+    win_intent = graph.intent(winning_col)
+    shared_fh = sorted(
+        {r for r in graph.rows(win_intent.volumes[-2]) if r.kind == "cell"}
+        & {r for r in graph.rows(win_intent.volumes[-1]) if r.kind == "cell"}
+    )
+    assert shared_fh
+    rfh = shared_fh[0]
+    min_win_step = min(r.step for r in winning_col.claims if r.kind == "cell" and r[1:4] == rfh[1:4])
+    # Shared (final Link L ∩ customer hover) charge across all late arrivals: double-counting this
+    # 13-bin hover overlap would add >= +26.0 and falsely prune winning_col.
+    for step_idx in range(min_win_step, min_win_step + 45):
+        duals[RowKey(("cell", rfh[1], rfh[2], rfh[3], step_idx))] = 2.0
+    # Heavy early landing congestion so departures < base_dep + 5 are pruned upon table handoff.
+    for step_idx in range(max(0, min_win_step - 35), min_win_step):
+        duals[RowKey(("cell", rfh[1], rfh[2], rfh[3], step_idx))] = 60.0
+    # Mid-route interior congestion across q == mid_q outside the bypass row so Endpoint DP's
+    # straight 1-leg witness fails to improve and hands off its table to Zeta*.
+    for r_off in range(-5, 6):
+        if mid_r + r_off == bypass_row:
+            continue
+        for step_idx in range(base_dep, min_win_step + 25):
+            cand = RowKey(("cell", mid_q, mid_r + r_off, rfh[3], step_idx))
+            if cand not in winning_col.claims:
+                duals[cand] = 25.0
+
+    win_total = winning_col.delay_s + math.fsum(duals.get(r, 0.0) for r in winning_col.claims)
+    pi_f = params.M - (win_total + 1.0)
+    known = tuple(
+        c for d in range(base_dep, base_dep + 6)
+        if (c := graph.canonical_column(replace(seed0, departure_step=d), model)) is not None
+    )
+
+    serial = price_zeta(graph, duals, pi_f, params, known_columns=known)
+    assert serial.reason == "improving_column" and serial.column is not None
+    assert serial.endpoint_dp_checks == 1 and serial.endpoint_dp_stops == 0 and serial.endpoint_dp_handoffs == 1
+    assert serial.reduced_cost >= 1.0 - 1e-6
+
+    fid = graph.fg.request.flight_id
+    with ZetaPricingPool({fid: graph}, replace(params, n_pricing_workers=1)) as pool:
+        sweep = pool.run_sweep(duals, {fid: pi_f}, {fid: known})
+    assert sweep.complete and sweep.failure is None
+    ((returned_fid, worker),) = sweep.results
+    assert returned_fid == fid
+    assert (
+        worker.column, worker.reduced_cost, worker.upper_bound,
+        worker.expanded, worker.generated, worker.reason,
+        worker.endpoint_dp_checks, worker.endpoint_dp_handoffs,
+    ) == (
+        serial.column, serial.reduced_cost, serial.upper_bound,
+        serial.expanded, serial.generated, serial.reason,
+        serial.endpoint_dp_checks, serial.endpoint_dp_handoffs,
+    )
+    assert sweep.flight_records[0]["endpoint_dp_handoffs"] == 1
+    assert sweep.flight_records[0]["endpoint_dp_s"] == worker.endpoint_dp_s > 0.0

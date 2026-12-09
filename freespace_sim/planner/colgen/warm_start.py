@@ -116,7 +116,7 @@ def astar_initial_routes(
         cfg, astar_allow_airborne_holds=False,
         cost_ground_delay_per_s=model.ground_weight,
         cost_air_lateral_per_s=model.air_weight,
-        cost_air_hold_per_s=model.air_weight,
+        cost_air_hold_per_s=model.hover_per_s,
     )
     result = sim.run(seed_cfg, requests=list(requests), planner_name="astar",
                      static_terminals=list(static_terms), progress=progress)

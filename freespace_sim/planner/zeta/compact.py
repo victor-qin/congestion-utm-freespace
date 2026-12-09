@@ -813,6 +813,8 @@ def search_compact(
                     stamp = (dep + fg.takeoff_steps[0] + lane_steps) * cfg.dt_s
                     remaining = (math.dist(graph.point(start), graph.point(goal))
                                  if lattice_bound is None else lattice_bound.remaining(start, goal))
+                    if remaining > graph.max_length + 1e-7:
+                        continue
                     floor = bound(context, 0.0, remaining, positive)
                     if floor < limit:
                         enqueue(cell_ids[start], -1, context, paid, 0, False, True,

@@ -97,8 +97,7 @@ def build_seed_columns(
         raise ValueError("deadline must be finite")
     if deadline is not None and time.perf_counter() >= deadline:
         return ZetaSeedResult((), None, False, "deadline")
-    from ..zeta.hub_distance import prepare_dijkstra
-    prepare_dijkstra(graph, deadline)
+    graph.prepare(deadline)
     candidates = list(supplied)
     supplied_count = len(candidates)
     supplied_graph = graph
@@ -425,8 +424,8 @@ def _worker_main(
                     return
                 if flight_id not in graphs:
                     graph = ZetaGraph(*definitions[flight_id])
-                    from ..zeta.hub_distance import prepare_dijkstra
-                    prepare_dijkstra(graph, deadline)
+                    if tag != "seed":
+                        graph.prepare(deadline)
                     graphs[flight_id] = graph
                 if tag == "seed":
                     result = build_seed_columns(

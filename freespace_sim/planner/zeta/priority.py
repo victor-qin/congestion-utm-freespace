@@ -12,14 +12,20 @@ TIE_BAND = 1e-3
 
 
 class ClosestFirstQueue(Generic[Work]):
-    """Prefer the nearest destination within an additive band of the best bound.
+    """
+    Prefer the nearest destination within an additive band of the best bound.
 
     Attributes
     ------------
-    - _raw: entries ordered by unmodified completion bound for stopping and certificates.
-    - _outside, _eligible: the same live work partitioned by the current band.
-    - _live: serial of the pending label or scan for each label ID. Entries left
-      behind by a pop or by history dominance are discarded from the heaps lazily.
+    - _serial (itertools.count): monotonic counter for deterministic tie-breaking.
+    - _live (dict[int, int]): active serial for each pending label or scan ID; obsolete
+      entries left by pops or history dominance are discarded from the heaps lazily.
+    - _raw (list[tuple[float, int, int, Work]]): entries ordered by unmodified completion
+      bound for stopping and certificates.
+    - _outside (list[tuple[tuple[float, int, int, Work], float]]): live work above the band.
+    - _eligible (list[tuple[float, int, tuple[float, int, int, Work]]]): distance-ordered
+      live work inside the current band.
+    - _cutoff (float): upper bound of the active closest-first eligibility band.
     """
 
     def __init__(self) -> None:
@@ -64,7 +70,18 @@ class ClosestFirstQueue(Generic[Work]):
         return self._raw[0][0] if self._raw else math.inf
 
     def pop(self, floor: float, limit: float) -> Work:
-        """Select the closest eligible item, breaking distance ties by insertion order."""
+        """
+        Select the closest eligible item, breaking distance ties by insertion order.
+
+        Parameters
+        ------------
+        - floor (float): current minimum live raw bound (`floor < limit`).
+        - limit (float): strict upper bound on admissible completion costs.
+
+        Return
+        --------
+        - work (Work): closest live entry within the eligibility band.
+        """
         self._cutoff = min(floor + TIE_BAND, math.nextafter(limit, -math.inf))
         while self._outside and self._outside[0][0][0] <= self._cutoff:
             entry, distance = heapq.heappop(self._outside)
@@ -82,12 +99,14 @@ class ClosestFirstQueue(Generic[Work]):
 
 
 class PruningQueue(ClosestFirstQueue[Work]):
-    """Order work by distance and certify the same entries with arrival floors.
+    """
+    Order work by distance and certify the same entries with arrival floors.
 
     Attributes
     ------------
     - _label_bounds (list[float]): certified floor for each label and its continuations.
-    - _proof (list): certified floor, insertion serial and label for pending entries.
+    - _proof (list[tuple[float, int, int]]): certified floor, insertion serial and label
+      for pending entries.
     """
 
     def __init__(self, label_bounds: list[float]) -> None:

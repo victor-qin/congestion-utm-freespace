@@ -367,6 +367,7 @@ class ZetaGraph:
         self._goal_distances: dict[tuple[Cell, Cell], float] = {}
         self._edges: dict[tuple[Cell, Cell, bool, bool], tuple[_Part, ...] | None] = {}
         self._neighbors: dict[Cell, tuple[Cell, ...]] = {}
+        self._hub_distance_tables: dict[Cell, dict[Cell, int]] = {}
         self._seeds: tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...] | None = None
         self._canonical: dict[tuple[object, ...], Route | None] = {}
         from .route_cache import RouteCoverageCache
@@ -399,6 +400,12 @@ class ZetaGraph:
         if self._cells is None:
             self._cells = frozenset(self.fg.corridor_cells)
         return self._cells
+
+    def prepare(self, deadline: float | None = None) -> bool:
+        """Materialize this flight's corridor and supported reverse-Dijkstra goal tables."""
+        from .hub_distance import prepare_dijkstra
+
+        return prepare_dijkstra(self, deadline)
 
     def point(self, cell: Cell) -> Point:
         """Return one stable physical waypoint without allocating NumPy arrays."""
@@ -670,11 +677,7 @@ class ZetaGraph:
         --------
         - path (tuple[Cell, ...] | None): feasible static shortest cell sequence, if found.
         """
-        table = (
-            getattr(self, "_hub_distance_tables", {}).get(goal)
-            if self.options.hub_distance
-            else None
-        )
+        table = self._hub_distance_tables.get(goal) if self.options.hub_distance else None
         if table is not None and start not in table:
             return None
         initial_remaining = (
@@ -682,6 +685,8 @@ class ZetaGraph:
             if distance_bound is None
             else distance_bound.remaining(start, goal)
         )
+        if not math.isfinite(initial_remaining):
+            return None
         serial = itertools.count()
         heap = [(initial_remaining, next(serial), 0.0, (start,))]
         best = {(start, 0): 0.0}
@@ -730,10 +735,9 @@ class ZetaGraph:
         if self._seeds is None:
             distance_bound = None
             if self.options.hub_distance:
-                from .hub_distance import prepare_dijkstra
                 from .lattice_bound import LatticeDistanceBound
 
-                prepare_dijkstra(self, deadline)
+                self.prepare(deadline)
                 distance_bound = LatticeDistanceBound.build(self, model, {}, deadline=deadline)
             paths = []
             complete = True
@@ -1159,6 +1163,10 @@ def _search(
         positive = math.fsum(prices[r] for r in paid if prices[r] > 0.0)
         for oi, start, lane_steps in graph.origins:
             for di, goal in graph.destinations:
+                remaining = (math.dist(graph.point(start), graph.point(goal))
+                             if lattice_bound is None else lattice_bound.remaining(start, goal))
+                if remaining > graph.max_length + 1e-7:
+                    continue
                 label = _Label((start,), dep, oi, di, goal,
                                (dep + fg.takeoff_steps[0] + lane_steps) * cfg.dt_s,
                                0.0, paid, positive,

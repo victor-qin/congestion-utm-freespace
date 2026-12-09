@@ -2437,7 +2437,7 @@ def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
     options = ZetaOptions(connection_mode="hex12", forward_cruise=forward, hub_distance=True)
     graph = ZetaGraph(replace(fg, corridor_cells=cells), cfg, network_mod.RowIndex(), options)
     assert not prepare_dijkstra(graph, deadline=0.0)
-    assert not hasattr(graph, "_hub_distance_tables")
+    assert not graph._hub_distance_tables
     _check_forward_distances(graph, {goal: reverse_distances(graph, goal, None) for goal in cells})
     bound = HubDistanceBound(graph, 0.001, 0.0)
     assert bound.remaining((0, 0), (3, 0)) > 0 and not bound.tables
@@ -2445,6 +2445,37 @@ def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
     first = live.remaining((0, 0), (3, 0))
     later = HubDistanceBound(graph, 0.003, None)
     assert first - later.remaining((0, 0), (3, 0)) == pytest.approx(0.002)
+    assert live.remaining((7, 0), (3, 0)) == math.inf
+
+    for unsupported_opts in (
+        replace(options, connection_mode="hex12_long"),
+        replace(options, connection_mode="full", connection_radius_m=480.0),
+    ):
+        unsupported = ZetaGraph(
+            replace(fg, corridor_cells=cells), cfg, network_mod.RowIndex(), unsupported_opts
+        )
+        assert unsupported.prepare()
+        assert unsupported._cells == cells and not unsupported._hub_distance_tables
+
+    fg_isolated, params_isolated = _graph(cfg, dest=(7, 0))
+    isolated_fg = replace(fg_isolated, corridor_cells=cells)
+    for backend, native in (("reference", False), ("compiled", False), ("compiled", True)):
+        if backend == "compiled":
+            pytest.importorskip("numba")
+        if native:
+            pytest.importorskip("Cython")
+        for cap in (None, 1):
+            iso_opts = replace(
+                options, backend=backend, compiled_loop=native, max_labels=cap
+            )
+            res = price_zeta(
+                ZetaGraph(isolated_fg, cfg, network_mod.RowIndex(), iso_opts),
+                {},
+                0.0,
+                params_isolated,
+            )
+            assert res.generated == 0 and res.expanded == 0
+            assert res.complete and res.reason == "infeasible" and res.upper_bound == -math.inf
 
     fg_hub, params_hub = _graph(cfg, dest=(6, 0), overrun=1)
     terminal = Terminal("hub", radius=80.0)

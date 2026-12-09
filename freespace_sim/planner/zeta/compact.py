@@ -613,9 +613,8 @@ def search_compact(
             geometry[key] = None if parts is None else (
                 np.array([part.duration for part in parts]),
                 np.array([part.length for part in parts]),
-                tuple(part.offline_cells if part.offline_cells is not None else
-                      (get_footprint(part.shape, cfg) if graph.options.leg_cache
-                       else volume_spatial_cells(part.shape, cfg)) for part in parts),
+                tuple(get_footprint(part.shape, cfg) if graph.options.leg_cache
+                      else volume_spatial_cells(part.shape, cfg) for part in parts),
             )
         static = geometry[key]
         if static is None:

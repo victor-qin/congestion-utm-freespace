@@ -146,13 +146,12 @@ def test_sequence_preserves_memory_settings_and_frozen_input(tmp_path, monkeypat
     args = argparse.Namespace(out=tmp_path / "result.json", input=source, workers=44,
                               gurobi_threads=None, options_file=None, memory_limit_gib=32.0,
                               parent_reserve_gib=8.0, count=400, param=[], zeta_option=[],
-                              flight_records=False, stop_after=stop_after, no_offline_precompute=True)
+                              flight_records=False, stop_after=stop_after)
     commands = []
     monkeypatch.setattr(cohort.subprocess, "run", lambda command, **kw: commands.append(command))
     cohort.run_sequence(args, ["dp", "zeta"])
     assert len(commands) == 2
     for command in commands:
-        assert ("--no-offline-precompute" in command) == ("zeta" in command)
         assert command[command.index("--memory-limit-gib") + 1] == "32.0"
         assert command[command.index("--parent-reserve-gib") + 1] == "8.0"
         assert Path(command[command.index("--input") + 1]).read_bytes() == b"{}"
@@ -167,11 +166,9 @@ def test_preparation_warmup_and_solve_have_separate_boundaries(tmp_path, monkeyp
     """Early stops avoid cohort work; input, native setup and the tiny solve never enter solve_s."""
     from freespace_sim.planner.colgen import solver, zeta_solver
     from freespace_sim.planner.zeta import native
-    from experiments import prepare_offline_flights
 
     now = 0
     calls = []
-    view = tmp_path / "verified-view"
     original_load = cohort.load_input
 
     def load(*args):
@@ -184,17 +181,9 @@ def test_preparation_warmup_and_solve_have_separate_boundaries(tmp_path, monkeyp
         now += 13
         return "module", "binary"
 
-    def ensure(store, requests, cfg, static, params, options, *, workers):
-        nonlocal now
-        assert len(requests) == 3 and workers == 3
-        now += 17
-        return view, {"legs": {"hits": 8, "misses": 2}}
-
     def solve(requests, *args, **kwargs):
         nonlocal now
         calls.append(len(requests))
-        if "options" in kwargs:
-            assert kwargs["options"].offline_cache_dir == (None if len(requests) == 2 else str(view))
         now += 7 if len(requests) == 2 else 3
         if "on_iteration" in kwargs:
             kwargs["on_iteration"]({"flights": len(requests)})
@@ -204,7 +193,6 @@ def test_preparation_warmup_and_solve_have_separate_boundaries(tmp_path, monkeyp
     monkeypatch.setattr(cohort, "time", SimpleNamespace(monotonic=lambda: now,
                                                         monotonic_ns=lambda: now * 10**9))
     monkeypatch.setattr(native, "prepare_compiled_loop", prepare)
-    monkeypatch.setattr(prepare_offline_flights, "ensure_prepared", ensure)
     monkeypatch.setattr(solver.ColGenSolver, "solve", staticmethod(solve))
     monkeypatch.setattr(zeta_solver, "solve_zeta", solve)
     source = Path(cohort.__file__).with_name("worker_seed_full_input.json")
@@ -222,11 +210,6 @@ def test_preparation_warmup_and_solve_have_separate_boundaries(tmp_path, monkeyp
         assert calls == expected
         assert report["input_s"] == 11 and report["native_prepare_s"] == (13 if cython else 0)
         assert report["warmup_s"] == (None if stop == "prepare" else 7)
-        assert report["offline_prepare_s"] == (17 if pricing == "zeta" else 0)
-        if pricing == "zeta":
-            assert report["offline_cache"]["legs"]["misses"] == 2
-            cache_end = next(e["ns"] for e in trace if e["name"] == "offline_prepare_end")
-            assert cache_end <= next(e["ns"] for e in trace if e["name"] == "native_prepared")
         if stop:
             assert report["stopped_after"] == stop and report["solve_s"] is None
             assert all(e["name"] != "solve_end" for e in trace)
@@ -235,6 +218,6 @@ def test_preparation_warmup_and_solve_have_separate_boundaries(tmp_path, monkeyp
             warm_end = next(e["ns"] for e in trace if e["name"] == "warmup_end")
             assert warm_end <= solve_event["start_ns"]
             assert (solve_event["ns"] - solve_event["start_ns"]) / 1e9 == report["solve_s"] == 3
-            assert report["entry_to_audit_s"] == 21 + report["offline_prepare_s"] + report["native_prepare_s"]
+            assert report["entry_to_audit_s"] == 21 + report["native_prepare_s"]
             if pricing == "dp":
                 assert report["history"] == [{"flights": 3}]

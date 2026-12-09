@@ -189,7 +189,8 @@ def _zeta_pool_case(
     (False, False, True, True, "merge-snap", True, True, True, True),
     (False, True, False, True, "merge-snap", False, True, True, False),
     (True, True, True, True, "forward_dp-snap", True, True, True, True),
-], ids=['exact-best-column', 'work-cap-best-column', 'exact-early-column', 'work-cap-early-column', 'compiled-loop-early-column', 'compiled-loop-work-cap', 'shared-native-exact', 'shared-compact-early', 'shared-native-cap', 'strong-native-exact', 'strong-compact-early', 'strong-native-cap', 'compiled-history-exact', 'compiled-history-early', 'compiled-history-cap', 'skip-groups-native-exact', 'skip-groups-compact-early', 'skip-groups-native-cap', 'route-coverage-native-exact', 'route-coverage-compact-early', 'route-coverage-native-cap', 'compiled-coverage-exact', 'compiled-coverage-early', 'compiled-coverage-cap', 'all-native-early', 'all-native-cap', 'merged-native-exact', 'merged-native-cap', 'merged-compact-early', 'lattice-native-exact', 'lattice-native-cap', 'shorter-native-exact', 'forward-dp-exact', 'forward-dp-cap', 'shorter-compact-cap', 'indexed-full-exact', 'indexed-radius-exact', 'indexed-forward-dp-exact', 'indexed-forward-dp-cap', 'snap-merged-native-exact', 'snap-merged-compact-early', 'snap-forward-dp-cap'])
+    (False, False, True, True, "hub", True, True, True, True),
+], ids=['exact-best-column', 'work-cap-best-column', 'exact-early-column', 'work-cap-early-column', 'compiled-loop-early-column', 'compiled-loop-work-cap', 'shared-native-exact', 'shared-compact-early', 'shared-native-cap', 'strong-native-exact', 'strong-compact-early', 'strong-native-cap', 'compiled-history-exact', 'compiled-history-early', 'compiled-history-cap', 'skip-groups-native-exact', 'skip-groups-compact-early', 'skip-groups-native-cap', 'route-coverage-native-exact', 'route-coverage-compact-early', 'route-coverage-native-cap', 'compiled-coverage-exact', 'compiled-coverage-early', 'compiled-coverage-cap', 'all-native-early', 'all-native-cap', 'merged-native-exact', 'merged-native-cap', 'merged-compact-early', 'lattice-native-exact', 'lattice-native-cap', 'shorter-native-exact', 'forward-dp-exact', 'forward-dp-cap', 'shorter-compact-cap', 'indexed-full-exact', 'indexed-radius-exact', 'indexed-forward-dp-exact', 'indexed-forward-dp-cap', 'snap-merged-native-exact', 'snap-merged-compact-early', 'snap-forward-dp-cap', 'hub-dijkstra-native-exact'])
 @pytest.mark.parametrize("completion_bounds", [(), ("arrival", "resource", "selected", "crossing")])
 def test_zeta_persistent_workers_match_serial_with_changed_prices_and_claims(
     capped, early_return, compiled_loop, shared_cache, strong_history, compiled_history,
@@ -211,6 +212,7 @@ def test_zeta_persistent_workers_match_serial_with_changed_prices_and_claims(
     merge_equivalent = strong_history == "merge"
     merge_shorter = strong_history == "shorter"
     lattice = strong_history == "lattice"
+    hub = strong_history == "hub"
     strong_history = bool(strong_history)
     graphs, params = _zeta_pool_case(capped=capped, early_return=early_return,
                                      compiled_loop=compiled_loop, completion_bounds=completion_bounds,
@@ -234,6 +236,15 @@ def test_zeta_persistent_workers_match_serial_with_changed_prices_and_claims(
                                   replace(graph.options, lattice_distance_bound=True,
                                           connection_radius_m=2.0*graph.pitch))
                   for fid, graph in graphs.items()}
+    if hub:
+        graphs = {fid: type(graph)(graph.fg, graph.cfg, graph.row_index,
+                                  replace(graph.options, connection_mode="hex12",
+                                          lattice_distance_bound=True, hub_distance=True))
+                  for fid, graph in graphs.items()}
+    assert all(
+        graph._cells is None and not getattr(graph.fg.corridor_cells, "is_materialized", False)
+        for graph in graphs.values()
+    )
     if native_state_index:
         for graph in graphs.values():
             graph.options = replace(graph.options, native_state_index=True)
@@ -242,9 +253,10 @@ def test_zeta_persistent_workers_match_serial_with_changed_prices_and_claims(
             graph.options = replace(graph.options, price_snap=True)
     serial_graphs = {
         fid: type(graph)(graph.fg, graph.cfg, graph.row_index,
-                         replace(graph.options, native_state_index=False))
+                         replace(graph.options, native_state_index=False) if native_state_index
+                         else graph.options)
         for fid, graph in graphs.items()
-    } if native_state_index else graphs
+    }
     nominal = {fid: graph.seed_columns(params) for fid, graph in serial_graphs.items()}
     supplied = {
         fid: (replace(columns[0], departure_step=1, delay_s=-100.0, claims=frozenset()),) * 2
@@ -595,3 +607,63 @@ def test_zeta_supplied_full_seeds_require_explicit_authority_without_widening_pr
     for invalid in (options.connection_radius_m - 1.0, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="seed_validation_radius_m"):
             replace(options, seed_validation_radius_m=invalid)
+
+
+def test_zeta_startup_dijkstra_guides_seeding_and_keeps_parent_corridors_lazy(monkeypatch):
+    """Worker startup precomputes reverse-Dijkstra once for seeding and pricing while parent stays lazy."""
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+    from freespace_sim.planner.zeta import hub_distance
+    from freespace_sim.types import Terminal
+
+    cfg = _cfg(max_ground_delay_s=64.0, max_detour_factor=2.5)
+    blocker = (_request(99, (5, 0), (6, 0), cfg).origin, Terminal("blocker", radius=180.0, capacity=2))
+    req_a = _request(1, (0, 0), (10, 0), cfg)
+    req_b = _request(2, (0, 1), (10, 1), cfg)
+    params = _params(max_air_overrun_hops=6, turn_below_90=True)
+    row_index = RowIndex()
+    row_index.register_terminal(blocker[1])
+    fg_a = build_flight_graph(req_a, cfg, [blocker], params)
+    base_opts = ZetaOptions(
+        connection_mode="hex12", turn_below_90=True, lattice_distance_bound=True,
+        arrival_snap_s=1.0, early_return=True,
+    )
+    euclid_graph = ZetaGraph(fg_a, cfg, row_index, base_opts)
+    dijkstra_graph = ZetaGraph(build_flight_graph(req_a, cfg, [blocker], params), cfg, row_index,
+                               replace(base_opts, hub_distance=True))
+    assert dijkstra_graph._cells is None and not dijkstra_graph.fg.corridor_cells.is_materialized
+    euclid_seeds = euclid_graph.seed_columns(params)
+    dijkstra_seeds = dijkstra_graph.seed_columns(params)
+    assert euclid_seeds and dijkstra_seeds
+    assert dijkstra_seeds[0].delay_s == pytest.approx(euclid_seeds[0].delay_s, abs=1e-9)
+    assert len(dijkstra_graph._edges) < len(euclid_graph._edges)
+
+    with monkeypatch.context() as patch:
+        def unexpected_rebuild(*_args):
+            pytest.fail("pricing rebuilt reverse_distances already computed during seeding")
+
+        patch.setattr(hub_distance, "reverse_distances", unexpected_rebuild)
+        priced = price_zeta(dijkstra_graph, {}, 0.0, params, known_columns=dijkstra_seeds)
+    assert priced.complete or priced.reason == "improving_column"
+
+    created: list[ZetaGraph] = []
+    real_init = ZetaGraph.__init__
+
+    def track_parent_graphs(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        created.append(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ZetaGraph, "__init__", track_parent_graphs)
+        parallel = solve_zeta(
+            (req_a, req_b), cfg, [blocker], replace(params, n_pricing_workers=2),
+            options=replace(base_opts, hub_distance=True),
+        )
+    assert len(created) == 2
+    assert all(g._cells is None and not g.fg.corridor_cells.is_materialized for g in created)
+    serial = solve_zeta(
+        (req_a, req_b), cfg, [blocker], replace(params, n_pricing_workers=0),
+        options=replace(base_opts, hub_distance=True),
+    )
+    assert parallel.stats["served"] == serial.stats["served"] == 2
+    assert parallel.stats["objective_cost"] == pytest.approx(serial.stats["objective_cost"], abs=1e-6)
+    assert parallel.stats["collision_pair"] is None

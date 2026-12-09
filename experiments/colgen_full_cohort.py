@@ -17,9 +17,6 @@ are timed around the solve call alone. Only the pricing differs: ``--pricing dp`
 extension when required. ``--stop-after warmup`` additionally runs the two-flight case.
 Both modes write a preparation report without starting the cohort solve. In a normal run,
 ``solve_s`` spans the real cohort call, including its workers and any first use there.
-Before timing Zeta, the runner prepares missing static geometry in a persistent store.
-``offline_prepare_s`` includes lookups, construction and publication. Use
-``--no-offline-precompute`` for a control with the original on-demand behavior.
 
 ``--options-file`` takes JSON ``{"params": {...}, "zeta_options": {...}}`` keyed by
 ColGenParams and ZetaOptions field names of the checkout that runs (so a branch's own fields,
@@ -471,8 +468,6 @@ def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
         command = [sys.executable, "-m", "experiments.colgen_full_cohort", *shared,
                    "--pricing", arm, "--out", str(out)]
         if arm == "zeta":
-            if args.no_offline_precompute:
-                command.append("--no-offline-precompute")
             for pair in args.zeta_option:
                 command += ["--zeta-option", pair]
         subprocess.run(command, check=True)
@@ -512,8 +507,6 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
                         help="ZetaOptions override NAME=VALUE (repeatable; zeta arm only)")
     parser.add_argument("--flight-records", action="store_true",
                         help="keep per-flight pricing records in each round's history")
-    parser.add_argument("--no-offline-precompute", action="store_true",
-                        help="skip Zeta cache preparation; use an explicitly supplied cache as-is")
     parser.add_argument("--options-file", type=Path, default=None,
                         help='JSON {"params": {...}, "zeta_options": {...}} field overrides')
     parser.add_argument("--memory-limit-gib", type=float, default=None,
@@ -602,29 +595,11 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     native_prepare_s = 0.0
     artifact = None
     warmup_s = None
-    offline_prepare_s = 0.0
-    cache_report = None
-    cache_view = None
     with ExitStack() as probes:
         if _events is not None:
             from analysis.colgen.cohort_phase_probe import install
             probes.callback(install(_mark))
         _mark("probe_ready")
-        if (options is not None and not args.no_offline_precompute
-                and (options.leg_cache or options.hub_distance or "arrival" in options.requested_bounds)):
-            started = time.monotonic()
-            _mark("offline_prepare_start")
-            from experiments.prepare_offline_flights import ensure_prepared
-
-            cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-            store = Path(options.offline_cache_dir or cache_home / "congestion-utm" / "zeta")
-            cache_view, cache_report = ensure_prepared(
-                store, requests, cfg, terms, params, options, workers=sizing["effective_workers"],
-            )
-            offline_prepare_s = time.monotonic() - started
-            _mark("offline_prepare_end", wall_s=offline_prepare_s, view=str(cache_view))
-            # The two-flight warm-up uses different geometry from the measured cohort.
-            options = replace(options, offline_cache_dir=None)
         if options is not None and options.compiled_loop:
             started = time.monotonic()
             artifact = prepare_compiled_loop()
@@ -643,8 +618,6 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
             warmup_s = time.monotonic() - warm_started
             _mark("warmup_end")
 
-        if cache_view is not None:
-            options = replace(options, offline_cache_dir=str(cache_view))
         if args.stop_after is None:
             print(json.dumps({"event": "solve_start", "pricing": args.pricing,
                               "flights": len(requests)}), flush=True)
@@ -658,7 +631,6 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         setup = {"stopped_after": args.stop_after, "pricing": args.pricing, "flights": len(requests),
                  "input_sha256": hashlib.sha256(input_bytes).hexdigest(), "params": asdict(params),
                  "zeta_options": asdict(options) if options is not None else None,
-                 "offline_prepare_s": offline_prepare_s, "offline_cache": cache_report,
                  "entry_to_setup_end_s": time.monotonic() - entry_started,
                  "input_s": input_s, "native_prepare_s": native_prepare_s, "native_artifact": artifact,
                  "warmup_s": warmup_s, "solve_s": None}
@@ -705,7 +677,6 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         "zeta_option_overrides": zeta_overrides if options is not None else None,
         "options_file": options_record,
         "memory_sizing": sizing,
-        "offline_prepare_s": offline_prepare_s, "offline_cache": cache_report,
         "entry_to_audit_s": entry_to_audit_s,
         "input_s": input_s, "native_prepare_s": native_prepare_s, "warmup_s": warmup_s, "solve_s": solve_s,
         "termination_reason": stats.get("termination_reason"),

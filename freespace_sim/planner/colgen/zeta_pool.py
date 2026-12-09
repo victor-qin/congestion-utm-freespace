@@ -19,7 +19,6 @@ import multiprocessing as mp
 import multiprocessing.connection as mp_connection
 import os
 import pickle
-from pathlib import Path
 import resource
 import sys
 import time
@@ -98,9 +97,8 @@ def build_seed_columns(
         raise ValueError("deadline must be finite")
     if deadline is not None and time.perf_counter() >= deadline:
         return ZetaSeedResult((), None, False, "deadline")
-    if graph.options.offline_cache_dir:
-        from ..zeta.offline_flight import attach_flight
-        attach_flight(graph, Path(graph.options.offline_cache_dir), deadline=deadline)
+    from ..zeta.hub_distance import prepare_dijkstra
+    prepare_dijkstra(graph, deadline)
     candidates = list(supplied)
     supplied_count = len(candidates)
     supplied_graph = graph
@@ -426,7 +424,10 @@ def _worker_main(
                     conn.send(("deadline", epoch, worker, _peak_rss_bytes()))
                     return
                 if flight_id not in graphs:
-                    graphs[flight_id] = ZetaGraph(*definitions[flight_id])
+                    graph = ZetaGraph(*definitions[flight_id])
+                    from ..zeta.hub_distance import prepare_dijkstra
+                    prepare_dijkstra(graph, deadline)
+                    graphs[flight_id] = graph
                 if tag == "seed":
                     result = build_seed_columns(
                         graphs[flight_id], params, columns, forbidden, deadline,

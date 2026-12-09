@@ -667,7 +667,6 @@ def solve_zeta(
         "hub_distance": options.hub_distance,
         "arrival_pruning": options.arrival_pruning,
         "arrival_pruning_after": options.arrival_pruning_after,
-        "offline_cache_dir": options.offline_cache_dir,
         "early_return": options.early_return,
         "row_rule": "complete simulator box/cylinder coverage and terminal pad rows",
         "connection_radius_m": options.connection_radius_m,

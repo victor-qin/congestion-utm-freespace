@@ -370,11 +370,9 @@ def _window_rows(
 def _finish_geometry(
     graph: ZetaGraph, spatial: _ArrivalSpatial, clock: _ArrivalClock,
     arrays: tuple[np.ndarray, np.ndarray, np.ndarray], deadline: float | None,
-    footprints: frozenset[tuple[object, ...]] | None = None,
 ) -> _ArrivalGeometry | None:
     """Use the canonical destination footprint before publishing the completed table."""
-    if footprints is None:
-        footprints = frozenset(row[:-1] for row in graph.rows(graph.endpoint(False, clock.earliest)))
+    footprints = frozenset(row[:-1] for row in graph.rows(graph.endpoint(False, clock.earliest)))
     if not footprints:
         return None
     result = _ArrivalGeometry(
@@ -391,19 +389,9 @@ def _finish_geometry(
 
 def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeometry | None:
     """Cache the completed unpriced table on this clock-bound flight graph."""
-    if getattr(graph, "_offline_arrival_unsupported", False):
-        return None
     cached = getattr(graph, "_arrival_bound_geometry", None)
     if cached is not None:
         return cached
-    if getattr(graph, "_offline_arrival_record", None) is not None:
-        from .offline_flight import load_arrival
-        load_arrival(graph, deadline=deadline)
-        cached = getattr(graph, "_arrival_bound_geometry", None)
-        if cached is not None:
-            return cached
-        if deadline is not None and time.perf_counter() >= deadline:
-            return None
     spatial = _arrival_spatial(graph, deadline)
     if spatial is None:
         return None

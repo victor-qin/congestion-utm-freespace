@@ -8,12 +8,11 @@ over the configured finite route and timing choices.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import heapq
 import itertools
 import math
 import operator
-from pathlib import Path
 import time
 from typing import AbstractSet
 
@@ -69,8 +68,6 @@ class ZetaOptions:
       prices only to prune and certify the compact best-first search, preserving its
       distance order. Lazy activates after arrival_pruning_after expansions.
     - arrival_pruning_after (int): expansion threshold for in-place lazy activation.
-    - offline_cache_dir (str | None): trusted prepared geometry directory. The FAA cohort
-      entry resolves a persistent store to the prepared records for the current run.
     - merge_shorter_histories (bool): retain guarded equal-price prefixes no longer
       in either accumulated length, with the same whole-route numerical allowance.
     - traversal (str): ``best_first`` (default, recommended for column-generation pricing)
@@ -127,7 +124,6 @@ class ZetaOptions:
     hub_distance: bool = False
     arrival_pruning: str = "off"
     arrival_pruning_after: int = 128
-    offline_cache_dir: str | None = None
 
     @property
     def requested_bounds(self) -> tuple[str, ...]:
@@ -276,7 +272,6 @@ class _Part:
     duration: float
     length: float
     terminal_id: object
-    offline_cells: tuple[tuple[int, int, int], ...] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,7 +343,7 @@ class ZetaGraph:
         self.endpoint_validator = endpoint_validator
         self.pitch = cfg.nominal_speed_mps * cfg.dt_s
         self.max_length = fg.max_air_hops * self.pitch
-        self.cells = frozenset(fg.corridor_cells)
+        self._cells: frozenset[Cell] | None = None
         self.protected = frozenset(w.terminal_id for w in fg.static_walls)
         for point, terminal in ((fg.request.origin, fg.origin_terminal),
                                 (fg.request.dest, fg.dest_terminal)):
@@ -393,9 +388,17 @@ class ZetaGraph:
                                   if math.fsum(a*b for a, b in zip(
                                       hg.hex_center(q, r, radius), forward,
                                   )) > 1e-8)
+        self._offset_set = frozenset(self._offsets)
         # Classes are built over the final offsets, so forward filtering can only merge them.
         self.turns = TurnClasses(self._offsets) if options.turn_below_90 else None
         self._turn_neighbors: dict[tuple[Cell, int], tuple[Cell, ...]] = {}
+
+    @property
+    def cells(self) -> frozenset[Cell]:
+        """Materialize the flight's allowed corridor cells once on first full-graph read."""
+        if self._cells is None:
+            self._cells = frozenset(self.fg.corridor_cells)
+        return self._cells
 
     def point(self, cell: Cell) -> Point:
         """Return one stable physical waypoint without allocating NumPy arrays."""
@@ -490,18 +493,13 @@ class ZetaGraph:
         """
         key = source, target, first, last
         if key in self._edges:
-            cached = self._edges[key]
-            reader = getattr(self, "_offline_leg_reader", None)
-            if reader is not None and cached and cached[0].offline_cells is None:
-                stored = reader.get(source, target)
-                if stored is not None:
-                    # Seeding may have already checked the wall/terminal roles for this edge.
-                    self._edges[key] = cached = tuple(
-                        replace(part, offline_cells=cells)
-                        for part, cells in zip(cached, stored[1], strict=True)
-                    )
-            return cached
-        if source not in self.cells or target not in self.neighbors(source):
+            return self._edges[key]
+        corridor = self.fg.corridor_cells if self._cells is None else self._cells
+        if (
+            source not in corridor
+            or target not in corridor
+            or (target[0] - source[0], target[1] - source[1]) not in self._offset_set
+        ):
             return None
         a, b = self.point(source), self.point(target)
         if self._cuts_own_disk(a, b):
@@ -512,13 +510,7 @@ class ZetaGraph:
         total = math.sqrt(dx * dx + dy * dy)
         nsub = max(1, math.ceil(total / cfg.corridor_segment_len_m))
         shared = None
-        offline_cells = None
-        offline = getattr(self, "_offline_leg_reader", None)
-        if offline is not None:
-            stored = offline.get(source, target)
-            if stored is not None:
-                shared, offline_cells = stored
-        if shared is None and self.options.leg_cache:
+        if self.options.leg_cache:
             from .leg_cache import get_leg
             shared = get_leg(a, b, cfg)
         parts = []
@@ -552,8 +544,7 @@ class ZetaGraph:
             if self._hits_static_wall(volume):
                 self._edges[key] = None
                 return None
-            parts.append(_Part(volume.shape, duration, length, tag,
-                               None if offline_cells is None else offline_cells[k - 1]))
+            parts.append(_Part(volume.shape, duration, length, tag))
         self._edges[key] = tuple(parts)
         return self._edges[key]
 
@@ -619,25 +610,80 @@ class ZetaGraph:
         self._canonical[key] = result
         return result
 
-    def _shortest_path(self, start: Cell, goal: Cell, deadline: float | None) -> tuple[Cell, ...] | None:
-        """Find a static shortest seed; failure never certifies dynamic infeasibility.
+    def _shortest_path(
+        self,
+        start: Cell,
+        goal: Cell,
+        deadline: float | None,
+        *,
+        distance_bound: object | None = None,
+    ) -> tuple[Cell, ...] | None:
+        """
+        Find a static shortest seed; failure never certifies dynamic infeasibility.
 
         With the turn rule, a free shortest path that already obeys it is also a shortest
         restricted path, so both domains keep the same seed; the heading-aware search, which
         visits many more states and edge geometries, runs only when that path turns 90 degrees
         or more.
+
+        Parameters
+        ------------
+        - start (Cell): origin waypoint for this seed pair.
+        - goal (Cell): destination waypoint for this seed pair.
+        - deadline (float | None): monotonic cutoff for seed construction.
+        - distance_bound (object | None): optional remaining-distance heuristic.
+
+        Return
+        --------
+        - path (tuple[Cell, ...] | None): feasible static shortest cell sequence, if found.
         """
-        path = self._static_shortest(start, goal, deadline, headings=False)
+        path = self._static_shortest(
+            start, goal, deadline, headings=False, distance_bound=distance_bound
+        )
         if self.turns is None or path is None or path_turns_valid(path):
             return path
-        return self._static_shortest(start, goal, deadline, headings=True)
+        return self._static_shortest(
+            start, goal, deadline, headings=True, distance_bound=distance_bound
+        )
 
     def _static_shortest(
-        self, start: Cell, goal: Cell, deadline: float | None, *, headings: bool,
+        self,
+        start: Cell,
+        goal: Cell,
+        deadline: float | None,
+        *,
+        headings: bool,
+        distance_bound: object | None = None,
     ) -> tuple[Cell, ...] | None:
-        """Run the static A* over waypoints, or over waypoint/heading states when requested."""
+        """
+        Run the static A* over waypoints, or over waypoint/heading states when requested.
+
+        Parameters
+        ------------
+        - start (Cell): origin waypoint for this seed pair.
+        - goal (Cell): destination waypoint for this seed pair.
+        - deadline (float | None): monotonic cutoff for seed construction.
+        - headings (bool): whether states track incoming heading classes for the turn rule.
+        - distance_bound (object | None): optional remaining-distance heuristic.
+
+        Return
+        --------
+        - path (tuple[Cell, ...] | None): feasible static shortest cell sequence, if found.
+        """
+        table = (
+            getattr(self, "_hub_distance_tables", {}).get(goal)
+            if self.options.hub_distance
+            else None
+        )
+        if table is not None and start not in table:
+            return None
+        initial_remaining = (
+            self.goal_distance(start, goal)
+            if distance_bound is None
+            else distance_bound.remaining(start, goal)
+        )
         serial = itertools.count()
-        heap = [(math.dist(self.point(start), self.point(goal)), next(serial), 0.0, (start,))]
+        heap = [(initial_remaining, next(serial), 0.0, (start,))]
         best = {(start, 0): 0.0}
         while heap:
             if deadline is not None and time.perf_counter() >= deadline:
@@ -650,8 +696,14 @@ class ZetaGraph:
             if node == goal and len(path) > 1:
                 return path
             for target in (self.turn_neighbors(node, heading) if headings else self.neighbors(node)):
+                if table is not None and target not in table:
+                    continue
                 lower = length + math.dist(self.point(node), self.point(target))
-                remaining = math.dist(self.point(target), self.point(goal))
+                remaining = (
+                    self.goal_distance(target, goal)
+                    if distance_bound is None
+                    else distance_bound.remaining(target, goal)
+                )
                 state = target, (self.heading((node, target)) if headings else 0)
                 if lower + remaining > self.max_length + 1e-7 or lower >= best.get(state, math.inf) - 1e-8:
                     continue
@@ -676,11 +728,20 @@ class ZetaGraph:
         - output (tuple[Route, ...]): valid base-time seeds sorted by cost and cell path.
         """
         if self._seeds is None:
+            distance_bound = None
+            if self.options.hub_distance:
+                from .hub_distance import prepare_dijkstra
+                from .lattice_bound import LatticeDistanceBound
+
+                prepare_dijkstra(self, deadline)
+                distance_bound = LatticeDistanceBound.build(self, model, {}, deadline=deadline)
             paths = []
             complete = True
             for oi, start, _steps in self.origins:
                 for di, goal in self.destinations:
-                    path = self._shortest_path(start, goal, deadline)
+                    path = self._shortest_path(
+                        start, goal, deadline, distance_bound=distance_bound
+                    )
                     if path is not None:
                         paths.append((oi, di, path))
                     if deadline is not None and time.perf_counter() >= deadline:
@@ -741,9 +802,6 @@ def search(
       A threshold discovery can return incomplete. ``no_improvement`` certifies the
       supplied target only; setting target_cost=None seeks the best route.
     """
-    if graph.options.offline_cache_dir:
-        from .offline_flight import attach_flight
-        attach_flight(graph, Path(graph.options.offline_cache_dir), deadline=deadline)
     if not graph.options.leg_cache and not graph.options.persistent_timing_cache:
         return _search(graph, prices, settings, known_routes=known_routes,
                            forbidden_rows=forbidden_rows, deadline=deadline)

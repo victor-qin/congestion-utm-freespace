@@ -2401,3 +2401,64 @@ def test_forward_dp_matches_exhaustive_union_prices_and_interrupted_bounds(
                   for c in columns)
     assert interrupted.reason == "deadline" and not interrupted.complete
     assert interrupted.expanded > 0 and interrupted.upper_bound >= optimum - 1e-6
+
+
+def _check_forward_distances(graph: ZetaGraph, tables: dict) -> None:
+    """Check reachable cells and remaining metres by relaxing edges in the flight direction."""
+    from freespace_sim.planner.zeta.hub_distance import UNITS
+
+    cells = graph.cells
+    for start in cells:
+        lengths = {start: 0.0}
+        for _ in range(len(cells) - 1):
+            for node, length in list(lengths.items()):
+                for target in graph.neighbors(node):
+                    step = math.dist(graph.point(node), graph.point(target))
+                    lengths[target] = min(lengths.get(target, math.inf), length + step)
+        for goal, table in tables.items():
+            if goal not in lengths:
+                assert start not in table
+            else:
+                assert -1e-10 <= lengths[goal] - table[start] / UNITS <= len(cells) / UNITS
+
+
+@pytest.mark.parametrize("forward", [False, True])
+def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
+    """Independent forward relaxations check every goal, hole, isolated cell, and terminal lane."""
+    from freespace_sim.planner.zeta.hub_distance import (
+        HubDistanceBound,
+        prepare_dijkstra,
+        reverse_distances,
+    )
+
+    cfg = _cfg()
+    fg, params = _graph(cfg, dest=(3, 0))
+    cells = frozenset({(0, 0), (0, 1), (1, 1), (2, 1), (2, 0), (3, 0), (7, 0)})
+    options = ZetaOptions(connection_mode="hex12", forward_cruise=forward, hub_distance=True)
+    graph = ZetaGraph(replace(fg, corridor_cells=cells), cfg, network_mod.RowIndex(), options)
+    assert not prepare_dijkstra(graph, deadline=0.0)
+    assert not hasattr(graph, "_hub_distance_tables")
+    _check_forward_distances(graph, {goal: reverse_distances(graph, goal, None) for goal in cells})
+    bound = HubDistanceBound(graph, 0.001, 0.0)
+    assert bound.remaining((0, 0), (3, 0)) > 0 and not bound.tables
+    live = HubDistanceBound(graph, 0.001, None)
+    first = live.remaining((0, 0), (3, 0))
+    later = HubDistanceBound(graph, 0.003, None)
+    assert first - later.remaining((0, 0), (3, 0)) == pytest.approx(0.002)
+
+    fg_hub, params_hub = _graph(cfg, dest=(6, 0), overrun=1)
+    terminal = Terminal("hub", radius=80.0)
+    request = replace(fg_hub.request, dest_terminal=terminal)
+    flight = build_flight_graph(request, cfg, [(request.dest, terminal)], params_hub)
+    hub_graph = ZetaGraph(
+        replace(flight, dest_lanes=flight.dest_lanes[::-1]),
+        cfg,
+        network_mod.RowIndex({terminal.id: terminal.capacity}),
+        options,
+    )
+    assert prepare_dijkstra(hub_graph)
+    goals = {goal for _, goal in hub_graph.destinations}
+    assert len(goals) > 1
+    tables = HubDistanceBound(hub_graph, 0.0, None).tables
+    assert tables.keys() == goals
+    _check_forward_distances(hub_graph, tables)

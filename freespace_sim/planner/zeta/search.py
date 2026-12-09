@@ -32,6 +32,7 @@ from ..route_geometry import _fold_leg_s, _terminal_fold_leg_s
 from .model import Route
 from .geometry import anyangle_to_intent, reservation_claims, volume_claims
 from .history import PriceHistory
+from .priority import ClosestFirstQueue
 from .history_guard import HistoryGuard
 from .price_floor import (
     prepare_price_floor, price_floor, snap_certificate, snap_prices, snapped_lower_bound,
@@ -61,10 +62,17 @@ class ZetaOptions:
       origin-to-destination XY direction on every cruise waypoint link.
     - lattice_distance_bound (bool): strengthen remaining distance on supported
       twelve-direction step sets, with conservative numerical and endpoint guards.
+    - hub_distance (bool): use guarded reverse-Dijkstra distances on the flight corridor
+      wherever the lattice-distance proof applies (default True).
+    - arrival_pruning (str): "off", "eager", or "lazy". Eager and lazy use arrival
+      prices only to prune and certify the compact best-first search, preserving its
+      distance order. Lazy activates after arrival_pruning_after expansions.
+    - arrival_pruning_after (int): expansion threshold for in-place lazy activation.
     - merge_shorter_histories (bool): retain guarded equal-price prefixes no longer
       in either accumulated length, with the same whole-route numerical allowance.
     - traversal (str): ``best_first`` (default, recommended for column-generation pricing)
-      orders partial routes by their completion-cost lower bound; opt-in ``forward_dp``
+      expands the closest destination among labels and deferred legs within 0.001 objective
+      points of the best completion bound. Opt-in ``forward_dp``
       uses a waypoint sweep requiring the compiled backend and forward-only twelve-link graph.
     - native_state_index (bool): intern exact continuation keys in native numeric tables;
       available to every connection mode and traversal using the compiled loop.
@@ -113,6 +121,14 @@ class ZetaOptions:
     turn_below_90: bool = False
     price_snap: bool = False
     target_cutoff: bool = False
+    hub_distance: bool = True
+    arrival_pruning: str = "off"
+    arrival_pruning_after: int = 128
+
+    @property
+    def requested_bounds(self) -> tuple[str, ...]:
+        """Include the arrival proof when requested solely for pruning."""
+        return ("arrival",) if self.arrival_pruning != "off" else self.completion_bounds
 
     def __post_init__(self) -> None:
         """Reject nonfinite geometry and invalid enabled compute limits."""
@@ -164,6 +180,15 @@ class ZetaOptions:
         if (len(set(choices)) != len(choices)
                 or any(name not in {"arrival", "resource", "selected", "crossing"} for name in choices)):
             raise ValueError("completion_bounds must contain distinct supported bound names")
+        if self.arrival_pruning not in ("off", "eager", "lazy"):
+            raise ValueError("arrival_pruning must be 'off', 'eager' or 'lazy'")
+        if self.arrival_pruning != "off" and (
+            self.backend != "compiled" or self.traversal != "best_first"
+            or choices not in ((), ("arrival",))
+        ):
+            raise ValueError("arrival_pruning requires compiled best_first with only the arrival bound")
+        if operator.index(self.arrival_pruning_after) < 0:
+            raise ValueError("arrival_pruning_after must be nonnegative")
         object.__setattr__(self, "completion_bounds", choices)
 
 
@@ -318,7 +343,7 @@ class ZetaGraph:
         self.endpoint_validator = endpoint_validator
         self.pitch = cfg.nominal_speed_mps * cfg.dt_s
         self.max_length = fg.max_air_hops * self.pitch
-        self.cells = frozenset(fg.corridor_cells)
+        self._cells: frozenset[Cell] | None = None
         self.protected = frozenset(w.terminal_id for w in fg.static_walls)
         for point, terminal in ((fg.request.origin, fg.origin_terminal),
                                 (fg.request.dest, fg.dest_terminal)):
@@ -339,8 +364,10 @@ class ZetaGraph:
         self.reference = enroute_reference_m(fg.request.origin, fg.request.dest,
                                             fg.origin_terminal, fg.dest_terminal, cfg)
         self._points: dict[Cell, Point] = {}
+        self._goal_distances: dict[tuple[Cell, Cell], float] = {}
         self._edges: dict[tuple[Cell, Cell, bool, bool], tuple[_Part, ...] | None] = {}
         self._neighbors: dict[Cell, tuple[Cell, ...]] = {}
+        self._hub_distance_tables: dict[Cell, dict[Cell, int]] = {}
         self._seeds: tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...] | None = None
         self._canonical: dict[tuple[object, ...], Route | None] = {}
         from .route_cache import RouteCoverageCache
@@ -362,9 +389,23 @@ class ZetaGraph:
                                   if math.fsum(a*b for a, b in zip(
                                       hg.hex_center(q, r, radius), forward,
                                   )) > 1e-8)
+        self._offset_set = frozenset(self._offsets)
         # Classes are built over the final offsets, so forward filtering can only merge them.
         self.turns = TurnClasses(self._offsets) if options.turn_below_90 else None
         self._turn_neighbors: dict[tuple[Cell, int], tuple[Cell, ...]] = {}
+
+    @property
+    def cells(self) -> frozenset[Cell]:
+        """Materialize the flight's allowed corridor cells once on first full-graph read."""
+        if self._cells is None:
+            self._cells = frozenset(self.fg.corridor_cells)
+        return self._cells
+
+    def prepare(self, deadline: float | None = None) -> bool:
+        """Materialize this flight's corridor and supported reverse-Dijkstra goal tables."""
+        from .hub_distance import prepare_dijkstra
+
+        return prepare_dijkstra(self, deadline)
 
     def point(self, cell: Cell) -> Point:
         """Return one stable physical waypoint without allocating NumPy arrays."""
@@ -372,6 +413,15 @@ class ZetaGraph:
             x, y = hg.hex_center(*cell, hg.circumradius(self.cfg))
             self._points[cell] = (float(x), float(y), self.fg.levels[0])
         return self._points[cell]
+
+    def goal_distance(self, cell: Cell, goal: Cell) -> float:
+        """Return the direct physical distance to this departure context's destination cell."""
+        key = cell, goal
+        distance = self._goal_distances.get(key)
+        if distance is None:
+            distance = math.dist(self.point(cell), self.point(goal))
+            self._goal_distances[key] = distance
+        return distance
 
     def neighbors(self, cell: Cell) -> tuple[Cell, ...]:
         """Return every endpoint in the declared connection set, radius and corridor."""
@@ -451,7 +501,12 @@ class ZetaGraph:
         key = source, target, first, last
         if key in self._edges:
             return self._edges[key]
-        if source not in self.cells or target not in self.neighbors(source):
+        corridor = self.fg.corridor_cells if self._cells is None else self._cells
+        if (
+            source not in corridor
+            or target not in corridor
+            or (target[0] - source[0], target[1] - source[1]) not in self._offset_set
+        ):
             return None
         a, b = self.point(source), self.point(target)
         if self._cuts_own_disk(a, b):
@@ -562,25 +617,75 @@ class ZetaGraph:
         self._canonical[key] = result
         return result
 
-    def _shortest_path(self, start: Cell, goal: Cell, deadline: float | None) -> tuple[Cell, ...] | None:
-        """Find a static shortest seed; failure never certifies dynamic infeasibility.
+    def _shortest_path(
+        self,
+        start: Cell,
+        goal: Cell,
+        deadline: float | None,
+        *,
+        distance_bound: object | None = None,
+    ) -> tuple[Cell, ...] | None:
+        """
+        Find a static shortest seed; failure never certifies dynamic infeasibility.
 
         With the turn rule, a free shortest path that already obeys it is also a shortest
         restricted path, so both domains keep the same seed; the heading-aware search, which
         visits many more states and edge geometries, runs only when that path turns 90 degrees
         or more.
+
+        Parameters
+        ------------
+        - start (Cell): origin waypoint for this seed pair.
+        - goal (Cell): destination waypoint for this seed pair.
+        - deadline (float | None): monotonic cutoff for seed construction.
+        - distance_bound (object | None): optional remaining-distance heuristic.
+
+        Return
+        --------
+        - path (tuple[Cell, ...] | None): feasible static shortest cell sequence, if found.
         """
-        path = self._static_shortest(start, goal, deadline, headings=False)
+        extra = {} if distance_bound is None else {"distance_bound": distance_bound}
+        path = self._static_shortest(start, goal, deadline, headings=False, **extra)
         if self.turns is None or path is None or path_turns_valid(path):
             return path
-        return self._static_shortest(start, goal, deadline, headings=True)
+        return self._static_shortest(start, goal, deadline, headings=True, **extra)
 
     def _static_shortest(
-        self, start: Cell, goal: Cell, deadline: float | None, *, headings: bool,
+        self,
+        start: Cell,
+        goal: Cell,
+        deadline: float | None,
+        *,
+        headings: bool,
+        distance_bound: object | None = None,
     ) -> tuple[Cell, ...] | None:
-        """Run the static A* over waypoints, or over waypoint/heading states when requested."""
+        """
+        Run the static A* over waypoints, or over waypoint/heading states when requested.
+
+        Parameters
+        ------------
+        - start (Cell): origin waypoint for this seed pair.
+        - goal (Cell): destination waypoint for this seed pair.
+        - deadline (float | None): monotonic cutoff for seed construction.
+        - headings (bool): whether states track incoming heading classes for the turn rule.
+        - distance_bound (object | None): optional remaining-distance heuristic.
+
+        Return
+        --------
+        - path (tuple[Cell, ...] | None): feasible static shortest cell sequence, if found.
+        """
+        table = self._hub_distance_tables.get(goal) if self.options.hub_distance else None
+        if table is not None and start not in table:
+            return None
+        initial_remaining = (
+            self.goal_distance(start, goal)
+            if distance_bound is None
+            else distance_bound.remaining(start, goal)
+        )
+        if not math.isfinite(initial_remaining):
+            return None
         serial = itertools.count()
-        heap = [(math.dist(self.point(start), self.point(goal)), next(serial), 0.0, (start,))]
+        heap = [(initial_remaining, next(serial), 0.0, (start,))]
         best = {(start, 0): 0.0}
         while heap:
             if deadline is not None and time.perf_counter() >= deadline:
@@ -593,8 +698,14 @@ class ZetaGraph:
             if node == goal and len(path) > 1:
                 return path
             for target in (self.turn_neighbors(node, heading) if headings else self.neighbors(node)):
+                if table is not None and target not in table:
+                    continue
                 lower = length + math.dist(self.point(node), self.point(target))
-                remaining = math.dist(self.point(target), self.point(goal))
+                remaining = (
+                    self.goal_distance(target, goal)
+                    if distance_bound is None
+                    else distance_bound.remaining(target, goal)
+                )
                 state = target, (self.heading((node, target)) if headings else 0)
                 if lower + remaining > self.max_length + 1e-7 or lower >= best.get(state, math.inf) - 1e-8:
                     continue
@@ -619,11 +730,19 @@ class ZetaGraph:
         - output (tuple[Route, ...]): valid base-time seeds sorted by cost and cell path.
         """
         if self._seeds is None:
+            distance_bound = None
+            if self.options.hub_distance:
+                from .lattice_bound import LatticeDistanceBound
+
+                self.prepare(deadline)
+                distance_bound = LatticeDistanceBound.build(self, model, {}, deadline=deadline)
             paths = []
             complete = True
             for oi, start, _steps in self.origins:
                 for di, goal in self.destinations:
-                    path = self._shortest_path(start, goal, deadline)
+                    path = self._shortest_path(
+                        start, goal, deadline, distance_bound=distance_bound
+                    )
                     if path is not None:
                         paths.append((oi, di, path))
                     if deadline is not None and time.perf_counter() >= deadline:
@@ -766,6 +885,7 @@ def _search(
     exact_claim_prices: dict[frozenset[RowKey], float] = {}
     pricing_margin = (settings.target_cost or 0.0)
     improvement_tolerance = settings.epsilon
+    gain_stop = settings.gain_stop
     early_return = graph.options.early_return and settings.target_cost is not None
     # Prefixes at or above ``limit`` are discarded: the incumbent, or also the pricing target
     # under target_cutoff. Withheld negative prices can lower a route by at most their total,
@@ -779,8 +899,7 @@ def _search(
     early_candidate_ready = False
     expanded = generated = 0
     edge_evaluations = successor_pops = 0
-    serial = itertools.count()
-    heap: list[tuple[float, int, _Label | _Scan]] = []
+    queue: ClosestFirstQueue[_Label | _Scan] = ClosestFirstQueue()
     seen_states: set[tuple[object, ...]] = set()
     turn_rejected = 0
     waypoint_states: set[Cell] = set()
@@ -944,6 +1063,9 @@ def _search(
                                               broad_key=key[:-1], margin=margin,
                                               length_key=key[:5] + key[7:9] if merge_shorter else None,
                                               lengths=(label.length, label.canonical_length) if merge_shorter else None)
+                for discarded in history.recently_dead:
+                    queue.discard(discarded)
+                history.recently_dead.clear()
                 if not accepted:
                     return
             elif graph.options.merge_identical_states:
@@ -952,7 +1074,7 @@ def _search(
                     return
                 seen_states.add(exact)
         label = replace(label, history_id=generated)
-        heapq.heappush(heap, (floor, next(serial), label))
+        queue.push(floor, graph.goal_distance(label.path[-1], label.goal), generated, label)
         generated += 1
         waypoint_states.add(label.path[-1])
         heading_states.add((label.path[-1], heading))
@@ -1009,7 +1131,7 @@ def _search(
         # Roots are not built yet; retain the same global floor used on interrupted setup.
         return finish(False, "improving_column", global_floor)
 
-    if graph.options.lattice_distance_bound:
+    if graph.options.lattice_distance_bound or graph.options.hub_distance:
         from .lattice_bound import LatticeDistanceBound
         bound_started = time.perf_counter()
         lattice_bound = LatticeDistanceBound.build(graph, model, prices, history_guard,
@@ -1038,6 +1160,10 @@ def _search(
         positive = math.fsum(prices[r] for r in paid if prices[r] > 0.0)
         for oi, start, lane_steps in graph.origins:
             for di, goal in graph.destinations:
+                remaining = (math.dist(graph.point(start), graph.point(goal))
+                             if lattice_bound is None else lattice_bound.remaining(start, goal))
+                if remaining > graph.max_length + 1e-7:
+                    continue
                 label = _Label((start,), dep, oi, di, goal,
                                (dep + fg.takeoff_steps[0] + lane_steps) * cfg.dt_s,
                                0.0, paid, positive,
@@ -1049,16 +1175,8 @@ def _search(
                     if graph.options.max_labels is not None and generated >= graph.options.max_labels:
                         return finish(False, "search_cap", global_floor)
 
-    while heap:
-        while heap and history is not None:
-            first = heap[0][2]
-            identifier = first.label.history_id if isinstance(first, _Scan) else first.history_id
-            if identifier not in history.dead:
-                break
-            heapq.heappop(heap)
-        if not heap:
-            break
-        floor = heap[0][0]
+    while queue:
+        floor = queue.floor()
         if floor >= best - tol:
             return finish(True, "optimal", min(best, floor))
         if floor >= limit:
@@ -1067,12 +1185,16 @@ def _search(
         # All departure roots and deferred continuations are represented in this bound.
         uncertainty = 0.0 if history is None else history.merge_error_bound
         certified_upper = pricing_margin - snapped_lower_bound(min(best, floor), snap)
+        if snap is not None:
+            certified_upper = max(certified_upper, pricing_margin - reported_cost)
         if uncertainty > 0.0:
             certified_upper = math.nextafter(certified_upper + uncertainty, math.inf)
         if early_return and certified_upper <= improvement_tolerance:
             return finish(True, "no_improvement", floor)
         if early_candidate_ready:
             return finish(False, "improving_column", floor)
+        if early_return and certified_upper < gain_stop:
+            return finish(False, "gain_bound", floor)
         if deadline is not None and time.perf_counter() >= deadline:
             return finish(False, "deadline", floor)
         if ((graph.options.max_expansions is not None
@@ -1080,7 +1202,7 @@ def _search(
                 or (graph.options.max_labels is not None
                     and generated >= graph.options.max_labels)):
             return finish(False, "search_cap", floor)
-        _, _, entry = heapq.heappop(heap)
+        entry = queue.pop(floor, limit)
         if isinstance(entry, _Scan):
             successor_pops += 1
             # Keep all unexamined targets represented before any deadline/cap return.
@@ -1088,7 +1210,9 @@ def _search(
             if next_index < len(entry.targets):
                 next_floor = entry.targets[next_index][0]
                 if next_floor < limit:
-                    heapq.heappush(heap, (next_floor, next(serial), replace(entry, index=next_index)))
+                    target = entry.targets[next_index][1]
+                    queue.push(next_floor, graph.goal_distance(target, entry.label.goal),
+                               entry.label.history_id, replace(entry, index=next_index))
             extend(entry.label, entry.targets[entry.index][1])
             continue
         label = entry
@@ -1131,7 +1255,9 @@ def _search(
                     targets.append((child_floor, target))
             if targets:
                 targets.sort(key=lambda candidate: candidate[0])
-                heapq.heappush(heap, (targets[0][0], next(serial), _Scan(label, tuple(targets))))
+                floor, target = targets[0]
+                queue.push(floor, graph.goal_distance(target, label.goal),
+                           label.history_id, _Scan(label, tuple(targets)))
             continue
         # Complete each expansion before honoring a cap: every remaining child stays in the heap.
         for target in legal:

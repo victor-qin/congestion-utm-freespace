@@ -54,7 +54,7 @@ class CompletionBounds:
                     "selected": SelectedPriceBound, "crossing": CrossingBound}
         started = time.perf_counter()
         components, names = [], []
-        for name in graph.options.completion_bounds:
+        for name in graph.options.requested_bounds:
             if deadline is not None and time.perf_counter() >= deadline:
                 break
             bound = builders[name].build(graph, prices, model, deadline)

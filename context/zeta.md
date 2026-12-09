@@ -32,6 +32,14 @@ Numerical history-merge uncertainty remains explicit. The unadjusted floor is
 retained separately so the CG adapter preserves its previous floating-point
 bound arithmetic exactly.
 
+Early-return column generation uses `ColGenParams.zeta_pricing_gain_stop`
+(default `0.001` maximization-objective points per flight). If the full-price
+upper bound on any route's reduced cost falls strictly below this value, pricing
+can return `gain_bound`. An available improving column or an exact proof takes
+precedence. A gain-bound exit is incomplete and its actual upper bound enters
+the master's LP certificate. Use zero to continue to the master improvement
+tolerance. The closest-first queue window controls search order separately.
+
 Ordinary price bounds use one shared summation-error allowance for accumulated
 positive charges, global negative credit and the canonical signed union. Prices
 cancel before physical cost is added, with downward rounding at each operation.
@@ -56,6 +64,17 @@ open only by its history-merge allowance (`merge_uncertainty`) counts as settled
 widened bound still enters the Lagrangian bound. Any remaining price-rounding uncertainty
 stays incomplete even when the result also reports a merge allowance. Both cost and revenue gaps are recorded;
 `gap_metric` selects the same threshold scale as DP.
+
+With Gurobi, `solve_zeta` selects optimal duals with the smallest Euclidean norm
+of capacity prices by default (`ColGenParams.min_norm_duals=None` enables it on
+Gurobi Zeta masters unless `min_price_duals` is set, while DP keeps ordinary LP
+duals unless `min_norm_duals=True`; pass `--param min_norm_duals=false` to opt
+out in Zeta). Both serial and pool pricing use the selected flight and capacity
+duals. The round upper bound starts from the objective of that same dual vector
+and adds the positive flight gain bounds. Selection failure uses the ordinary LP
+duals. The round history records the selection status and objective, and
+`result.real_dual_lp` exposes the ordinary final-pool LP when the time budget
+permits it.
 
 Pricing workers keep flight graphs between sweeps, rebalance owners longest-first from the
 previous sweep's task times, receive only columns they lack, and may release least recently
@@ -84,16 +103,10 @@ against that source, and anything reused against current code is recaptured.
 
 ## Traversal for column generation
 
-Use `traversal="best_first"` for column generation. It expands partial routes in
-order of their completion-cost lower bound; this is **best-first**, not breadth-first
-search. It is already the default in `ZetaOptions` and
-`experiments.colgen_full_cohort`. To apply it to an existing sweep configuration,
-change only `traversal`: connection geometry, `forward_cruise`, turn rules and work
-caps remain independent choices. An options-file override is:
-
-```json
-{"zeta_options": {"traversal": "best_first"}}
-```
+The default `traversal="best_first"` selects the partial route or deferred leg
+nearest its destination among entries within 0.001 objective points of the
+smallest pending floor, below the current cutoff. Equal distances use insertion
+order. Stopping and certification use the smallest live bound across all entries.
 
 The opt-in `forward_dp` traversal processes waypoints in forward topological order.
 It can spend its expansion budget on partial routes before reaching a destination.
@@ -259,6 +272,128 @@ more wall than no bound on these mostly capped calls, and turns one capped call
 per mode into a proof. In full column generation on 100 actual flights (turn
 limit and price rounding on, 700k-label cap) the bound halved pricing work:
 813 s instead of 1724 s, with the same LP trajectory, final cost and bound.
+
+### Reverse distances and arrival pruning
+
+`hub_distance=True` (default) runs reverse Dijkstra on the flight's directed
+corridor for each destination waypoint (`--zeta-option hub_distance=false` opts
+out). Distances use downward-rounded micrometres around static corridor obstacles
+and excluded foreign terminal walls.
+The bound applies the current call's arithmetic allowance, returns `math.inf`
+for cells absent from a completed table so dead-end roots and continuations are
+pruned immediately, and falls back to the ordinary distance estimate on
+unsupported geometry or an interrupted build. It supports hex12 and compatible
+full-radius graphs up to two pitches (`lattice_bound_supported`).
+
+`ZetaGraph.cells` stays lazy in the parent process so creating flight graphs does
+not materialize corridor sets serially. In `ZetaPricingPool` (and serial
+`build_seed_columns` / `seed_routes`), each worker materializes a flight's
+corridor and precomputes supported per-goal reverse-Dijkstra tables
+(`ZetaGraph.prepare`) during the initial parallel seed sweep (if a graph is
+later evicted under `zeta_worker_cache_bytes`, pricing rebuilds missing goal
+tables on demand). Initial nominal-route seeding (`_static_shortest`)
+uses those precomputed distances and skips unreachable corridor cells, and later
+pricing rounds reuse the cached tables across LP dual updates in memory with no
+disk cache.
+
+With the compiled best-first backend, opt-in `arrival_pruning=eager` prepares
+the arrival bound before search. It strengthens pruning and the reported bound
+while preserving distance-based queue order (ties within the 0.001-point floor
+band still use Euclidean `goal_distance`, while default `hub_distance=True`
+supplies tighter corridor-distance floors entering that band).
+`arrival_pruning=lazy` starts the same search and attempts setup after
+`arrival_pruning_after` expansions (default 128). Pending labels, deferred legs,
+histories, work caps and the original deadline carry through activation. The
+default `arrival_pruning=off` skips arrival-table construction and retains the
+existing behavior of `completion_bounds`, including arrival in the queue order
+when explicitly selected.
+
+```sh
+uv run python -m experiments.colgen_full_cohort \
+  --input experiments/worker_seed_full_input.json --count 100 \
+  --pricing zeta --workers 12 --gurobi-threads 12 --out results/zeta-100.json \
+  --param gap_metric=revenue
+```
+
+### FAA400 full solves on a second demand seed
+
+On the first 400 outbound requests in FCFS order from FAA Wing/Zipline demand seed 1, PR #171
+used **97.8% less wall time in pricing**, **95.5% less wall time for the full solve**, and
+**95.4% less end-to-end command time** relative to its base, running completely in memory with
+no offline disk cache. Both runs constructed 13,989 seed columns from the same 400 requests.
+The base used its existing Zeta search and ordinary LP duals. The PR used lazy parent corridors,
+parallel worker reverse Dijkstra (also guiding seed A*), closest-first ordering and the
+0.001-point gain stop, eager arrival pruning, and minimum-norm LP duals. The comparison measures
+their combined effect.
+
+| Seed 1, 400 flights | Base `a94f1486` | PR `576a23e4` |
+|---|---:|---:|
+| Pricing wall time (s) | 1,593.16 | 34.92 |
+| Full solve wall time (s) | 1,729.21 | 76.99 |
+| Full command including startup, warm-up and external audit (s) | 1,734.38 | 79.70 |
+| Pricing rounds | 30 | 1 |
+| Stopping reason | `max_iterations` | `lp_gap` |
+| First-round pricing wall time (s) | 60.21 | 34.92 |
+| First-round expansions | 3,554,139 | 849,422 |
+| Expansions across rounds | 247,731,359 | 849,422 |
+| Pricing calls stopped by a search cap | 1,647 | 3 |
+| Flights served | 400 | 400 |
+| Final LP objective (higher is better) | 3,988,940.81 | 3,988,681.76 |
+| Certified maximization upper bound | 4,000,000.00 | 3,991,153.71 |
+| Final integer objective (higher is better) | 3,988,237.73 | 3,987,882.97 |
+| Final LP gap to the certified upper bound | 0.27725% | 0.06197% |
+| Integer gap to the same bound | 0.29492% | 0.08202% |
+
+Parent graph setup dropped to 0.11 s, and parallel worker initialization plus seeding took 27.43 s
+(`17.56 GiB` peak process-tree RSS, zero disk preparation). Guiding seed A* with reverse-Dijkstra
+distances preserved optimal physical seed lengths while choosing equal-length `hex12` shortest
+paths with lower initial contention, raising the Round-1 entering LP objective from
+3,987,547.11 to 3,987,979.74 (+432.63 points). Round 1 certified an upper bound of 3,991,153.71
+(`0.07959%` entering LP gap, below the `0.1%` target) in 34.92 s versus 60.21 s on the base
+(42.0% less first-round pricing time), and adding its 312 columns lifted the final LP objective
+to 3,988,681.76 (`0.06197%` final LP gap). The base returned a feasible integer objective 354.76
+points higher after 29 additional rounds (`1,729.21 s` vs `76.99 s`). All cap exits were at
+100,000 expansions, neither run exhausted all flight searches, and the PR round used the selected
+minimum-norm duals.
+
+Each configuration ran once in a fresh process on an Apple M1 Ultra with 12 pricing workers and
+12 Gurobi 13.0.2 threads. The base ran first. Native binaries were compiled before timing. Full
+solve time includes graph creation, seeding, all master and pricing rounds, final IP and the
+internal audit. Both arms used the same 12-direction graph, turn limit, nominal seeds, price
+snapping, 100,000-expansion and 250,000-label limits, and 0.1% maximization LP-gap target. All
+400 selected intents were accepted in both runs, with zero collisions and capacity violations.
+Timing uncertainty across repetitions and seeds is unmeasured.
+
+The demand generator at `40c25e9e` used the `density_faa_wing_zipline` scenario and 1,200
+seconds of demand. Regenerating seed 0 reproduced the original input byte for byte. Seed 1
+preserved the 182 terminals and changed all 400 selected requests. The full seed-1 input
+SHA-256 was `9fe03cd8f3b84ad7540b262d93762fb8a4841b235c8b0b924732021e44f7950b`.
+
+[Per-round measurements](../analysis/colgen/zeta_faa400_seed1_rounds.csv) include the entering
+LP objective, best upper bound, pricing time and work counts.
+
+### Matched 48-core SuperCloud solves across Seeds 0 and 1 (default Updates 1–3 vs opt-in `arrival_pruning=eager`)
+
+On exclusive 48-core SuperCloud `xeon-p8` nodes (`44` pricing workers, `32` Gurobi threads,
+`100,000` expansions, `250,000` labels, `turn_below_90=True`, `price_snap=True`, `0.1%`
+maximization LP-gap target, `max_iterations=30`), the default Updates 1–3 configuration
+(`ClosestFirstQueue` 0.001 band, `zeta_pricing_gain_stop=0.001`, `min_norm_duals=True`,
+`hub_distance=True`, `arrival_pruning="off"`) converged both Seed 0 and Seed 1 in **1 round**
+(`400/400` served, zero collisions or capacity violations):
+
+| Seed | Arm | Run ID | Rounds (Stop) | Pricing (s) | Full Solve (s) | Graph / Seed (s) | Expansions | Caps | Final LP `J` | Certified UB | Final IP `J` | LP Gap |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **0** | Base `8f98a6b5` | `20261209T205958Z-base-faa400-seed0-0e98b7` | 3 (`lp_gap`) | 213.88 | 320.00 | 11.59 / 41.57 | 13,994,692 | 68 | 3,988,973.98 | 3,991,537.44 | 3,987,926.49 | 0.06426% |
+| **0** | **Default (Updates 1–3, `off`)** | `20261209T205854Z-pr1to3-faa400-seed0-45f45a` | **1** (`lp_gap`) | **65.98** | **141.86** | **0.23** / 39.97 | **692,380** | **2** | 3,988,718.34 | 3,991,549.18 | 3,987,695.51 | 0.07097% |
+| **0** | Opt-in `arrival_pruning=eager` | `20261209T212758Z-pr1to4-faa400-seed0-bf3b49` | **1** (`lp_gap`) | **60.47** | **136.63** | **0.30** / 40.63 | **516,831** | **1** | 3,988,718.34 | 3,991,530.86 | 3,987,695.51 | 0.07051% |
+| **1** | Base `8f98a6b5` | `20261209T205958Z-base-faa400-seed1-21b0fc` | 30 (`max_iterations`) | 1,478.62 | 1,748.11 | 12.00 / 41.02 | 245,548,289 | 1,662 | 3,988,940.84 | 4,000,000.00 | 3,988,161.62 | 0.27725% |
+| **1** | **Default (Updates 1–3, `off`)** | `20261209T205854Z-pr1to3-faa400-seed1-15e46a` | **1** (`lp_gap`) | **65.95** | **134.94** | **0.23** / 39.15 | **904,787** | **5** | 3,988,680.97 | 3,991,199.77 | 3,987,882.97 | 0.06315% |
+| **1** | Opt-in `arrival_pruning=eager` | `20261209T212758Z-pr1to4-faa400-seed1-d80656` | **1** (`lp_gap`) | **77.03** | **145.44** | **0.30** / 40.06 | **806,384** | **4** | 3,988,680.97 | 3,991,153.57 | 3,987,882.97 | 0.06199% |
+
+Adding `arrival_pruning=eager` cut expansions (`-25.4%` on Seed 0, `-10.9%` on Seed 1) and cleared
+one additional search cap per seed with identical final integer objectives, while trading off
+destination-landing table setup against saved expansions on the slowest worker (`-5.5 s` on Seed 0,
+`+11.1 s` on Seed 1); it stays opt-in (`arrival_pruning="off"`).
 
 ## Comparing fleet policies
 

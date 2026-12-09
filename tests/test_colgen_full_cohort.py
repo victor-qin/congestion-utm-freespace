@@ -218,5 +218,6 @@ def test_preparation_warmup_and_solve_have_separate_boundaries(tmp_path, monkeyp
             warm_end = next(e["ns"] for e in trace if e["name"] == "warmup_end")
             assert warm_end <= solve_event["start_ns"]
             assert (solve_event["ns"] - solve_event["start_ns"]) / 1e9 == report["solve_s"] == 3
+            assert report["entry_to_audit_s"] == 21 + report["native_prepare_s"]
             if pricing == "dp":
                 assert report["history"] == [{"flights": 3}]

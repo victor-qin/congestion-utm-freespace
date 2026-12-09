@@ -18,7 +18,7 @@ from contextlib import ExitStack
 import math
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -36,7 +36,7 @@ from .network import (
     build_flight_graph,
     column_claims,
 )
-from .master import BackendLpResult, BackendTimeout, RestrictedMaster
+from .master import BackendDualSelection, BackendLpResult, BackendTimeout, RestrictedMaster
 from .master import gurobi_lp_method as _gurobi_lp_method
 from .master import gurobi_threads as _gurobi_threads
 from .params import ColGenParams
@@ -67,7 +67,113 @@ _EMPTIEST_AIRSPACE_DELTA = 1e-7
 def _dual_rule(params: ColGenParams) -> str | None:
     """The rule `master.select_duals` applies after every complete LP, or ``None``."""
     return ("min_price" if params.min_price_duals
-            else "min_norm" if params.min_norm_duals else None)
+            else "min_norm" if params.min_norm_duals is True else None)
+
+
+def _check_dual_rule_backend(dual_rule: str | None, backend_name: str) -> None:
+    """Reject dual-selection rules on backends without a secondary dual solver.
+
+    Parameters
+    ------------
+    - dual_rule (str | None): ``"min_price"``, ``"min_norm"``, or ``None``.
+    - backend_name (str): resolved backend name on the restricted master.
+
+    Return
+    --------
+    - output (None): returns cleanly when ``dual_rule`` is compatible with ``backend_name``.
+    """
+    if dual_rule is not None and backend_name != "gurobi":
+        raise ValueError(
+            f"{dual_rule}_duals needs the Gurobi backend, but this solve resolved to "
+            f"{backend_name!r}; set solver='gurobi' or turn {dual_rule}_duals off"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _PricingDuals:
+    """Pricing dual vector, dual objective, and selection diagnostics for one CG round.
+
+    Attributes
+    ------------
+    - row_duals (dict[RowKey, float]): capacity prices dispatched to pricing.
+    - flight_duals (dict[int, float]): per-flight ``pi_f`` duals matching ``row_duals``.
+    - dual_objective (float): ``b^T y`` of the duals dispatched to pricing.
+    - selection (str): ``"lp"``, the applied ``dual_rule``, or ``"fallback"``.
+    - status (str | None): backend status of the secondary solve, or ``"pricing_deadline"``.
+    - elapsed_s (float): monotonic wall seconds spent inside secondary dual selection.
+    - fell_back (bool): ``True`` when the secondary solve ran and declined to replace duals.
+
+    """
+
+    row_duals: dict[RowKey, float]
+    flight_duals: dict[int, float]
+    dual_objective: float
+    selection: str
+    status: str | None = None
+    elapsed_s: float = 0.0
+    fell_back: bool = False
+
+
+def _select_pricing_duals(
+    master: RestrictedMaster,
+    dual_rule: str | None,
+    lp_objective: float,
+    row_duals: dict[RowKey, float],
+    pricing_deadline: float,
+    *,
+    run_select: Callable[[str], BackendDualSelection] | None = None,
+    log_fallback: bool = False,
+) -> _PricingDuals:
+    """Select the dual vector and matching ``b^T y`` objective for one pricing round.
+
+    Parameters
+    ------------
+    - master (RestrictedMaster): master holding the just-solved LP and secondary solver.
+    - dual_rule (str | None): ``"min_price"``, ``"min_norm"``, or ``None``.
+    - lp_objective (float): objective of the clean ordinary LP just solved.
+    - row_duals (dict[RowKey, float]): ordinary LP capacity prices from ``solve_lp``.
+    - pricing_deadline (float): ``time.monotonic()`` cutoff for pricing and dual selection.
+    - run_select (Callable[[str], BackendDualSelection] | None): optional wrapper around
+      ``master.select_duals`` (used by ``ColGenSolver`` to record ``stage_s["select_duals"]``).
+    - log_fallback (bool): whether to emit an info log line when selection falls back.
+
+    Return
+    --------
+    - output (_PricingDuals): duals, dual objective, and round diagnostics for pricing.
+    """
+    flight_duals = master.flight_duals
+    if dual_rule is None:
+        return _PricingDuals(row_duals, flight_duals, lp_objective, "lp")
+    remaining_s = pricing_deadline - time.monotonic()
+    if remaining_s <= 0.0:
+        return _PricingDuals(
+            row_duals, flight_duals, lp_objective, "lp", status="pricing_deadline",
+        )
+    master.backend.time_limit_s = remaining_s
+    selector = master.select_duals if run_select is None else run_select
+    selection_started = time.monotonic()
+    selection = selector(dual_rule)
+    elapsed_s = time.monotonic() - selection_started
+    if selection.row_duals is None:
+        if log_fallback:
+            log.info("  %s duals: %s, pricing on the LP's duals", dual_rule, selection.status)
+        return _PricingDuals(
+            row_duals,
+            flight_duals,
+            lp_objective,
+            "fallback",
+            status=selection.status,
+            elapsed_s=elapsed_s,
+            fell_back=True,
+        )
+    return _PricingDuals(
+        dict(selection.row_duals),
+        master.flight_duals,
+        selection.dual_objective,
+        dual_rule,
+        status=selection.status,
+        elapsed_s=elapsed_s,
+    )
 
 
 def _pricing_selection_stats(params: ColGenParams) -> dict[str, Any]:
@@ -1359,11 +1465,7 @@ class ColGenSolver:
             fixed_loads=committed_loads,
         )
         dual_rule = _dual_rule(params)
-        if dual_rule is not None and _backend_name(master) != "gurobi":
-            raise ValueError(
-                f"{dual_rule}_duals needs the Gurobi backend, but this solve resolved to "
-                f"{_backend_name(master)!r}; set solver='gurobi' or turn {dual_rule}_duals off"
-            )
+        _check_dual_rule_backend(dual_rule, _backend_name(master))
         time_to_master_s = time.monotonic() - started
         seedless_flights: set[int] = set(graph_infeasible)
         seeds: dict[int, Column] = {}
@@ -1698,20 +1800,19 @@ class ColGenSolver:
                 columns_at_lp = len(master.columns)
                 # `dual_objective` is b^T y of the duals pricing uses, which is what the
                 # Lagrangian bound below must add the reduced costs to.
-                dual_selection, dual_objective = "lp", last_lp_objective
-                dual_selection_status = None
-                if dual_rule is not None:
-                    master.backend.time_limit_s = max(1e-6, pricing_deadline - time.monotonic())
-                    selection = _timed("select_duals", master.select_duals, dual_rule)
-                    dual_selection_status = selection.status
-                    if selection.row_duals is None:
-                        dual_selection = "fallback"
-                        dual_selection_fallbacks += 1
-                        log.info("  %s duals: %s, pricing on the LP's duals",
-                                 dual_rule, selection.status)
-                    else:
-                        dual_selection, dual_objective = dual_rule, selection.dual_objective
-                        capacity_duals = dict(master.last_row_duals)
+                chosen_duals = _select_pricing_duals(
+                    master,
+                    dual_rule,
+                    last_lp_objective,
+                    capacity_duals,
+                    pricing_deadline,
+                    run_select=lambda rule: _timed("select_duals", master.select_duals, rule),
+                    log_fallback=True,
+                )
+                capacity_duals = chosen_duals.row_duals
+                dual_selection, dual_objective = chosen_duals.selection, chosen_duals.dual_objective
+                dual_selection_status = chosen_duals.status
+                dual_selection_fallbacks += int(chosen_duals.fell_back)
                 # Pricing may see nudged prices; `capacity_duals` stays the selected duals
                 # for the round record, and `dual_objective` follows the prices priced on.
                 # Built here, before the greedy stage adds columns `last_x` does not index.

@@ -240,6 +240,9 @@ def test_solver_params_validate_phase2_controls():
         ColGenParams(lp_gap=1.0)
     with pytest.raises(ValueError, match="epsilon"):
         ColGenParams(epsilon=0.5)
+    for invalid_stop in (-1e-3, math.nan, math.inf):
+        with pytest.raises(ValueError, match="zeta_pricing_gain_stop"):
+            ColGenParams(zeta_pricing_gain_stop=invalid_stop)
 
 
 def test_seed_and_zero_dual_pricing_match_exact_delay_contract():

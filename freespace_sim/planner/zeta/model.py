@@ -100,12 +100,15 @@ class SearchSettings:
     - target_cost (float | None): optional cost threshold; None seeks the best route.
     - improvement_guard (Callable | None): optional extra numerical check on physical
       and reservation costs before an early return, supplied by an optimizer adapter.
+    - gain_stop (float): optional early-return threshold on the full-price gain upper
+      bound, in objective points. Zero disables this incomplete pricing exit.
     """
 
     model: CostModel = CostModel()
     epsilon: float = 1e-6
     target_cost: float | None = None
     improvement_guard: Callable[[float, float], bool] | None = field(default=None, compare=False)
+    gain_stop: float = 0.0
 
     def __post_init__(self) -> None:
         """Reject invalid numerical stopping controls before entering native code."""
@@ -116,6 +119,8 @@ class SearchSettings:
             raise ValueError("epsilon must be finite and positive")
         if self.target_cost is not None and not math.isfinite(self.target_cost):
             raise ValueError("target_cost must be finite or None")
+        if not math.isfinite(self.gain_stop) or self.gain_stop < 0.0:
+            raise ValueError("gain_stop must be finite and nonnegative")
 
     def accepts(self, physical_cost: float, reservation_cost: float) -> bool:
         """Apply an adapter's optional extra check without changing route ranking."""

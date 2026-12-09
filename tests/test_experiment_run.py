@@ -198,6 +198,10 @@ def test_colgen_flags_reach_the_planner_params():
         _args("colgen_test", "--planner", "colgen", "--colgen-min-norm-duals"), "colgen"
     )
     assert (norm.min_norm_duals, norm.min_price_duals) == (True, False)
+    norm_off = colgen_params_from_args(
+        _args("colgen_test", "--planner", "colgen", "--no-colgen-min-norm-duals"), "colgen"
+    )
+    assert norm_off.min_norm_duals is False
     off = colgen_params_from_args(
         _args("colgen_test", "--planner", "colgen", "--no-colgen-emptiest-airspace"), "colgen"
     )
@@ -227,7 +231,8 @@ def test_unset_colgen_flags_leave_the_defaults_alone():
     assert defaults.n_pricing_workers == 0
     assert defaults.pricing_work_stealing is False
     assert defaults.min_price_duals is False
-    assert defaults.min_norm_duals is False
+    # Unset stays off for DP (`_dual_rule(defaults) is None`) and on for Zeta with Gurobi.
+    assert defaults.min_norm_duals is None
     # Unset follows the pricing device: on for the CPU default.
     assert defaults.emptiest_airspace_tiebreak is None
     assert defaults.effective_emptiest_airspace_tiebreak is True

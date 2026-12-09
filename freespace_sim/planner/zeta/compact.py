@@ -10,8 +10,6 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
 from collections.abc import Mapping, Sequence
-import heapq
-import itertools
 import math
 import time
 from typing import AbstractSet, TYPE_CHECKING
@@ -36,6 +34,7 @@ from .kernel import (
     prepare_timed_edge, prepare_windowed_edge, write_label,
 )
 from .timing import edge_end_times
+from .priority import ClosestFirstQueue, PruningQueue
 from .forward import ForwardFrontier, ForwardLimit, ForwardTopology
 
 
@@ -207,6 +206,7 @@ def search_compact(
     exact_claim_prices: dict[frozenset[RowKey], float] = {}
     pricing_margin: float = (settings.target_cost or 0.0)
     improvement_tolerance: float = settings.epsilon
+    gain_stop: float = settings.gain_stop
     early_return: bool = graph.options.early_return and settings.target_cost is not None
     # Prefixes at or above ``limit`` are discarded: the incumbent, or also the pricing target
     # under target_cutoff. Withheld negative prices can lower a route by at most their total,
@@ -235,8 +235,7 @@ def search_compact(
     frontier = topology = None
     active_floor = global_floor
     topology_setup_s = incumbent_setup_s = 0.0
-    heap: list[tuple[float, int, int, int, int]] = []
-    serial = itertools.count()
+    queue = ClosestFirstQueue()
     compiled_search = graph.options.compiled_search
     labels: _Labels = _Labels(compiled_search, _native_loop)
     # The native loader appends this class to the same module as the search loop.
@@ -283,6 +282,9 @@ def search_compact(
     row_ends = np.asarray([(row.step + 1) * cfg.dt_s for row in table.rows])
     expired_rows = 0
     completion_bounds = None
+    prune_only = False
+    activate_at = (graph.options.arrival_pruning_after
+                   if graph.options.arrival_pruning == "lazy" else -1)
     lattice_bound = None
     bound_build_s = 0.0
     bound_lookups = bound_pruned = 0
@@ -434,8 +436,11 @@ def search_compact(
                 expired_rows += int(np.count_nonzero(expired))
                 retired += history.charge(paid[expired].tolist())
                 paid = paid[~expired]
+        ordering_floor = floor
         if completion_bounds is not None:
             bound_lookups += 1
+            if prune_only and parent >= 0:
+                floor = max(floor, labels.floors[parent])
             floor = max(floor, completion_bounds.floor_ids(
                 cells[node], contexts[context][3], stamp, length, positive,
                 contexts[context][4], negative, contexts[context][5], paid, terminal,
@@ -470,6 +475,10 @@ def search_compact(
                                               length_key=length_key,
                                               lengths=(length, canonical_length) if merge_shorter else None,
                                               paid_id=paid_id)
+                for discarded in history.recently_dead:
+                    queue.discard(discarded)
+                    scans.pop(discarded, None)
+                history.recently_dead.clear()
                 if not accepted:
                     return
         if paid_id is None:
@@ -486,7 +495,8 @@ def search_compact(
         if forward_dp:
             frontier.add(node, label, floor)
         else:
-            heapq.heappush(heap, (floor, next(serial), 0, label, 0))
+            queue.push(ordering_floor if prune_only else floor,
+                       graph.goal_distance(cells[node], contexts[context][3]), label, (0, label, 0))
         generated += 1
         node_marks[node] = 1
         state_marks[state_node] = 1
@@ -554,15 +564,18 @@ def search_compact(
                     target_arrays[key] = (np.array([entry[2] for entry in entries]),
                                           np.array([entry[3] for entry in entries]))
                 ground, fold = contexts[context][4:6]
+                parent_floor = -math.inf if prune_only else labels.floors[label]
                 indices, floors = build_successor_scan(
-                    *target_arrays[key], length, positive, labels.floors[label], ground,
+                    *target_arrays[key], length, positive, parent_floor, ground,
                     math.nan if fold is None else fold, graph.reference, model.air_weight,
                     cfg.nominal_speed_mps, negative, tol, graph.max_length, limit, price_error,
                 )
                 scans[label] = entries, indices, floors
             _entries, _indices, floors = scans[label]
             if start < len(floors) and floors[start] < limit:
-                heapq.heappush(heap, (float(floors[start]), next(serial), 1, label, start))
+                target = cells[_entries[_indices[start]][1]]
+                queue.push(float(floors[start]), graph.goal_distance(target, contexts[context][3]),
+                           label, (1, label, start))
             else:
                 del scans[label]
             return
@@ -572,7 +585,9 @@ def search_compact(
                 _order, _target, distance, remaining = entry
                 lower = length + distance
                 if lower + remaining <= graph.max_length + 1e-7:
-                    floor = max(labels.floors[label], bound(context, lower, remaining, positive))
+                    floor = bound(context, lower, remaining, positive)
+                    if not prune_only:
+                        floor = max(labels.floors[label], floor)
                     if floor < limit:
                         candidates.append((floor, entry))
             # Sort actual floating bounds rather than algebraically equivalent geometric sums.
@@ -581,7 +596,8 @@ def search_compact(
         for index in range(start, len(entries)):
             floor, _entry = entries[index]
             if floor < limit:
-                heapq.heappush(heap, (floor, next(serial), 1, label, index))
+                queue.push(floor, graph.goal_distance(cells[_entry[1]], contexts[context][3]),
+                           label, (1, label, index))
                 return
         del scans[label]
 
@@ -597,8 +613,8 @@ def search_compact(
             geometry[key] = None if parts is None else (
                 np.array([part.duration for part in parts]),
                 np.array([part.length for part in parts]),
-                tuple((get_footprint(part.shape, cfg) if graph.options.leg_cache
-                       else volume_spatial_cells(part.shape, cfg)) for part in parts),
+                tuple(get_footprint(part.shape, cfg) if graph.options.leg_cache
+                      else volume_spatial_cells(part.shape, cfg) for part in parts),
             )
         static = geometry[key]
         if static is None:
@@ -706,7 +722,9 @@ def search_compact(
             if child_length + remaining > graph.max_length + 1e-7:
                 continue
             child_positive = positive + added
-            floor = max(labels.floors[label], bound(context, child_length, remaining, child_positive))
+            floor = bound(context, child_length, remaining, child_positive)
+            if not prune_only:
+                floor = max(labels.floors[label], floor)
             if floor >= limit:
                 continue
             sequence_key = sequence, node, target, first, terminal
@@ -729,6 +747,19 @@ def search_compact(
                     labels.retired[label],
                     # A sink has no continuation, so every heading is future-equivalent.
                     0 if turns is None or terminal else turns.heading(cells[node], cells[target]))
+
+    def prepare_completion() -> None:
+        """Prepare and bind the selected proof once, preserving pending distance-ordered work."""
+        nonlocal completion_bounds, bound_build_s, prune_only, queue
+        from .completion import CompletionBounds
+        prepared = CompletionBounds.build(graph, prices, model, deadline)
+        bound_build_s += prepared.build_s
+        if prepared.components:
+            prepared.bind(table.rows)
+            completion_bounds = prepared
+            if graph.options.arrival_pruning != "off":
+                prune_only = True
+                queue = PruningQueue.from_pending(queue, labels.floors)
 
     try:
         setup_started = time.perf_counter()
@@ -753,20 +784,14 @@ def search_compact(
             topology_setup_s = time.perf_counter() - setup_started
             assert topology.cells == cells
             frontier = ForwardFrontier(topology)
-        if graph.options.lattice_distance_bound:
+        if graph.options.lattice_distance_bound or graph.options.hub_distance:
             from .lattice_bound import LatticeDistanceBound
             bound_started = time.perf_counter()
             lattice_bound = LatticeDistanceBound.build(graph, model, prices, history_guard,
                                                        deadline=deadline)
             bound_build_s += time.perf_counter() - bound_started
-        if graph.options.completion_bounds:
-            from .completion import CompletionBounds
-            completion_bounds = CompletionBounds.build(graph, prices, model, deadline)
-            bound_build_s += completion_bounds.build_s
-            if not completion_bounds.components:
-                completion_bounds = None
-            else:
-                completion_bounds.bind(table.rows)
+        if graph.options.requested_bounds and activate_at < 0:
+            prepare_completion()
         for dep in range(fg.base_step, fg.latest_departure_step + 1):
             if deadline is not None and time.perf_counter() >= deadline:
                 return finish(False, "deadline", global_floor)
@@ -783,11 +808,13 @@ def search_compact(
                 for di, goal in graph.destinations:
                     if topology is not None and not topology.reaches(cell_ids[goal])[cell_ids[start]]:
                         continue
+                    remaining = (math.dist(graph.point(start), graph.point(goal))
+                                 if lattice_bound is None else lattice_bound.remaining(start, goal))
+                    if remaining > graph.max_length + 1e-7:
+                        continue
                     context = len(contexts)
                     contexts.append((dep, oi, di, goal, ground, graph.fold_length(oi, di)))
                     stamp = (dep + fg.takeoff_steps[0] + lane_steps) * cfg.dt_s
-                    remaining = (math.dist(graph.point(start), graph.point(goal))
-                                 if lattice_bound is None else lattice_bound.remaining(start, goal))
                     floor = bound(context, 0.0, remaining, positive)
                     if floor < limit:
                         enqueue(cell_ids[start], -1, context, paid, 0, False, True,
@@ -795,13 +822,8 @@ def search_compact(
                         if graph.options.max_labels is not None and generated >= graph.options.max_labels:
                             return finish(False, "search_cap", global_floor)
 
-        while heap or (frontier is not None and frontier.peek() is not None):
-            while heap and history is not None and heap[0][3] in history.dead:
-                _floor, _serial, _kind, dead_label, _index = heapq.heappop(heap)
-                scans.pop(dead_label, None)
-            if not heap and not forward_dp:
-                break
-            floor = frontier.floor if forward_dp else heap[0][0]
+        while queue or (frontier is not None and frontier.peek() is not None):
+            floor = frontier.floor if forward_dp else queue.floor()
             if floor >= best - tol:
                 return finish(True, "optimal", min(best, floor))
             if floor >= limit:
@@ -810,12 +832,16 @@ def search_compact(
             # All departure roots and deferred continuations are represented in this bound.
             uncertainty = 0.0 if history is None else history.merge_error_bound
             certified_upper = pricing_margin - snapped_lower_bound(min(best, floor), snap)
+            if snap is not None:
+                certified_upper = max(certified_upper, pricing_margin - reported_cost)
             if uncertainty > 0.0:
                 certified_upper = math.nextafter(certified_upper + uncertainty, math.inf)
             if early_return and certified_upper <= improvement_tolerance:
                 return finish(True, "no_improvement", floor)
             if early_candidate_ready:
                 return finish(False, "improving_column", floor)
+            if early_return and certified_upper < gain_stop:
+                return finish(False, "gain_bound", floor)
             if deadline is not None and time.perf_counter() >= deadline:
                 return finish(False, "deadline", floor)
             if ((graph.options.max_expansions is not None
@@ -823,6 +849,11 @@ def search_compact(
                     or (graph.options.max_labels is not None
                         and generated >= graph.options.max_labels)):
                 return finish(False, "search_cap", floor)
+            if activate_at >= 0 and expanded >= activate_at:
+                activate_at = -1
+                prepare_completion()
+                # Check the same live frontier and the original deadline after setup.
+                continue
             if forward_dp:
                 label_floor, label = frontier.pop()
                 active_floor = label_floor
@@ -830,7 +861,11 @@ def search_compact(
                     continue
                 kind = index = 0
             else:
-                _floor, _serial, kind, label, index = heapq.heappop(heap)
+                kind, label, index = queue.pop(floor, limit)
+                if prune_only and labels.floors[label] >= limit:
+                    if kind:
+                        scans.pop(label, None)
+                    continue
             if kind:
                 successor_pops += 1
                 entry = (scans[label][0][scans[label][1][index]] if compiled_search

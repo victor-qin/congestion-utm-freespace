@@ -97,6 +97,7 @@ def build_seed_columns(
         raise ValueError("deadline must be finite")
     if deadline is not None and time.perf_counter() >= deadline:
         return ZetaSeedResult((), None, False, "deadline")
+    graph.prepare(deadline)
     candidates = list(supplied)
     supplied_count = len(candidates)
     supplied_graph = graph

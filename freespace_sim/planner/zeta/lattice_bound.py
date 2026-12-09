@@ -53,6 +53,32 @@ def lattice_distance_lower(q: int, r: int, pitch: float) -> float:
     return max(0.0, math.nextafter(pitch * total, -math.inf))
 
 
+def lattice_bound_supported(graph: ZetaGraph) -> bool:
+    """
+    Return whether the graph's step set and pitch admit the guarded lattice and hub metrics.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): candidate flight graph with resolved pitch and translation offsets.
+
+    Return
+    --------
+    - supported (bool): True when every offset belongs to the proved twelve-direction metric.
+    """
+    options = graph.options
+    if not math.isfinite(graph.pitch) or graph.pitch <= 0.0:
+        return False
+    supported = options.connection_mode == "hex12" or (
+        options.connection_mode == "full"
+        and options.connection_radius_m <= 2.0 * graph.pitch + 1e-8
+    )
+    return bool(
+        supported
+        and graph._offsets
+        and all(q * q + q * r + r * r in {1, 3, 4} for q, r in graph._offsets)
+    )
+
+
 class LatticeDistanceBound:
     """Cache ideal geometric distances and apply one whole-route arithmetic guard.
 
@@ -96,12 +122,7 @@ class LatticeDistanceBound:
         options = graph.options
         if deadline is not None and time.perf_counter() >= deadline:
             return None
-        supported = options.connection_mode == "hex12" or (
-            options.connection_mode == "full"
-            and options.connection_radius_m <= 2.0 * graph.pitch + 1e-8
-        )
-        if (not supported or not graph._offsets
-                or any(q*q + q*r + r*r not in {1, 3, 4} for q, r in graph._offsets)):
+        if not lattice_bound_supported(graph):
             return None
         guard = history_guard or HistoryGuard(graph, model, prices)
         if not math.isfinite(guard.length_error) or model.air_weight <= 0.0:
@@ -129,6 +150,9 @@ class LatticeDistanceBound:
         )
         if not math.isfinite(correction):
             return None
+        if options.hub_distance:
+            from .hub_distance import HubDistanceBound
+            return HubDistanceBound(graph, correction, deadline)
         return cls(graph, correction)
 
     def remaining(self, source: Cell, goal: Cell) -> float:

@@ -63,8 +63,9 @@ def _arrival_floor_kernel(
 ) -> float:
     """Non-terminal ArrivalBound.floor over packed table-id arrays.
 
-    Every operation and its directed rounding match ArrivalBound.floor exactly; the parity
-    test compares both bit for bit. No fast-math: each step rounds once, then moves outward.
+    Evaluated bins use the same directed rounding as ArrivalBound.floor. A later bin
+    needs a strictly lower charge to improve the joint minimum. The parity tests
+    compare against the full scan bit for bit.
 
     Parameters
     ------------
@@ -104,18 +105,39 @@ def _arrival_floor_kernel(
     stop = min(totals.shape[0], _bin_index_kernel(latest, delta) - first_bin + 1)
     if first >= stop:
         return -np.inf
-    units = totals[first:stop].copy()
+    units = totals[first:stop]
+    copied = False
+    # With built totals and unique paid IDs, subtracting a subset of the row
+    # contributions cannot produce a negative bin. A non-increasing ID sequence
+    # might repeat an ID, so preserve the full record-low scan in that case.
+    stop_at_zero = True
+    previous_id = -1
     for index in range(paid.shape[0]):
         row = paid[index]
+        if row <= previous_id:
+            stop_at_zero = False
+        previous_id = row
         weight = row_weight[row]
         if weight != 0:
             begin = max(first, row_begin[row])
             end = min(stop, row_end[row])
+            if begin >= end:
+                continue
+            if not copied:
+                units = units.copy()
+                copied = True
             for position in range(begin, end):
                 units[position - first] -= weight
     joint = np.inf
+    lowest_units = units[0]
     for position in range(stop - first):
-        charge = float(units[position]) * quantum
+        current_units = units[position]
+        # Reachable time and its guarded air cost are nondecreasing with bin
+        # index. A later bin can only improve the joint minimum at a lower charge.
+        if position > 0 and current_units >= lowest_units:
+            continue
+        lowest_units = current_units
+        charge = float(current_units) * quantum
         if couple:
             arrival = max(starts[first + position], earliest)
             elapsed = np.nextafter(arrival - stamp, -np.inf)
@@ -131,6 +153,8 @@ def _arrival_floor_kernel(
         else:
             value = charge
         joint = min(joint, value)
+        if stop_at_zero and current_units == 0:
+            break
     prefix = np.nextafter(np.nextafter(np.nextafter(positive_paid - positive_error, -np.inf)
                                        + negative, -np.inf) - negative_error, -np.inf)
     cost_ceiling = np.nextafter(ground + air_ceiling, np.inf)
@@ -236,8 +260,10 @@ def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeome
     part_limit = edge_limit * max(len(edge.lengths) for edge in edges)
     budget = graph.max_length + 1e-7
     length_error = _up(part_limit * math.ulp(budget))
-    ratios = [sum(map(Fraction, edge.durations)) / sum(map(Fraction, edge.lengths))
-              for edge in edges]
+    # Multiplicity does not affect extrema of the exact ratios.
+    timings = {(edge.durations, edge.lengths) for edge in edges}
+    ratios = [sum(map(Fraction, durations)) / sum(map(Fraction, lengths))
+              for durations, lengths in timings]
     fraction = graph.options.speed_fraction if graph.options.arrival_snap_s > 0.0 else 0.0
     slow = 1.0 - fraction
     minimum_ratio = _fraction_down(min(ratios) / Fraction(1.0 + fraction))
@@ -475,9 +501,8 @@ class ArrivalBound:
     ) -> float:
         """Lower-bound every canonical completion, discounting rows already paid once.
 
-        _arrival_floor_kernel mirrors the non-terminal branch operation for operation, so
-        an edit here must be made there too; the parity asserts in
-        tests/test_zeta_search.py (_check_anyangle_completion_bounds) compare both bit for bit.
+        The compact kernel skips bins dominated by earlier charges. Its directed rounding
+        must agree with this full scan. Tests compare the two floors bit for bit.
 
         Parameters
         ------------

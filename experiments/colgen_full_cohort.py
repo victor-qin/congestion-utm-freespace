@@ -88,7 +88,7 @@ for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
 # native index, with no fixed work caps; the memory-derived label cap still applies.
 ZETA_DEFAULTS: dict[str, Any] = dict(
     connection_mode="hex12", forward_cruise=False, traversal="best_first",
-    lattice_distance_bound=True, max_expansions=None, max_labels=None,
+    lattice_distance_bound=True, hub_distance=True, max_expansions=None, max_labels=None,
     lazy_successors=True, expire_history=True, history_dominance=True,
     strong_history_dominance=True, history_group_skips=True,
     merge_equivalent_histories=True, merge_shorter_histories=True,
@@ -275,6 +275,8 @@ def load_input(raw_bytes: bytes, count: int | None) -> tuple[Any, list[Any], tup
     config = dict(data["config"])
     for name in ("flight_levels_m", "region_center_latlon", "region_size_m"):
         config[name] = tuple(config[name])
+    if config.get("max_detour_factor") == "inf":
+        config["max_detour_factor"] = math.inf  # json_safe's spelling of unlimited detour.
     cfg = SimConfig(**config)
     known = {field.name for field in fields(FlightRequest)}
     requests = []
@@ -484,6 +486,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     --------
     - output (None): writes a preparation, solve or import-study report.
     """
+    entry_started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--input", type=Path, required=True)
@@ -628,6 +631,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         setup = {"stopped_after": args.stop_after, "pricing": args.pricing, "flights": len(requests),
                  "input_sha256": hashlib.sha256(input_bytes).hexdigest(), "params": asdict(params),
                  "zeta_options": asdict(options) if options is not None else None,
+                 "entry_to_setup_end_s": time.monotonic() - entry_started,
                  "input_s": input_s, "native_prepare_s": native_prepare_s, "native_artifact": artifact,
                  "warmup_s": warmup_s, "solve_s": None}
         write_new(args.out, (json.dumps(json_safe(setup), indent=2) + "\n").encode())
@@ -658,6 +662,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
              "all_intents_accepted": all(intent.accepted for intent in intents.values()),
              "audit_s": time.monotonic() - audit_started}
     _mark("external_audit_end")
+    entry_to_audit_s = time.monotonic() - entry_started
     stats = dict(result.stats)
     history = stats.pop("history", []) if args.pricing == "zeta" else list(dp_rounds)
     # DP rounds always carry their LP gap; a Zeta solver applies lp_gap only if its rounds do.
@@ -672,6 +677,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         "zeta_option_overrides": zeta_overrides if options is not None else None,
         "options_file": options_record,
         "memory_sizing": sizing,
+        "entry_to_audit_s": entry_to_audit_s,
         "input_s": input_s, "native_prepare_s": native_prepare_s, "warmup_s": warmup_s, "solve_s": solve_s,
         "termination_reason": stats.get("termination_reason"),
         "peak_rss_bytes": peak_rss_bytes(), "audit": audit,

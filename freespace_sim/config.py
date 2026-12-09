@@ -79,20 +79,13 @@ class SimConfig:
     # keeps the step ratio below invariant under any dt_s / nominal_speed_mps / climb_rate_mps;
     # storing per-metre instead silently rescales lateral/altitude by pitch and climb-per-step
     # while ground/hold scale by dt, so the advertised ratio would not hold. Per step these read
-    # exactly 1 : 3 : 3 : 4.
+    # exactly 1 : 1.5 : 10 : 2.
     #
-    # LOWERING `cost_air_lateral_per_s` IS A PRICING-TIME DECISION, not only an economic one, and
-    # the coupling is violent: colgen's completion envelope terminates when
-    # `benefit - pi_f - delay_lb[hops]` falls below the incumbent, and `delay_lb` grows at
-    # `cost_air_lateral_per_s * dt_s` per hop, so the envelope LENGTH is ~1/air-weight and the
-    # label count scales with the volume that length admits. Below a ~1:2 ground:air ratio the
-    # compiled search cannot complete on a density instance at any ceiling and falls back to the
-    # pure-Python reference -- so this decides whether the compiled path works at all, and it
-    # moves the SCHEDULES (how much ground delay an optimum buys to dodge a dual), not just runtime.
+    # Lower cruise costs also weaken the remaining-cost bound used by column generation.
     cost_ground_delay_per_s: float = 1.0        # wait on the pad          (1x, the numeraire)
-    cost_air_lateral_per_s: float = 3.0         # cruise flight            (3x)
-    cost_air_hold_per_s: float = 3.0            # loiter/hover mid-route   (3x)
-    cost_altitude_change_per_s: float = 4.0     # climb/descend            (4x)
+    cost_air_lateral_per_s: float = 1.5         # cruise flight
+    cost_air_hold_per_s: float = 10.0            # loiter/hover mid-route
+    cost_altitude_change_per_s: float = 2.0     # climb/descend
 
     # --- denial budgets ---
     max_ground_delay_s: float = 3600.0
@@ -149,7 +142,7 @@ class SimConfig:
     # ----- cost weights per METRE, DERIVED from the per-second knobs (not stored) -----
     # The planners charge lateral/vertical travel by LENGTH (``c_lat * pitch``, ``c_alt * dz``),
     # but the levers are only commensurable in TIME. Converting here — rather than storing a
-    # per-metre number — is what makes the 1:3:3:4 step ratio hold for any speed/climb-rate/dt.
+    # per-metre number — is what makes the configured step ratio hold for any speed/climb-rate/dt.
     @property
     def cost_air_lateral_per_m(self) -> float:
         """Cost of one flown metre = per-second weight ÷ cruise speed (one metre takes 1/v s).

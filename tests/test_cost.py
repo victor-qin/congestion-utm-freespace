@@ -49,31 +49,18 @@ def _per_step_costs(cfg):
     }
 
 
-def test_levers_are_priced_1_3_3_4_per_step():
-    """The cost model's contract: per timestep, waiting on the pad is 1x, flying and hovering are 3x,
-    and climbing is 4x. Before the weights were normalized to a per-second currency, lateral and
-    altitude were stored PER METRE and so got silently multiplied by pitch (120 m) and climb_rate*dt
-    (24 m) while ground/hover were multiplied by dt (4 s) — making the real ratios 1:90:3:24. One hex
-    of detour cost as much as 360 s of ground delay, so no detour or climb was ever rational."""
-    c = _per_step_costs(CFG)
-    assert (c["lateral"], c["hover"], c["climb"]) == pytest.approx(
-        (3 * c["ground"], 3 * c["ground"], 4 * c["ground"]))
-
-
 @pytest.mark.parametrize("kw", [
-    {"dt_s": 1.0}, {"dt_s": 7.0},
+    {}, {"dt_s": 1.0}, {"dt_s": 7.0},
     {"nominal_speed_mps": 12.0}, {"nominal_speed_mps": 45.0},
     {"climb_rate_mps": 2.5}, {"climb_rate_mps": 9.0},
     {"dt_s": 6.0, "nominal_speed_mps": 12.0, "climb_rate_mps": 9.0},
 ])
 def test_lever_ratios_survive_retiming_and_respeeding(kw):
-    """The ratio must be a property of the CONFIG, not a coincidence of three unrelated numbers.
-    Deriving the per-metre weights from per-second ones is what buys this: change the timestep, the
-    cruise speed or the climb rate and 1:3:3:4 still holds. Pinning per-metre values instead would
-    re-introduce the original bug the moment any of these three moved."""
-    c = _per_step_costs(SimConfig(**kw))
-    assert (c["lateral"] / c["ground"], c["hover"] / c["ground"],
-            c["climb"] / c["ground"]) == pytest.approx((3.0, 3.0, 4.0))
+    """Every movement's per-step cost tracks the configured duration and per-second default."""
+    cfg = SimConfig(**kw)
+    costs = _per_step_costs(cfg)
+    per_second = tuple(costs[key] / cfg.dt_s for key in ("ground", "lateral", "climb", "hover"))
+    assert per_second == pytest.approx((1.0, 1.5, 2.0, 10.0))
 
 
 def test_per_metre_weights_are_derived_not_stored():

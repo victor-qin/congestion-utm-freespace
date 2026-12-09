@@ -644,14 +644,11 @@ class ZetaGraph:
         --------
         - path (tuple[Cell, ...] | None): feasible static shortest cell sequence, if found.
         """
-        path = self._static_shortest(
-            start, goal, deadline, headings=False, distance_bound=distance_bound
-        )
+        extra = {} if distance_bound is None else {"distance_bound": distance_bound}
+        path = self._static_shortest(start, goal, deadline, headings=False, **extra)
         if self.turns is None or path is None or path_turns_valid(path):
             return path
-        return self._static_shortest(
-            start, goal, deadline, headings=True, distance_bound=distance_bound
-        )
+        return self._static_shortest(start, goal, deadline, headings=True, **extra)
 
     def _static_shortest(
         self,

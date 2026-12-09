@@ -2,6 +2,15 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
+- 2026-12-09T19:10Z [CODE/TOOL] `price_floor(cost, ...)` returns `-math.inf` whenever `cost` is
+  non-finite, which is the conservative fallback for numerical overflow. Any remaining-distance
+  bound that returns `math.inf` on unreachable waypoints (such as `HubDistanceBound.remaining`)
+  must therefore be filtered by `length + remaining <= max_length + 1e-7` at every caller—including
+  root creation before calling `bound(...)`—or unreachable roots are enqueued with `floor = -inf`
+  and spoil incomplete-search frontier bounds. Files:
+  `freespace_sim/planner/zeta/{hub_distance,price_floor,compact,search}.py`,
+  `tests/test_zeta_search.py`.
+
 - 2026-12-08T01:54Z [TOOL] Historical scenario `wall_seconds` includes startup and verification.
   Averaging it into `search_s` would make comparisons depend on the mix of old and new runs.
   Count only measured search intervals. Batch DP/Zeta pricing workers start inside the solve,

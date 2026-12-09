@@ -2481,10 +2481,11 @@ def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
     terminal = Terminal("hub", radius=80.0)
     request = replace(fg_hub.request, dest_terminal=terminal)
     flight = build_flight_graph(request, cfg, [(request.dest, terminal)], params_hub)
+    hub_rows = network_mod.RowIndex({terminal.id: terminal.capacity})
     hub_graph = ZetaGraph(
         replace(flight, dest_lanes=flight.dest_lanes[::-1]),
         cfg,
-        network_mod.RowIndex({terminal.id: terminal.capacity}),
+        hub_rows,
         options,
     )
     assert prepare_dijkstra(hub_graph)
@@ -2493,3 +2494,33 @@ def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
     tables = HubDistanceBound(hub_graph, 0.0, None).tables
     assert tables.keys() == goals
     _check_forward_distances(hub_graph, tables)
+
+    blocked_goal = flight.dest_lanes[0].cell
+    partial_cells = frozenset(flight.corridor_cells) - {blocked_goal}
+    assert any(lane.cell in partial_cells for lane in flight.dest_lanes[1:])
+    partial_flight = replace(flight, corridor_cells=partial_cells)
+    partial_hub = ZetaGraph(partial_flight, cfg, hub_rows, options)
+    partial_bound = HubDistanceBound(partial_hub, 0.0, None)
+    assert partial_bound.remaining(flight.origin_cell, blocked_goal) == math.inf
+    assert any(
+        math.isfinite(partial_bound.remaining(flight.origin_cell, lane.cell))
+        for lane in flight.dest_lanes[1:]
+        if lane.cell != blocked_goal
+    )
+    for backend, native in (("reference", False), ("compiled", True)):
+        if backend == "compiled":
+            pytest.importorskip("numba")
+        if native:
+            pytest.importorskip("Cython")
+        on_opts = replace(
+            options, backend=backend, compiled_loop=native, lattice_distance_bound=True
+        )
+        off_opts = replace(on_opts, hub_distance=False)
+        hub_on = price_zeta(ZetaGraph(partial_flight, cfg, hub_rows, on_opts), {}, 0.0, params_hub)
+        hub_off = price_zeta(
+            ZetaGraph(partial_flight, cfg, hub_rows, off_opts), {}, 0.0, params_hub
+        )
+        assert hub_on.complete and hub_on.column is not None
+        assert hub_on.column.cell_path[-1] != blocked_goal
+        assert hub_on.reduced_cost == pytest.approx(hub_off.reduced_cost, abs=1e-9)
+        assert hub_on.upper_bound == pytest.approx(hub_off.upper_bound, abs=1e-9)

@@ -284,9 +284,9 @@ full-radius graphs up to two pitches (`lattice_bound_supported`).
 not materialize corridor sets serially. In `ZetaPricingPool` (and serial
 `build_seed_columns` / `seed_routes`), each worker materializes a flight's
 corridor and precomputes supported per-goal reverse-Dijkstra tables
-(`ZetaGraph.prepare`) when it first receives that flight (during the initial
-parallel seed sweep, and again if a graph is later evicted under
-`zeta_worker_cache_bytes`). Initial nominal-route seeding (`_static_shortest`)
+(`ZetaGraph.prepare`) during the initial parallel seed sweep (if a graph is
+later evicted under `zeta_worker_cache_bytes`, pricing rebuilds missing goal
+tables on demand). Initial nominal-route seeding (`_static_shortest`)
 uses those precomputed distances and skips unreachable corridor cells, and later
 pricing rounds reuse the cached tables across LP dual updates in memory with no
 disk cache.

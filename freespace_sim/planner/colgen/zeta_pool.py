@@ -423,10 +423,7 @@ def _worker_main(
                     conn.send(("deadline", epoch, worker, _peak_rss_bytes()))
                     return
                 if flight_id not in graphs:
-                    graph = ZetaGraph(*definitions[flight_id])
-                    if tag != "seed":
-                        graph.prepare(deadline)
-                    graphs[flight_id] = graph
+                    graphs[flight_id] = ZetaGraph(*definitions[flight_id])
                 if tag == "seed":
                     result = build_seed_columns(
                         graphs[flight_id], params, columns, forbidden, deadline,

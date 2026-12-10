@@ -32,7 +32,13 @@ from .solver import (
 )
 from .translate import Column
 from .zeta import ZetaGraph, ZetaOptions, ZetaPricingResult, price_zeta
-from .zeta_pool import ZetaPricingPool, ZetaSeedResult, build_seed_columns, search_label_cap
+from .zeta_pool import (
+    SEARCH_BYTES_PER_LABEL,
+    ZetaPricingPool,
+    ZetaSeedResult,
+    build_seed_columns,
+    search_label_cap,
+)
 
 
 @dataclass(frozen=True)
@@ -192,9 +198,19 @@ def solve_zeta(
         reserve = min(5.0, 0.05 * params.time_limit_s)
     pricing_deadline = deadline - reserve
     if params.zeta_search_memory_bytes is not None:
-        # The memory cap only ever tightens a caller's label limit; options travel with the
-        # graph definitions, so pool workers and serial pricing share the same cap.
-        label_cap = search_label_cap(params.zeta_search_memory_bytes)
+        # The memory cap only ever tightens a caller's limits; options travel with the
+        # graph definitions, so pool workers and serial pricing share the same caps.
+        label_budget = params.zeta_search_memory_bytes
+        if options.endpoint_dp_check:
+            checkpoint_labels = min(options.endpoint_dp_after, search_label_cap(label_budget))
+            dp_budget = max(8, label_budget - checkpoint_labels * SEARCH_BYTES_PER_LABEL)
+            peak_tables = 2 if options.endpoint_dp_table_handoff else 1
+            dp_state_cap = max(1, dp_budget // (peak_tables * 8))
+            if options.endpoint_dp_max_states > dp_state_cap:
+                options = replace(options, endpoint_dp_max_states=dp_state_cap)
+            if options.endpoint_dp_table_handoff:
+                label_budget = max(SEARCH_BYTES_PER_LABEL, label_budget - options.endpoint_dp_max_states * 8)
+        label_cap = search_label_cap(label_budget)
         if options.max_labels is None or options.max_labels > label_cap:
             options = replace(options, max_labels=label_cap)
     model = cost_model(cfg, params)
@@ -381,6 +397,12 @@ def solve_zeta(
                         "bound_table_states": result.bound_table_states,
                         "bound_lookups": result.bound_lookups,
                         "bound_pruned": result.bound_pruned,
+                        "queued_destination_checks": result.queued_destination_checks,
+                        "queued_destination_check_s": result.queued_destination_check_s,
+                        "endpoint_dp_checks": result.endpoint_dp_checks,
+                        "endpoint_dp_stops": result.endpoint_dp_stops,
+                        "endpoint_dp_handoffs": result.endpoint_dp_handoffs,
+                        "endpoint_dp_s": result.endpoint_dp_s,
                     })
                     if result.reason == "deadline":
                         sweep_failure = "deadline"
@@ -492,6 +514,12 @@ def solve_zeta(
                 "bound_table_states": sum(result.bound_table_states for _, result in results),
                 "bound_lookups": sum(result.bound_lookups for _, result in results),
                 "bound_pruned": sum(result.bound_pruned for _, result in results),
+                "queued_destination_checks": sum(result.queued_destination_checks for _, result in results),
+                "queued_destination_check_s": sum(result.queued_destination_check_s for _, result in results),
+                "endpoint_dp_checks": sum(result.endpoint_dp_checks for _, result in results),
+                "endpoint_dp_stops": sum(result.endpoint_dp_stops for _, result in results),
+                "endpoint_dp_handoffs": sum(result.endpoint_dp_handoffs for _, result in results),
+                "endpoint_dp_s": sum(result.endpoint_dp_s for _, result in results),
             })
             if sweep_failure is not None:
                 termination = "pricing_" + sweep_failure
@@ -609,6 +637,12 @@ def solve_zeta(
         "bound_build_s": bound_build_s,
         "bound_lookups": bound_lookups,
         "bound_pruned": bound_pruned,
+        "queued_destination_checks": sum(row["queued_destination_checks"] for row in history),
+        "queued_destination_check_s": sum(row["queued_destination_check_s"] for row in history),
+        "endpoint_dp_checks": sum(row["endpoint_dp_checks"] for row in history),
+        "endpoint_dp_stops": sum(row["endpoint_dp_stops"] for row in history),
+        "endpoint_dp_handoffs": sum(row["endpoint_dp_handoffs"] for row in history),
+        "endpoint_dp_s": sum(row["endpoint_dp_s"] for row in history),
         "zeta_pricing_gain_stop": params.zeta_pricing_gain_stop,
         "gain_bound_searches": sum(row["gain_bound_searches"] for row in history),
         "capped_searches": sum(row["capped_searches"] for row in history),
@@ -662,6 +696,11 @@ def solve_zeta(
         "hub_distance": options.hub_distance,
         "arrival_pruning": options.arrival_pruning,
         "arrival_pruning_after": options.arrival_pruning_after,
+        "queue_destination_check": options.queue_destination_check,
+        "endpoint_dp_check": options.endpoint_dp_check,
+        "endpoint_dp_after": options.endpoint_dp_after,
+        "endpoint_dp_table_handoff": options.endpoint_dp_table_handoff,
+        "endpoint_dp_max_states": options.endpoint_dp_max_states,
         "early_return": options.early_return,
         "row_rule": "complete simulator box/cylinder coverage and terminal pad rows",
         "connection_radius_m": options.connection_radius_m,

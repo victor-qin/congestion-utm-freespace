@@ -68,6 +68,15 @@ class ZetaOptions:
       prices only to prune and certify the compact best-first search, preserving its
       distance order. Lazy activates after arrival_pruning_after expansions.
     - arrival_pruning_after (int): expansion threshold for in-place lazy activation.
+    - queue_destination_check (bool): in compact best-first early-return pricing, check
+      a newly queued destination at full prices and return the first acceptable new route.
+    - endpoint_dp_check (bool): in compact best-first early-return pricing, run the reverse
+      integer-clock Endpoint DP check (1-leg with adaptive 2-end escalation) after
+      endpoint_dp_after expansions.
+    - endpoint_dp_after (int): expansion threshold before running the Endpoint DP check.
+    - endpoint_dp_table_handoff (bool): retain the 1-leg Endpoint DP suffix table to prune
+      and re-order Zeta*'s remaining live queue and deferred scans upon fallback.
+    - endpoint_dp_max_states (int): maximum [tick, hex, heading] states per Endpoint DP stage.
     - merge_shorter_histories (bool): retain guarded equal-price prefixes no longer
       in either accumulated length, with the same whole-route numerical allowance.
     - traversal (str): ``best_first`` (default, recommended for column-generation pricing)
@@ -89,7 +98,7 @@ class ZetaOptions:
     """
 
     connection_radius_m: float = 480.0
-    max_expansions: int | None = 50_000
+    max_expansions: int | None = 250_000
     max_labels: int | None = 250_000
     merge_identical_states: bool = True
     backend: str = "reference"
@@ -124,6 +133,11 @@ class ZetaOptions:
     hub_distance: bool = True
     arrival_pruning: str = "off"
     arrival_pruning_after: int = 128
+    queue_destination_check: bool = False
+    endpoint_dp_check: bool = False
+    endpoint_dp_after: int = 2_000
+    endpoint_dp_table_handoff: bool = True
+    endpoint_dp_max_states: int = 64_000_000
 
     @property
     def requested_bounds(self) -> tuple[str, ...]:
@@ -189,6 +203,22 @@ class ZetaOptions:
             raise ValueError("arrival_pruning requires compiled best_first with only the arrival bound")
         if operator.index(self.arrival_pruning_after) < 0:
             raise ValueError("arrival_pruning_after must be nonnegative")
+        for flag_name in ("queue_destination_check", "endpoint_dp_check", "endpoint_dp_table_handoff"):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise TypeError(f"{flag_name} must be a boolean")
+        if self.queue_destination_check and (self.backend != "compiled" or self.traversal != "best_first"):
+            raise ValueError("queue_destination_check requires compiled best_first")
+        if self.endpoint_dp_check and (self.backend != "compiled" or self.traversal != "best_first"):
+            raise ValueError("endpoint_dp_check requires compiled best_first")
+        if self.arrival_pruning != "off" and self.endpoint_dp_check and self.endpoint_dp_table_handoff:
+            raise ValueError(
+                "arrival_pruning cannot be combined with endpoint_dp_table_handoff; "
+                "use arrival_pruning='off' or completion_bounds=('arrival',)"
+            )
+        if isinstance(self.endpoint_dp_after, bool) or operator.index(self.endpoint_dp_after) < 0:
+            raise ValueError("endpoint_dp_after must be a nonnegative integer")
+        if isinstance(self.endpoint_dp_max_states, bool) or operator.index(self.endpoint_dp_max_states) <= 0:
+            raise ValueError("endpoint_dp_max_states must be a positive integer")
         object.__setattr__(self, "completion_bounds", choices)
 
 
@@ -214,6 +244,13 @@ class SearchResult:
     - snapped_rows (int): rows withheld by price_snap; zero leaves the search unchanged.
     - snapped_positive_mass, snapped_negative_mass (float): withheld positive and negative
       price totals; the negative total is already subtracted from the lower bounds.
+    - queued_destination_checks (int): full destination validations during insertion.
+    - queued_destination_check_s (float): elapsed seconds in those validations.
+    - endpoint_dp_checks (int): Endpoint DP checkpoints invoked during search.
+    - endpoint_dp_stops (int): searches settled immediately by the Endpoint DP certificate.
+    - endpoint_dp_handoffs (int): 1-leg SuffixTableBound handoffs wired into Zeta* on fallback.
+    - endpoint_dp_s (float): elapsed seconds spent inside the Endpoint DP check (also included
+      in cumulative ``bound_build_s``, just as ``bound_table_states`` includes Endpoint DP states).
     """
 
     route: Route | None
@@ -262,6 +299,12 @@ class SearchResult:
     snapped_rows: int = 0
     snapped_positive_mass: float = 0.0
     snapped_negative_mass: float = 0.0
+    queued_destination_checks: int = 0
+    queued_destination_check_s: float = 0.0
+    endpoint_dp_checks: int = 0
+    endpoint_dp_stops: int = 0
+    endpoint_dp_handoffs: int = 0
+    endpoint_dp_s: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

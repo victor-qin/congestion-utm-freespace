@@ -33,16 +33,18 @@ def test_options_file_merges_under_command_line_and_builds_both_dataclasses(tmp_
                                 "max_labels": 1000}}
     path, (params, zeta, record) = _resolve(tmp_path, content,
                                             params=["lp_gap=0.002", "time_limit_s=1200"],
-                                            zeta=["max_labels=5", "forward_cruise=false"])
+                                            zeta=["max_labels=5", "max_expansions=None",
+                                                  "forward_cruise=false"])
     assert params == {"lp_gap": 0.002, "turn_below_90": True, "time_limit_s": 1200.0}
     assert isinstance(params["time_limit_s"], float)
     assert zeta == {"completion_bounds": ("arrival",), "traversal": "best_first", "max_labels": 5,
-                    "forward_cruise": False}
+                    "max_expansions": None, "forward_cruise": False}
     assert record == {"path": str(path), "content": content,
                       "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
     assert ColGenParams(**params).turn_below_90 is True
     options = ZetaOptions(**{**cohort.ZETA_DEFAULTS, **zeta, "turn_below_90": True})
     assert options.completion_bounds == ("arrival",) and options.max_labels == 5
+    assert options.max_expansions is None
 
 
 @pytest.mark.parametrize("content,zeta,message", [
@@ -184,6 +186,13 @@ def test_preparation_warmup_and_solve_have_separate_boundaries(tmp_path, monkeyp
     def solve(requests, *args, **kwargs):
         nonlocal now
         calls.append(len(requests))
+        if pricing == "zeta":
+            assert kwargs["options"].max_expansions == 250_000
+            assert kwargs["options"].max_labels is None
+            assert kwargs["options"].queue_destination_check is True
+            assert kwargs["options"].endpoint_dp_check is True
+            assert kwargs["options"].endpoint_dp_table_handoff is True
+            assert kwargs["options"].arrival_pruning == "off"
         now += 7 if len(requests) == 2 else 3
         if "on_iteration" in kwargs:
             kwargs["on_iteration"]({"flights": len(requests)})

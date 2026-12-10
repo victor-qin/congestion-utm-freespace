@@ -83,6 +83,11 @@ they collect and freeze their heap once after setup and once after each sweep. T
 waits for cleanup under the sweep deadline before sending another batch. None of this
 changes pricing results.
 
+Zeta* pricing defaults to 250,000 expansions per flight per call (`ZetaOptions.max_expansions`),
+including in `experiments.colgen_full_cohort`. The direct pricing API also defaults to 250,000
+generated labels (`ZetaOptions.max_labels`), while `experiments.colgen_full_cohort` sizes its
+label cap from worker memory. Whichever limit is reached first stops the search.
+
 `zeta_search_memory_bytes` sizes a per-search label threshold:
 `bytes // zeta_pool.SEARCH_BYTES_PER_LABEL` labels (a tighter `ZetaOptions.max_labels`
 stands). `zeta_pool.search_memory_bytes` sizes it from a worker's share of the memory limit:
@@ -107,6 +112,28 @@ The default `traversal="best_first"` selects the partial route or deferred leg
 nearest its destination among entries within 0.001 objective points of the
 smallest pending floor, below the current cutoff. Equal distances use insertion
 order. Stopping and certification use the smallest live bound across all entries.
+
+With the compiled best-first backend, `queue_destination_check=true` (enabled in
+`experiments.colgen_full_cohort`) checks each complete destination successor as soon
+as a direct or deferred leg generates its terminal label. In early-return pricing,
+the first new route that beats the incumbent and passes both full-price improvement
+tests returns immediately using the ordinary canonical destination and reservation
+checks, while retaining the interrupted batch's pre-pop frontier floor.
+
+After `endpoint_dp_after` expansions (default `2,000`), `endpoint_dp_check=true`
+(enabled in `experiments.colgen_full_cohort`) runs an exact-clock reverse **Endpoint DP check**
+over `[1-second tick, hex, heading]` (`<= 255` links, `<= endpoint_dp_max_states = 64,000,000`
+states per stage) pricing physical ground/air cost plus the final link and customer hover
+(`1-leg`). When the `1-leg` witness does not yet improve and its omitted first-two/last-two
+endpoint charges can close the remaining gap to `gain_stop`, it escalates once to `2-end`
+(first two + last two links). If the Endpoint DP settles the flight (`no_improvement`,
+`improving_column`, or `gain_bound`), search stops immediately with a merge-free, snap-free
+exact-price certificate. Otherwise, with `endpoint_dp_table_handoff=true` (default), Zeta*
+retains the `1-leg` `SuffixTableBound` (`table[tick, hex, heading]`, `first_step_table`, and
+`sink_units`), subtracts live prefix overlaps against `suffix_keys` (`terminal=False`) and
+`sink_keys` (`terminal=True`) plus withheld `< epsilon` `price_snap` units so shared 4D
+buffered rows are never double-counted, and rescores/prunes its live `ClosestFirstQueue` and
+deferred scans in place.
 
 The opt-in `forward_dp` traversal processes waypoints in forward topological order.
 It can spend its expansion budget on partial routes before reaching a destination.
@@ -394,6 +421,26 @@ Adding `arrival_pruning=eager` cut expansions (`-25.4%` on Seed 0, `-10.9%` on S
 one additional search cap per seed with identical final integer objectives, while trading off
 destination-landing table setup against saved expansions on the slowest worker (`-5.5 s` on Seed 0,
 `+11.1 s` on Seed 1); it stays opt-in (`arrival_pruning="off"`).
+
+### FAA400 two-round solves with queued destination check, Endpoint DP check, and table handoff
+
+Stacking `max_expansions=250_000`, `queue_destination_check=True`, `endpoint_dp_check=True`
+(`endpoint_dp_after=2_000`, `<= 255` links, `<= 64M` states), and `endpoint_dp_table_handoff=True`
+on top of PR #171 Improvements 1–3 (`ClosestFirstQueue` `0.001` + `zeta_pricing_gain_stop=0.001`,
+`min_norm_duals=True`, and online Hex-distance `hub_distance=True`) eliminated every remaining
+250k expansion/label cap (`0/400` capped flights across local 12-worker Rounds 1 and 2 sweeps on
+Seeds 0, 1, and 2 in `.agent/faa400-queued/round2-top10/cohort/`).
+On Seed 2 (`08ece746bde91864…`, 12 workers, 2 rounds, one guarded full solve per arm in
+`.agent/faa400-queued/round2-top10/cohort/guided-pr171/`), retaining the `1-leg` Endpoint DP table on
+fallback resolved mid-route-congested Flight `608` (`227,949` expansions / `250,000` labels /
+`17.14 s` cap -> `2,282` expansions / `3,115` labels / `0.59 s`, `+5.0622` bypass at `dep = 259`),
+and leaving `arrival_pruning="off"` outperformed `arrival_pruning="eager"` (`105.91 s`
+vs `108.15 s` single-run solve; `48.80 s` vs `50.28 s` R1+R2 pricing; `129.74 s` vs `141.79 s` summed
+worker CPU; `24.38 GiB` vs `25.64 GiB` peak tree RSS) at the identical post-Round-2 certified
+maximization LP gap of **0.02508%** (`LP = 3,988,743.57`, `UB = 3,989,744.13`) and final 2-round
+integer objective **3,988,024.74** (`400/400` served, `0` collisions, **0.04311%** global integer
+gap). `arrival_pruning != "off"` is rejected when `endpoint_dp_check` and
+`endpoint_dp_table_handoff` are both enabled.
 
 ## Comparing fleet policies
 

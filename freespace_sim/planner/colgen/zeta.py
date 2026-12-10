@@ -33,6 +33,12 @@ class ZetaPricingResult:
       among enqueued labels.
     - snapped_rows, snapped_positive_mass, snapped_negative_mass: rows withheld by the
       opt-in price_snap and their totals; reduced costs and bounds use the full prices.
+    - queued_destination_checks (int): full destination validations during insertion.
+    - queued_destination_check_s (float): elapsed seconds in those validations.
+    - endpoint_dp_checks (int): Endpoint DP checkpoints invoked during search.
+    - endpoint_dp_stops (int): searches settled immediately by the Endpoint DP certificate.
+    - endpoint_dp_handoffs (int): 1-leg SuffixTableBound handoffs wired into Zeta* on fallback.
+    - endpoint_dp_s (float): elapsed seconds spent inside the Endpoint DP check.
     """
 
     column: Column | None
@@ -80,6 +86,12 @@ class ZetaPricingResult:
     snapped_rows: int = 0
     snapped_positive_mass: float = 0.0
     snapped_negative_mass: float = 0.0
+    queued_destination_checks: int = 0
+    queued_destination_check_s: float = 0.0
+    endpoint_dp_checks: int = 0
+    endpoint_dp_stops: int = 0
+    endpoint_dp_handoffs: int = 0
+    endpoint_dp_s: float = 0.0
 
 
 

@@ -488,9 +488,10 @@ def test_pricing_allows_wide_loops_but_no_tight_revisits():
         (2, 0),
     )
     assert len(column.cell_path) - 1 > graph.shortest_hops + corridor
-    # 4 excess hops x dt(4 s) x w_air(3) under the config's 1:3 weighting.
-    assert column.delay_s == pytest.approx(48.0)
-    assert reduced_cost == pytest.approx(params.M - 48.0)
+    # 4 excess hops x dt_s x cost_air_lateral_per_s.
+    expected_delay = 4 * cfg.dt_s * cfg.cost_air_lateral_per_s
+    assert column.delay_s == pytest.approx(expected_delay)
+    assert reduced_cost == pytest.approx(params.M - expected_delay)
     assert column.claims.isdisjoint(duals)
 
     _lo, hi = derive_cell_window(cfg)
@@ -1115,16 +1116,18 @@ def test_hand_checked_detour_beats_hold():
     )
 
     # The claim is the name of the test: a one-hop detour still beats a four-step hold.
-    # Under the config's 1:3 weighting the hold costs 16 (16 ground seconds, w_ground = 1,
-    # the numeraire) and the detour costs 12 (1 hop x dt(4 s) x w_air(3)) -- so the detour
-    # wins by 4, and a ratio above 4:1 would flip it.
-    assert no_detour.stats["objective"] == pytest.approx(16.0, abs=1e-8)
-    assert with_detour.stats["objective"] == pytest.approx(12.0, abs=1e-8)
-    assert greedy.stats["objective"] == pytest.approx(12.0, abs=1e-8)
+    # The 4-step hold costs `16 * w_ground` and the 1-hop detour costs `dt_s * w_air`, so any
+    # air:ground ratio below 4:1 prefers the detour.
+    hold_cost = 16.0 * cfg.cost_ground_delay_per_s
+    detour_cost = cfg.dt_s * cfg.cost_air_lateral_per_s
+    assert detour_cost < hold_cost
+    assert no_detour.stats["objective"] == pytest.approx(hold_cost, abs=1e-8)
+    assert with_detour.stats["objective"] == pytest.approx(detour_cost, abs=1e-8)
+    assert greedy.stats["objective"] == pytest.approx(detour_cost, abs=1e-8)
     assert with_detour.stats["objective"] < no_detour.stats["objective"]
-    assert with_detour.stats["cost_lower_bound"] == pytest.approx(12.0, abs=1e-7)
-    assert with_detour.stats["cost_upper_bound"] == pytest.approx(12.0, abs=1e-7)
-    assert sorted(column.delay_s for column in with_detour.columns.values()) == [0.0, 12.0]
+    assert with_detour.stats["cost_lower_bound"] == pytest.approx(detour_cost, abs=1e-7)
+    assert with_detour.stats["cost_upper_bound"] == pytest.approx(detour_cost, abs=1e-7)
+    assert sorted(column.delay_s for column in with_detour.columns.values()) == [0.0, detour_cost]
     assert any(
         len(column.cell_path) - 1 == hg.hex_distance(column.cell_path[0], column.cell_path[-1]) + 1
         for column in with_detour.columns.values()
@@ -1167,11 +1170,11 @@ def test_revenue_gap_stops_early_but_still_returns_the_optimum():
                 emptiest_airspace_tiebreak=False),
     )
 
+    detour_cost = cfg.dt_s * cfg.cost_air_lateral_per_s
     assert revenue.stats["termination_reason"] == "lp_gap"
     assert revenue.stats["iterations"] == 1
-    # Optimal solution ... (12 = 1 detour hop x dt(4 s) x w_air(3))
-    assert revenue.stats["objective"] == pytest.approx(12.0, abs=1e-8)
-    assert revenue.stats["cost_lower_bound"] == pytest.approx(12.0, abs=1e-7)
+    assert revenue.stats["objective"] == pytest.approx(detour_cost, abs=1e-8)
+    assert revenue.stats["cost_lower_bound"] == pytest.approx(detour_cost, abs=1e-7)
     # ... reached while the two scales disagree by orders of magnitude.  Asserted as the
     # RATIO between them rather than as a floor on the cost gap: `lp_gap_cost` normalises the
     # absolute gap by total cost, so the floor would depend on the currency.  The ratio is

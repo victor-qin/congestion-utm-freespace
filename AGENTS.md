@@ -7,7 +7,7 @@
 - Write or plan clearly the tests that are clearly linked back to the functionality of a feature.
 - Prefer extending or parametrizing existing tests over adding new tests. A few strong tests beat many narrow ones.
 - Every test must trace to a functional requirement; avoid writing tests that pin implementation details or duplicate existing coverage.
-- When running the test suite, run limited sets of tests that pertain to the changes only; run the whole suite only when it's needed, like on PRs before merge.
+- During iteration, run focused tests that pertain to your changes (`uv run --extra dev pytest -q tests/test_<area>.py`, unlocked). Run the full suite only when needed (such as pre-merge PR verification), locally in parallel with `pytest-xdist` under the shared compute lock (`uv run --extra dev python -m experiments.local_lock --shared --reason "pre-merge pytest" -- pytest -n 4 -q tests`) rather than running ~40-minute serial suites under `LOCK_EX` or defaulting to SuperCloud. (`tests/conftest.py` automatically enables `--dist=loadgroup`, caps per-worker Gurobi/BLAS/Numba threads to 1, and pre-warms Cython/Numba caches on the controller.)
 
 ## Editing files
 
@@ -94,6 +94,13 @@ There is an extremely high-bar for transferring things from `.agent/CONTINUITY.m
 ## Repository
 - Files in `context/` and `analysis/` do not need to be maintained.
 - If reusing a script from `context/` and `analysis/`, double check for correcteness before using them, especially with files in `freespace_sim/`.
+
+## Local Compute & Benchmark Lock
+- Coordinate local compute on this machine (Apple M1 Ultra: 16 Performance + 4 Efficiency cores, 128 GB unified memory) via `uv run python -m experiments.local_lock` (`~/.config/congestion-utm/local-compute.lock`, unified by symlink with legacy `.agent/gpu-followups-20261106/metal-benchmark.lock`):
+  - **Inspect lock & holders:** `uv run python -m experiments.local_lock --status` reports current kernel `flock` mode (`free`, `shared`, `exclusive`), live holders (PID, worktree, elapsed time, `--reason`), and prunes stale dead-PID entries.
+  - **Unlocked — Fast focused checks:** Quick 1-core unit tests (`pytest -q tests/test_<area>.py`, `< 30–60 s`), `ruff`, and lightweight scripts need no lock.
+  - **`--shared` (`LOCK_SH`, target `<= 4` workers, default `32 GiB` tree RSS guard) — Heavy non-timing runs:** Pre-merge `pytest -n 4 -q tests`, multi-worker deterministic replays/captures, and Cython/Numba compilation bursts (`uv run python -m experiments.local_lock --shared --reason "<why>" -- <cmd> ...`). Multiple `--shared` chats run concurrently inside the 16 P-cores / 128 GB RAM while yielding automatically via the gate lock to queued `--exclusive` timing trials.
+  - **`--exclusive` (`LOCK_EX`, target `<= 12` workers, default `48 GiB` tree RSS guard) — Wall-clock & Metal benchmarks only:** Reserve strictly for CPU speed A/Bs, profiling, and Metal GPU throughput where elapsed time is a reported metric (shared L2/SLC/DRAM bandwidth perturbs timings even without core oversubscription). Hold `--exclusive` only around bounded timed trials (`<= 5–10 min` per lock hold; release between trials/stages so waiting chats are not starved; runs `> 30 min` belong on SuperCloud `--cores 48`).
 
 ## SuperCloud (remote runs)
 - Prefer this machine for small runs: tests, debugging, profiling, quick benchmarks, and any single run that finishes in under ~30 min and fits in this machine's memory (128 GB, 20 cores). Local runs start immediately. SuperCloud jobs wait in a queue and recompile numba from scratch, so small runs are slower there.

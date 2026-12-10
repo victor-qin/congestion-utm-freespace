@@ -2,6 +2,13 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
+- 2026-12-09T21:35Z [CODE] `signal.pthread_sigmask(SIG_BLOCK, ...)` is inherited across `fork`
+  and `exec` by `subprocess.Popen` children. Spawning `pytest` while `SIGTERM` is blocked masks
+  `SIGTERM` in every descendant worker, turning `multiprocessing.Process.terminate()` into a silent
+  no-op in pool teardown and crash-handling tests. Spawn children outside any `pthread_sigmask`
+  critical section (or explicitly restore the child mask in `preexec_fn`).
+  Files: `experiments/local_lock.py`, `tests/test_local_lock.py`.
+
 - 2026-12-09T19:10Z [CODE/TOOL] `price_floor(cost, ...)` returns `-math.inf` whenever `cost` is
   non-finite, which is the conservative fallback for numerical overflow. Any remaining-distance
   bound that returns `math.inf` on unreachable waypoints (such as `HubDistanceBound.remaining`)

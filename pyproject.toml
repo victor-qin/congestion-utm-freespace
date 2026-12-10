@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "ruff>=0.6"]
+dev = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.6"]
 cloud = ["huggingface_hub>=0.20"]   # optional: push/pull run folders to a HF Hub dataset repo
 compiled = ["numba>=0.59"]          # optional: numba JIT for the compiled A* air-search kernel (planner/astar/kernel.py)
 zeta-native = ["Cython>=3.2,<4"]    # Zeta planner's default compiled search loop; needs a C compiler
@@ -56,7 +56,10 @@ packages = ["freespace_sim"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: marks slow tests (deselect with '-m \"not slow\"')"]
+markers = [
+    "slow: marks slow tests (deselect with '-m \"not slow\"')",
+    "xdist_group: group tests on one xdist worker so shared fixtures run once",
+]
 filterwarnings = []
 
 [tool.ruff]

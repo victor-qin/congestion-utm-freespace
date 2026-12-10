@@ -16,7 +16,7 @@ import numpy as np
 from numba import njit
 
 from ...geometry import BoxSpec, CylinderSpec
-from ...volumes import column_dwell_s, exit_radius, fold_corners_to_columns
+from ...volumes import Volume4D, column_dwell_s, exit_radius, fold_corners_to_columns
 from ..reservation_windows import terminal_claim_steps
 from ..route_cost import CostModel
 from ..route_domain import RowKey
@@ -115,8 +115,14 @@ def propagate(
                 active[tick, node] = 1
 
 
+_ENDPOINT_DP_WARMED: bool = False
+
+
 def warm_endpoint_dp() -> None:
     """Trigger Numba compilation or cache load of Endpoint DP and SuffixTableBound kernels."""
+    global _ENDPOINT_DP_WARMED
+    if _ENDPOINT_DP_WARMED:
+        return
     table = np.full((1, 1, 1), INF, dtype=np.int64)
     active = np.zeros((1, 1), dtype=np.uint8)
     min_ticks = np.zeros(1, dtype=np.int32)
@@ -179,6 +185,7 @@ def warm_endpoint_dp() -> None:
     _collect_non_suffix_edge_rids_kernel(
         i32_1, np.ones(1, dtype=np.int32), off2, i32_1, off2, i32_1, i32_1, u8_1, seen_1, 0,
     )
+    _ENDPOINT_DP_WARMED = True
 
 
 @njit(cache=True, nogil=True)
@@ -1189,7 +1196,6 @@ def _dp_options_key(graph: ZetaGraph) -> tuple[object, ...]:
     """
     opt = graph.options
     return (
-        graph.endpoint_validator is None,
         opt.connection_mode,
         opt.connection_radius_m,
         opt.forward_cruise,
@@ -1238,10 +1244,6 @@ def _validate_static_dp_header(graph: ZetaGraph) -> None:
     - output (None): raises ``_DeclineEndpointDP`` if any static prerequisite fails.
     """
     fg, cfg, options = graph.fg, graph.cfg, graph.options
-    _require(
-        graph.endpoint_validator is None,
-        "unsupported_graph_mode",
-    )
     _require(len(fg.levels) == 1, "unsupported_levels")
     _require(
         (fg.origin_terminal is not None) or (fg.dest_terminal is not None),
@@ -2063,17 +2065,32 @@ class EndpointDPOutcome:
 
 
 def _endpoint_row_union(graph: ZetaGraph, route: Route) -> set[RowKey]:
-    """Collect all reservation rows covered by takeoff, first two links, and last two links plus customer hover."""
+    """Collect all reservation rows covered by takeoff, first two links, and last two links plus destination dwell."""
     intent = graph.intent(route)
-    path = route.cell_path
-    first_two_parts = [graph.parts(a, b, i == 0, False) for i, (a, b) in enumerate(zip(path[:2], path[1:3]))]
-    last_pairs = list(zip(path[-3:-1], path[-2:]))
-    last_two_parts = [graph.parts(a, b, False, i + 1 == len(last_pairs)) for i, (a, b) in enumerate(last_pairs)]
-    if any(parts is None for parts in (*first_two_parts, *last_two_parts)):
+    if not intent.accepted or not intent.volumes:
         return set()
-    first_two = sum(len(parts) for parts in first_two_parts if parts is not None)
-    last_two = sum(len(parts) for parts in last_two_parts if parts is not None)
-    endpoint_volumes = (*intent.volumes[: 1 + first_two], *intent.volumes[-(last_two + 1) :])
+    path = route.cell_path
+    n_links = len(path) - 1
+    if n_links <= 0:
+        return set()
+    first_end = min(2, n_links)
+    last_start = max(first_end, n_links - 2)
+    first_parts = [
+        graph.parts(path[k], path[k + 1], k == 0, k + 1 == n_links)
+        for k in range(first_end)
+    ]
+    last_parts = [
+        graph.parts(path[k], path[k + 1], k == 0, k + 1 == n_links)
+        for k in range(last_start, n_links)
+    ]
+    if any(parts is None for parts in (*first_parts, *last_parts)):
+        return set()
+    if n_links <= 4:
+        endpoint_volumes = tuple(intent.volumes)
+    else:
+        n_first = sum(len(parts) for parts in first_parts if parts is not None)
+        n_last = sum(len(parts) for parts in last_parts if parts is not None)
+        endpoint_volumes = (*intent.volumes[: 1 + n_first], *intent.volumes[-(n_last + 1) :])
     return set().union(*(graph.rows(vol) for vol in endpoint_volumes))
 
 
@@ -2098,8 +2115,8 @@ def _certificates_with_handoff(
     - graph (ZetaGraph): flight graph and exact reservation/timing authority.
     - prices (Mapping[RowKey, float]): full frozen dual vector.
     - model (CostModel): physical cost weights.
-    - margin (float): target cost threshold (e.g., M - pi_f).
-    - forbidden_rows (AbstractSet[RowKey]): hard-excluded capacity rows (supported only when empty).
+    - margin (float): target or incumbent cost cutoff, or math.inf when unbounded.
+    - forbidden_rows (AbstractSet[RowKey]): hard-excluded capacity rows.
     - suffix_depths (tuple[int, ...]): sequence of suffix link counts, starting with 1.
     - deadline (float | None): monotonic cutoff shared with pricing.
     - max_table_states (int | None): dense table state ceiling per stage.
@@ -2114,14 +2131,17 @@ def _certificates_with_handoff(
     started = time.perf_counter()
     fg, cfg, options = graph.fg, graph.cfg, graph.options
     flight = fg.request.flight_id
+    forbidden_rows = frozenset(forbidden_rows)
     _check_deadline(deadline)
 
     _require(math.isfinite(model.ground_weight) and model.ground_weight > 0.0, "nonpositive_ground_weight")
     _require(math.isfinite(model.air_weight) and model.air_weight > 0.0, "nonpositive_air_weight")
     _require(math.isfinite(cfg.nominal_speed_mps) and cfg.nominal_speed_mps > 0.0, "invalid_nominal_speed")
-    _require(not forbidden_rows, "forbidden_rows_nonempty")
     _require(all(math.isfinite(p) and p >= 0.0 for p in prices.values()), "negative_or_nonfinite_prices")
-    _require(math.isfinite(margin) and 0.0 <= margin < 2**16, "margin_out_of_range")
+    _require(
+        margin == math.inf or (math.isfinite(margin) and 0.0 <= margin < 2**16),
+        "margin_out_of_range",
+    )
     _require(
         bool(suffix_depths) and suffix_depths[0] == 1 and all(1 <= d <= 4 for d in suffix_depths),
         "invalid_suffix_depths",
@@ -2129,20 +2149,22 @@ def _certificates_with_handoff(
 
     # Any departure past last_departure incurs a ground-delay cost exceeding margin on its own.
     ground_step_cost = 4.0 * float(model.ground_weight)
-    last_departure = min(
-        fg.latest_departure_step,
-        fg.base_step + math.floor((margin + 1.0) / ground_step_cost),
-    )
-    while (
-        last_departure < fg.latest_departure_step
-        and ground_step_cost * (last_departure + 1 - fg.base_step) <= margin
-    ):
-        last_departure += 1
-    late_floor = (
-        math.nextafter(ground_step_cost * (last_departure + 1 - fg.base_step), -math.inf)
-        if last_departure < fg.latest_departure_step
-        else math.inf
-    )
+    if math.isfinite(margin) and ground_step_cost > 0.0:
+        max_shift = max(0, fg.latest_departure_step - fg.base_step)
+        quotient = (margin + 1.0) / ground_step_cost
+        shift = (
+            max_shift
+            if not math.isfinite(quotient) or quotient >= max_shift
+            else max(0, math.floor(quotient))
+        )
+        last_departure = fg.base_step + shift
+        while (
+            last_departure < fg.latest_departure_step
+            and ground_step_cost * (last_departure + 1 - fg.base_step) <= margin
+        ):
+            last_departure += 1
+    else:
+        last_departure = fg.latest_departure_step
 
     header_validated = False
     if max_table_states is not None and graph._cells is not None and _cached_static_dp(graph) is None:
@@ -2155,13 +2177,13 @@ def _certificates_with_handoff(
         header_validated = True
         min_orig_steps = min(steps for _, _, steps in graph.origins)
         max_orig_steps = max(steps for _, _, steps in graph.origins)
-        min_root_span = (last_departure - fg.base_step + max_orig_steps - min_orig_steps) * 4
+        min_base_span = (max_orig_steps - min_orig_steps) * 4
         # Soundness relies on speed_upper_margin: every surviving edge satisfies
         # step_ticks > nominal / (1 + speed_fraction) >= metres / ((1 + speed_fraction) * v).
         min_cruise_ticks = math.ceil(
             (graph.max_length + 1e-7) / ((1.0 + options.speed_fraction) * cfg.nominal_speed_mps)
         )
-        min_ticks_est = min_root_span + min_cruise_ticks + 1
+        min_ticks_est = min_base_span + min_cruise_ticks + 1
         n_headings_est = 1 if graph.turns is None else (len(graph.turns.allowed) - 1)
         if min_ticks_est * len(graph._cells) * n_headings_est > max_table_states:
             _require(False, "table_states_exceeded")
@@ -2238,13 +2260,25 @@ def _certificates_with_handoff(
             np.asarray([e[0] for e in entries], dtype=np.int32),
             np.asarray([e[1] for e in entries], dtype=np.int32),
         )
+    custom_rows = "rows" in graph.__dict__
+    pos_row_to_id = {row: rid for rid, row in enumerate(pos_rows)} if custom_rows else {}
+    positive_keys = frozenset(pos_rows) if custom_rows else _EMPTY_FROZENSET
+    forbidden_by_space: dict[tuple[int, int, int], set[int]] = defaultdict(set)
+    forbidden_by_term: dict[Hashable, set[int]] = defaultdict(set)
+    for row in forbidden_rows:
+        if row[0] == "cell":
+            forbidden_by_space[(row[1], row[2], row[3])].add(row[4])
+        elif row[0] == "term":
+            forbidden_by_term[row[1]].add(row[2])
+        else:
+            _require(False, "unsupported_row_kind")
     seen_stamp = np.zeros(max(1, n_pos), dtype=np.int32)
     stamp_cursor = 0
     suffix_mask = np.zeros(n_pos, dtype=np.uint8) if n_pos else _EMPTY_U8
     sink_mask = np.zeros(n_pos, dtype=np.uint8) if n_pos else _EMPTY_U8
 
     base_tick = dp_static.base_tick
-    last_root = (last_departure + fg.takeoff_steps[0] + max(steps for _, _, steps in graph.origins)) * 4
+    max_orig_steps = max(steps for _, _, steps in graph.origins)
     cells = dp_static.cells
     cell_ids = dp_static.cell_ids
     dest_entries = dp_static.dest_entries
@@ -2271,12 +2305,6 @@ def _certificates_with_handoff(
         < arithmetic_scale / 4.0,
         "air_scale_overflow",
     )
-    max_ground_cost = ground_step_cost * max(0, last_departure - fg.base_step)
-    _require(
-        math.fsum(prices.values()) + margin + max_ground_cost + graph.max_length < arithmetic_scale / 2.0,
-        "total_scale_overflow",
-    )
-
     costs = dp_static.costs_by_contrib.get(contribution)
     if costs is None:
         costs = np.zeros(targets.shape, dtype=np.int64)
@@ -2290,7 +2318,28 @@ def _certificates_with_handoff(
         dp_static.costs_by_contrib[contribution] = costs
 
     budget = Fraction(graph.max_length + 1e-7) + Fraction(distance_guard)
-    horizon = last_root + math.ceil(budget * ratio_max)
+    cruise_ticks = math.ceil(budget * ratio_max)
+    max_horizon = (2**13) - 1
+    if max_table_states is not None:
+        max_ticks = max_table_states // (len(cells) * int(allowed.shape[0]))
+        max_horizon = min(max_horizon, base_tick + max_ticks - 1)
+    max_dep_from_horizon = (max_horizon - cruise_ticks) // 4 - fg.takeoff_steps[0] - max_orig_steps
+    if max_dep_from_horizon >= fg.base_step:
+        last_departure = min(last_departure, max_dep_from_horizon)
+    late_floor = (
+        math.nextafter(ground_step_cost * (last_departure + 1 - fg.base_step), -math.inf)
+        if last_departure < fg.latest_departure_step
+        else math.inf
+    )
+    max_ground_cost = ground_step_cost * max(0, last_departure - fg.base_step)
+    finite_margin = margin if math.isfinite(margin) else 0.0
+    _require(
+        math.fsum(prices.values()) + finite_margin + max_ground_cost + graph.max_length < arithmetic_scale / 2.0,
+        "total_scale_overflow",
+    )
+
+    last_root = (last_departure + fg.takeoff_steps[0] + max_orig_steps) * 4
+    horizon = last_root + cruise_ticks
     _require(0 < base_tick <= horizon < 2**13, "clock_horizon_out_of_range")
     ticks = horizon - base_tick + 1
     table_states = ticks * len(cells) * int(allowed.shape[0])
@@ -2354,12 +2403,47 @@ def _certificates_with_handoff(
 
     claim_series_cache: dict[tuple[int, int, bool], tuple[np.ndarray, np.ndarray]] = {}
     claim_series_blocked: set[tuple[int, int, bool]] = set()
+    claim_blocked_cache: dict[tuple[int, int, bool], np.ndarray | None] = {}
     ds_windows_cache = dp_static.ds_windows_cache
     persistent_timing = options.persistent_timing_cache
     snap_s = options.arrival_snap_s
     speed_frac = options.speed_fraction
     dt_f = float(cfg.dt_s)
     buf_f = float(cfg.time_buffer_s)
+
+    def custom_timed_edge_rows(
+        source: int, end: int, is_first: bool, is_last: bool, clock: int,
+    ) -> tuple[frozenset[int] | None, float]:
+        """Evaluate graph.rows(Volume4D(...)) directly when graph.rows is overridden on the instance."""
+        parts = graph.parts(cells[source], cells[end], is_first, is_last)
+        assert parts is not None
+        ds = tuple(p.duration for p in parts)
+        rids: set[int] = set()
+        stamp = float(clock)
+        blocked = False
+        for part, arrival in zip(
+            parts,
+            edge_end_times(stamp, ds, options.arrival_snap_s, options.speed_fraction),
+            strict=True,
+        ):
+            if not blocked:
+                vol_rows = graph.rows(
+                    Volume4D(
+                        part.shape,
+                        stamp - cfg.time_buffer_s,
+                        arrival + cfg.time_buffer_s,
+                        terminal_id=part.terminal_id,
+                    ),
+                )
+                if forbidden_rows and not vol_rows.isdisjoint(forbidden_rows):
+                    blocked = True
+                elif positive_keys:
+                    for r in vol_rows:
+                        rid = pos_row_to_id.get(r)
+                        if rid is not None:
+                            rids.add(rid)
+            stamp = arrival
+        return (None if blocked else (frozenset(rids) if rids else _EMPTY_INT_FROZENSET)), stamp
 
     def ds_windows_arrays(ds: tuple[float, ...], step_ticks: int) -> tuple[np.ndarray, np.ndarray]:
         """Compute, validate, and incrementally extend subpart reservation period arrays per clock."""
@@ -2395,7 +2479,7 @@ def _certificates_with_handoff(
         return new_starts, new_stops
 
     def claim_series(source: int, end: int, is_last: bool) -> tuple[np.ndarray, np.ndarray] | None:
-        """Return per-tick CSR positive row IDs claimed by one suffix edge, or None if blocked."""
+        """Return per-tick CSR positive row IDs claimed by one suffix edge, or None if statically blocked."""
         nonlocal stamp_cursor
         key = (source, end, is_last)
         cached = claim_series_cache.get(key)
@@ -2409,80 +2493,214 @@ def _certificates_with_handoff(
             claim_series_blocked.add(key)
             return None
         ds, step_ticks, footprints = static_edge
-        win_starts, win_stops = ds_windows_arrays(ds, step_ticks)
+        if custom_rows:
+            blk_arr = np.zeros(ticks, dtype=np.uint8)
+            any_blk = False
+            offsets = np.empty(ticks + 1, dtype=np.int32)
+            offsets[0] = 0
+            rids_list: list[int] = []
+            for t_idx, clock in enumerate(range(base_tick, horizon + 1)):
+                _check_deadline(deadline)
+                edge_rids, end_stamp = custom_timed_edge_rows(source, end, False, is_last, clock)
+                _require(end_stamp == clock + step_ticks, "suffix_clock_drift")
+                if edge_rids is None:
+                    blk_arr[t_idx] = 1
+                    any_blk = True
+                elif edge_rids:
+                    for rid in edge_rids:
+                        suffix_mask[rid] = 1
+                        rids_list.append(rid)
+                offsets[t_idx + 1] = len(rids_list)
+            csr_entry = (
+                (offsets, np.asarray(rids_list, dtype=np.int32))
+                if rids_list
+                else _EMPTY_CSR
+            )
+            claim_series_cache[key] = csr_entry
+            claim_blocked_cache[key] = blk_arr if any_blk else None
+            return csr_entry
         part_offsets, part_space_ids = _edge_footprint_ids(
             dp_static, (source, end, False, is_last), footprints,
         )
-        if n_priced_sids == 0 or not _any_priced_space_kernel(part_space_ids, space_row_offsets):
-            claim_series_cache[key] = _EMPTY_CSR
-            return _EMPTY_CSR
-        active_list = [
-            p_idx
-            for p_idx in range(len(footprints))
-            if _any_priced_space_kernel(
-                part_space_ids[int(part_offsets[p_idx]):int(part_offsets[p_idx + 1])],
-                space_row_offsets,
+        part_forb = (
+            tuple(
+                tuple(forbidden_by_space[sp] for sp in fp if sp in forbidden_by_space)
+                for fp in footprints
             )
-        ]
-        active_parts = np.asarray(active_list, dtype=np.int32)
-        offsets, rids, stamp_cursor = _build_edge_claim_csr_kernel(
-            win_starts, win_stops, part_offsets, part_space_ids, active_parts,
-            space_row_offsets, space_row_steps, space_row_rids,
-            suffix_mask, seen_stamp, stamp_cursor,
+            if forbidden_by_space
+            else ()
         )
-        csr_entry = (offsets, rids) if rids.shape[0] else _EMPTY_CSR
+        has_forb = any(part_forb)
+        has_prices = n_priced_sids > 0 and _any_priced_space_kernel(part_space_ids, space_row_offsets)
+        if not has_forb and not has_prices:
+            claim_series_cache[key] = _EMPTY_CSR
+            claim_blocked_cache[key] = None
+            return _EMPTY_CSR
+        win_starts, win_stops = ds_windows_arrays(ds, step_ticks)
+        blocked_arr: np.ndarray | None = None
+        if has_forb:
+            active_forb = tuple((idx, f_sets) for idx, f_sets in enumerate(part_forb) if f_sets)
+            blk_buf = np.zeros(ticks, dtype=np.uint8)
+            any_blk = False
+            for t_idx in range(ticks):
+                for p_idx, f_sets in active_forb:
+                    s_lo = int(win_starts[t_idx, p_idx])
+                    s_hi = int(win_stops[t_idx, p_idx])
+                    if any(step_idx in f_set for step_idx in range(s_lo, s_hi) for f_set in f_sets):
+                        blk_buf[t_idx] = 1
+                        any_blk = True
+                        break
+            if any_blk:
+                blocked_arr = blk_buf
+        if not has_prices:
+            csr_entry = _EMPTY_CSR
+        else:
+            active_list = [
+                p_idx
+                for p_idx in range(len(footprints))
+                if _any_priced_space_kernel(
+                    part_space_ids[int(part_offsets[p_idx]):int(part_offsets[p_idx + 1])],
+                    space_row_offsets,
+                )
+            ]
+            active_parts = np.asarray(active_list, dtype=np.int32)
+            # Collapse blocked tick windows to [start, start) so forbidden ticks leave suffix_mask untouched.
+            masked_stops = win_stops if blocked_arr is None else np.where(blocked_arr[:, None] != 0, win_starts, win_stops)
+            offsets, rids, stamp_cursor = _build_edge_claim_csr_kernel(
+                win_starts, masked_stops, part_offsets, part_space_ids, active_parts,
+                space_row_offsets, space_row_steps, space_row_rids,
+                suffix_mask, seen_stamp, stamp_cursor,
+            )
+            csr_entry = (offsets, rids) if rids.shape[0] else _EMPTY_CSR
         claim_series_cache[key] = csr_entry
+        claim_blocked_cache[key] = blocked_arr
         return csr_entry
 
     sink_spec = dp_static.sink_endpoint
-    if sink_spec.term_id is not None:
-        sink_term_arr = priced_term_arrays.get(sink_spec.term_id)
-        sink_has_prices = sink_term_arr is not None
-    else:
-        sink_term_arr = None
-        sink_has_prices = n_priced_sids > 0 and _any_priced_space_kernel(
-            dp_static.sink_space_ids, space_row_offsets,
-        )
-    if not sink_has_prices:
-        sink_offsets = _EMPTY_I32
-        sink_rids = _EMPTY_I32
-        sink_units = np.zeros(ticks, dtype=np.int64)
-        has_sink = False
-    else:
-        cached_sp = dp_static.sink_period_cache
-        cached_n = 0 if cached_sp is None else int(cached_sp[0].shape[0])
-        if cached_n >= ticks:
+    sink_blocked: np.ndarray | None = None
+    if custom_rows:
+        sink_offsets_arr = np.empty(ticks + 1, dtype=np.int32)
+        sink_offsets_arr[0] = 0
+        sink_rids_list: list[int] = []
+        sink_units = np.empty(ticks, dtype=np.int64)
+        sink_blk_buf = np.zeros(ticks, dtype=np.uint8)
+        any_sink_blk = False
+        for t_idx, clock in enumerate(range(base_tick, horizon + 1)):
             _check_deadline(deadline)
-            assert cached_sp is not None
-            sink_p_starts = cached_sp[0][:ticks]
-            sink_p_stops = cached_sp[1][:ticks]
-        else:
-            sink_p_starts = np.empty(ticks, dtype=np.int32)
-            sink_p_stops = np.empty(ticks, dtype=np.int32)
-            if cached_n > 0 and cached_sp is not None:
-                sink_p_starts[:cached_n] = cached_sp[0]
-                sink_p_stops[:cached_n] = cached_sp[1]
-            sink_dur = sink_spec.hover_s + sink_spec.dwell_s
-            for clock in range(base_tick + cached_n, horizon + 1):
-                _check_deadline(deadline)
-                t_idx = clock - base_tick
-                t0 = float(clock)
-                periods = terminal_claim_steps(t0, t0 + sink_dur, cfg)
-                sink_p_starts[t_idx] = periods.start
-                sink_p_stops[t_idx] = periods.stop
-            dp_static.sink_period_cache = (sink_p_starts, sink_p_stops)
-        if sink_term_arr is not None:
-            sink_offsets, sink_rids, sink_units = _build_endpoint_term_csr_kernel(
-                sink_p_starts, sink_p_stops, sink_term_arr[0], sink_term_arr[1],
-                pos_units, sink_mask, suffix_mask,
-            )
-        else:
-            sink_offsets, sink_rids, sink_units, stamp_cursor = _build_endpoint_space_csr_kernel(
-                sink_p_starts, sink_p_stops, dp_static.sink_space_ids,
-                space_row_offsets, space_row_steps, space_row_rids,
-                pos_units, sink_mask, suffix_mask, seen_stamp, stamp_cursor,
-            )
+            vol_rows = graph.rows(graph.endpoint(False, float(clock)))
+            if forbidden_rows and not vol_rows.isdisjoint(forbidden_rows):
+                sink_blk_buf[t_idx] = 1
+                any_sink_blk = True
+                sink_units[t_idx] = INF
+            else:
+                tick_rids: set[int] = set()
+                if positive_keys:
+                    for r in vol_rows:
+                        rid = pos_row_to_id.get(r)
+                        if rid is not None:
+                            tick_rids.add(rid)
+                acc_u = 0
+                for rid in tick_rids:
+                    sink_mask[rid] = 1
+                    suffix_mask[rid] = 1
+                    sink_rids_list.append(rid)
+                    acc_u += pos_units_list[rid]
+                sink_units[t_idx] = acc_u
+            sink_offsets_arr[t_idx + 1] = len(sink_rids_list)
+        sink_offsets = sink_offsets_arr if sink_rids_list else _EMPTY_I32
+        sink_rids = np.asarray(sink_rids_list, dtype=np.int32) if sink_rids_list else _EMPTY_I32
+        sink_blocked = sink_blk_buf if any_sink_blk else None
         has_sink = bool(sink_rids.shape[0])
+    else:
+        if sink_spec.term_id is not None:
+            sink_term_forb = forbidden_by_term.get(sink_spec.term_id)
+            sink_term_arr = priced_term_arrays.get(sink_spec.term_id)
+            sink_cell_forb: tuple[set[int], ...] = ()
+            sink_has_forb = bool(sink_term_forb)
+            sink_has_prices = sink_term_arr is not None
+        else:
+            sink_term_forb = None
+            sink_term_arr = None
+            sink_cell_forb = tuple(
+                forbidden_by_space[sp] for sp in sink_spec.spatial_cells if sp in forbidden_by_space
+            ) if forbidden_by_space else ()
+            sink_has_forb = bool(sink_cell_forb)
+            sink_has_prices = n_priced_sids > 0 and _any_priced_space_kernel(
+                dp_static.sink_space_ids, space_row_offsets,
+            )
+        if not sink_has_prices and not sink_has_forb:
+            sink_offsets = _EMPTY_I32
+            sink_rids = _EMPTY_I32
+            sink_units = np.zeros(ticks, dtype=np.int64)
+            has_sink = False
+        else:
+            cached_sp = dp_static.sink_period_cache
+            cached_n = 0 if cached_sp is None else int(cached_sp[0].shape[0])
+            if cached_n >= ticks:
+                _check_deadline(deadline)
+                assert cached_sp is not None
+                sink_p_starts = cached_sp[0][:ticks]
+                sink_p_stops = cached_sp[1][:ticks]
+            else:
+                sink_p_starts = np.empty(ticks, dtype=np.int32)
+                sink_p_stops = np.empty(ticks, dtype=np.int32)
+                if cached_n > 0 and cached_sp is not None:
+                    sink_p_starts[:cached_n] = cached_sp[0]
+                    sink_p_stops[:cached_n] = cached_sp[1]
+                sink_dur = sink_spec.hover_s + sink_spec.dwell_s
+                for clock in range(base_tick + cached_n, horizon + 1):
+                    _check_deadline(deadline)
+                    t_idx = clock - base_tick
+                    t0 = float(clock)
+                    periods = terminal_claim_steps(t0, t0 + sink_dur, cfg)
+                    sink_p_starts[t_idx] = periods.start
+                    sink_p_stops[t_idx] = periods.stop
+                dp_static.sink_period_cache = (sink_p_starts, sink_p_stops)
+            if sink_has_forb:
+                blk_buf = np.zeros(ticks, dtype=np.uint8)
+                any_blk = False
+                for t_idx in range(ticks):
+                    s_lo = int(sink_p_starts[t_idx])
+                    s_hi = int(sink_p_stops[t_idx])
+                    if sink_term_forb is not None and any(s in sink_term_forb for s in range(s_lo, s_hi)):
+                        blk_buf[t_idx] = 1
+                        any_blk = True
+                    elif sink_cell_forb and any(
+                        s in f_set for s in range(s_lo, s_hi) for f_set in sink_cell_forb
+                    ):
+                        blk_buf[t_idx] = 1
+                        any_blk = True
+                if any_blk:
+                    sink_blocked = blk_buf
+            if not sink_has_prices:
+                sink_offsets = _EMPTY_I32
+                sink_rids = _EMPTY_I32
+                sink_units = (
+                    np.where(sink_blocked != 0, INF, 0)
+                    if sink_blocked is not None
+                    else np.zeros(ticks, dtype=np.int64)
+                )
+                has_sink = False
+            else:
+                masked_sink_stops = (
+                    sink_p_stops
+                    if sink_blocked is None
+                    else np.where(sink_blocked != 0, sink_p_starts, sink_p_stops)
+                )
+                if sink_term_arr is not None:
+                    sink_offsets, sink_rids, sink_units = _build_endpoint_term_csr_kernel(
+                        sink_p_starts, masked_sink_stops, sink_term_arr[0], sink_term_arr[1],
+                        pos_units, sink_mask, suffix_mask,
+                    )
+                else:
+                    sink_offsets, sink_rids, sink_units, stamp_cursor = _build_endpoint_space_csr_kernel(
+                        sink_p_starts, masked_sink_stops, dp_static.sink_space_ids,
+                        space_row_offsets, space_row_steps, space_row_rids,
+                        pos_units, sink_mask, suffix_mask, seen_stamp, stamp_cursor,
+                    )
+                if sink_blocked is not None:
+                    sink_units[sink_blocked != 0] = INF
+                has_sink = bool(sink_rids.shape[0])
 
     def sequences(
         length: int, end: int, next_offset: int | None = None,
@@ -2507,10 +2725,18 @@ def _certificates_with_handoff(
 
     orig_spec = dp_static.origin_endpoint
     if orig_spec.term_id is not None:
+        orig_term_forb = forbidden_by_term.get(orig_spec.term_id)
         orig_term_arr = priced_term_arrays.get(orig_spec.term_id)
+        orig_cell_forb: tuple[set[int], ...] = ()
+        orig_has_forb = bool(orig_term_forb)
         orig_has_prices = orig_term_arr is not None
     else:
+        orig_term_forb = None
         orig_term_arr = None
+        orig_cell_forb = tuple(
+            forbidden_by_space[sp] for sp in orig_spec.spatial_cells if sp in forbidden_by_space
+        ) if forbidden_by_space else ()
+        orig_has_forb = bool(orig_cell_forb)
         orig_has_prices = n_priced_sids > 0 and _any_priced_space_kernel(
             dp_static.origin_space_ids, space_row_offsets,
         )
@@ -2518,7 +2744,8 @@ def _certificates_with_handoff(
     orig_dwell_s = orig_spec.dwell_s
     orig_offsets = _EMPTY_I32
     orig_rids = _EMPTY_I32
-    if orig_has_prices:
+    orig_dep_blocked: np.ndarray | None = None
+    if not custom_rows and (orig_has_prices or orig_has_forb):
         n_deps = max(0, last_departure - fg.base_step + 1)
         cached_op = dp_static.orig_period_cache
         cached_nd = 0 if cached_op is None else int(cached_op[0].shape[0])
@@ -2541,19 +2768,36 @@ def _certificates_with_handoff(
                 orig_p_starts[d_idx] = periods.start
                 orig_p_stops[d_idx] = periods.stop
             dp_static.orig_period_cache = (orig_p_starts, orig_p_stops)
-        if orig_term_arr is not None:
-            orig_offsets, orig_rids, _ = _build_endpoint_term_csr_kernel(
-                orig_p_starts, orig_p_stops, orig_term_arr[0], orig_term_arr[1],
-                pos_units, _EMPTY_U8, _EMPTY_U8,
-            )
-        else:
-            orig_offsets, orig_rids, _, stamp_cursor = _build_endpoint_space_csr_kernel(
-                orig_p_starts, orig_p_stops, dp_static.origin_space_ids,
-                space_row_offsets, space_row_steps, space_row_rids,
-                pos_units, _EMPTY_U8, _EMPTY_U8, seen_stamp, stamp_cursor,
-            )
+        if orig_has_forb:
+            dep_blk = np.zeros(n_deps, dtype=np.uint8)
+            any_dep_blk = False
+            for d_idx in range(n_deps):
+                s_lo = int(orig_p_starts[d_idx])
+                s_hi = int(orig_p_stops[d_idx])
+                if orig_term_forb is not None and any(s in orig_term_forb for s in range(s_lo, s_hi)):
+                    dep_blk[d_idx] = 1
+                    any_dep_blk = True
+                elif orig_cell_forb and any(
+                    s in f_set for s in range(s_lo, s_hi) for f_set in orig_cell_forb
+                ):
+                    dep_blk[d_idx] = 1
+                    any_dep_blk = True
+            if any_dep_blk:
+                orig_dep_blocked = dep_blk
+        if orig_has_prices:
+            if orig_term_arr is not None:
+                orig_offsets, orig_rids, _ = _build_endpoint_term_csr_kernel(
+                    orig_p_starts, orig_p_stops, orig_term_arr[0], orig_term_arr[1],
+                    pos_units, _EMPTY_U8, _EMPTY_U8,
+                )
+            else:
+                orig_offsets, orig_rids, _, stamp_cursor = _build_endpoint_space_csr_kernel(
+                    orig_p_starts, orig_p_stops, dp_static.origin_space_ids,
+                    space_row_offsets, space_row_steps, space_row_rids,
+                    pos_units, _EMPTY_U8, _EMPTY_U8, seen_stamp, stamp_cursor,
+                )
 
-    for suffix_links, prefix_links in zip(suffix_depths, prefixes, strict=True):
+    for stage_index, (suffix_links, prefix_links) in enumerate(zip(suffix_depths, prefixes, strict=True)):
         _check_deadline(deadline)
         if suffix_links > 1 or prefix_links > 0:
             _require(
@@ -2584,6 +2828,7 @@ def _certificates_with_handoff(
                 e0 = e1 = e2 = e3 = 0
                 s0_off = s0_rid = s1_off = s1_rid = s2_off = s2_rid = s3_off = s3_rid = _EMPTY_I32
                 n_series = 0
+                edge_blks: list[tuple[int, np.ndarray]] = []
                 for source, end, edge_j, _edge, is_last in sequence:
                     series = claim_series(source, end, is_last)
                     _require(series is not None, "missing_suffix_series")
@@ -2599,17 +2844,58 @@ def _certificates_with_handoff(
                         else:
                             e3, s3_off, s3_rid = elapsed, off_arr, rid_arr
                         n_series += 1
+                    blk = claim_blocked_cache.get((source, end, is_last))
+                    if blk is not None:
+                        edge_blks.append((elapsed, blk))
                     elapsed += int(durations[source, edge_j])
                     suffix_cost += int(costs[source, edge_j])
-                if elapsed >= ticks:
+                if elapsed >= ticks or seed_headings.size == 0:
                     continue
-                stamp_cursor = _seed_suffix_sequence_kernel(
-                    table, active, src, seed_headings, ticks - elapsed, suffix_cost, pos_units,
-                    has_sink, sink_offsets, sink_rids, sink_units, elapsed, n_series,
-                    e0, s0_off, s0_rid, e1, s1_off, s1_rid,
-                    e2, s2_off, s2_rid, e3, s3_off, s3_rid,
-                    seen_stamp, stamp_cursor,
-                )
+                if sink_blocked is None and not edge_blks:
+                    stamp_cursor = _seed_suffix_sequence_kernel(
+                        table, active, src, seed_headings, ticks - elapsed, suffix_cost, pos_units,
+                        has_sink, sink_offsets, sink_rids, sink_units, elapsed, n_series,
+                        e0, s0_off, s0_rid, e1, s1_off, s1_rid,
+                        e2, s2_off, s2_rid, e3, s3_off, s3_rid,
+                        seen_stamp, stamp_cursor,
+                    )
+                else:
+                    active_slices = [
+                        (e0, s0_off, s0_rid), (e1, s1_off, s1_rid),
+                        (e2, s2_off, s2_rid), (e3, s3_off, s3_rid),
+                    ][:n_series]
+                    for tick in range(ticks - elapsed):
+                        if sink_blocked is not None and sink_blocked[tick + elapsed] != 0:
+                            continue
+                        if edge_blks and any(blk_arr[tick + blk_off] != 0 for blk_off, blk_arr in edge_blks):
+                            continue
+                        if not has_sink and n_series == 0:
+                            val = suffix_cost
+                        elif n_series == 0:
+                            val = suffix_cost + int(sink_units[tick + elapsed])
+                        else:
+                            seen_rids: set[int] = set()
+                            acc = suffix_cost
+                            if has_sink:
+                                ts = tick + elapsed
+                                for pos in range(int(sink_offsets[ts]), int(sink_offsets[ts + 1])):
+                                    rid = int(sink_rids[pos])
+                                    if rid not in seen_rids:
+                                        seen_rids.add(rid)
+                                        acc += pos_units_list[rid]
+                            for e_off, e_offsets, e_rids in active_slices:
+                                te = tick + e_off
+                                for pos in range(int(e_offsets[te]), int(e_offsets[te + 1])):
+                                    rid = int(e_rids[pos])
+                                    if rid not in seen_rids:
+                                        seen_rids.add(rid)
+                                        acc += pos_units_list[rid]
+                            val = acc
+                        for h_val in seed_headings:
+                            h_idx = int(h_val)
+                            if val < table[tick, src, h_idx]:
+                                table[tick, src, h_idx] = val
+                        active[tick, src] = 1
         propagate(table, active, min_ticks_to_goal, targets, durations, costs, headings, allowed)
 
         if retain_bound and suffix_links == 1 and captured_bound is None:
@@ -2620,12 +2906,51 @@ def _certificates_with_handoff(
                     continue
                 arr = np.full(ticks, INF, dtype=np.int64)
                 for j_idx, tgt in enumerate(targets[src_idx]):
-                    if tgt < 0 or _static_edge_footprints(graph, dp_static, src_idx, int(tgt), True, False) is None:
+                    if tgt < 0:
+                        continue
+                    static_first = _static_edge_footprints(graph, dp_static, src_idx, int(tgt), True, False)
+                    if static_first is None:
                         continue
                     dur = int(durations[src_idx, j_idx])
                     if dur >= ticks:
                         continue
-                    cand = int(costs[src_idx, j_idx]) + table[dur:, int(tgt), int(headings[j_idx])]
+                    dest_vals = table[dur:, int(tgt), int(headings[j_idx])]
+                    cand = np.where(dest_vals >= INF, INF, int(costs[src_idx, j_idx]) + dest_vals)
+                    if forbidden_rows:
+                        if custom_rows:
+                            for tick in range(ticks - dur):
+                                if cand[tick] >= INF:
+                                    continue
+                                if tick % 256 == 0:
+                                    _check_deadline(deadline)
+                                rows_t, end_stamp = custom_timed_edge_rows(
+                                    src_idx, int(tgt), True, False, base_tick + tick,
+                                )
+                                _require(end_stamp == base_tick + tick + dur, "first_step_clock_drift")
+                                if rows_t is None:
+                                    cand[tick] = INF
+                        elif forbidden_by_space:
+                            f_ds, f_step_ticks, f_fps = static_first
+                            _require(f_step_ticks == dur, "first_step_clock_drift")
+                            first_forb = tuple(
+                                tuple(forbidden_by_space[sp] for sp in fp if sp in forbidden_by_space)
+                                for fp in f_fps
+                            )
+                            if any(first_forb):
+                                f_ws, f_we = ds_windows_arrays(f_ds, f_step_ticks)
+                                active_first_forb = tuple(
+                                    (idx, f_sets) for idx, f_sets in enumerate(first_forb) if f_sets
+                                )
+                                for tick in range(ticks - dur):
+                                    if cand[tick] >= INF:
+                                        continue
+                                    if any(
+                                        step_idx in f_set
+                                        for p_idx, f_sets in active_first_forb
+                                        for step_idx in range(int(f_ws[tick, p_idx]), int(f_we[tick, p_idx]))
+                                        for f_set in f_sets
+                                    ):
+                                        cand[tick] = INF
                     np.minimum(arr[: ticks - dur], cand, out=arr[: ticks - dur])
                 first_step_table[src_idx] = arr
             captured_bound = SuffixTableBound(
@@ -2665,12 +2990,11 @@ def _certificates_with_handoff(
         prefix_blocked: set[tuple[int, int, bool]] = set()
 
         def prefix_rows(source: int, edge: int, target: int, tick: int, first: bool) -> frozenset[int] | None:
-            """Price exact non-suffix positive row IDs for one prefix corridor link."""
+            """Price exact non-suffix positive row IDs for one prefix corridor link, or None if forbidden."""
             nonlocal stamp_cursor
             p_key = (source, edge, target, tick, first)
-            cached_p = prefix_rows_cache.get(p_key)
-            if cached_p is not None:
-                return cached_p
+            if p_key in prefix_rows_cache:
+                return prefix_rows_cache[p_key]
             ef_key = (source, target, first, False)
             if ef_key in prefix_blocked:
                 prefix_rows_cache[p_key] = None
@@ -2682,7 +3006,30 @@ def _certificates_with_handoff(
                 return None
             ds, step_ticks, footprints = static_edge
             _require(step_ticks == int(durations[source, edge]), "prefix_clock_drift")
+            if custom_rows:
+                c_rids, end_stamp = custom_timed_edge_rows(source, target, first, False, base_tick + tick)
+                _require(end_stamp == base_tick + tick + step_ticks, "prefix_clock_drift")
+                if c_rids is None:
+                    res = None
+                elif c_rids:
+                    filtered = frozenset(r for r in c_rids if not stage_suffix_mask[r])
+                    res = filtered if filtered else _EMPTY_INT_FROZENSET
+                else:
+                    res = _EMPTY_INT_FROZENSET
+                prefix_rows_cache[p_key] = res
+                return res
             win_starts, win_stops = ds_windows_arrays(ds, step_ticks)
+            if forbidden_by_space:
+                for part_idx, fp in enumerate(footprints):
+                    first_step = int(win_starts[tick, part_idx])
+                    stop_step = int(win_stops[tick, part_idx])
+                    for sp in fp:
+                        f_set = forbidden_by_space.get(sp)
+                        if f_set is not None and any(
+                            step_idx in f_set for step_idx in range(first_step, stop_step)
+                        ):
+                            prefix_rows_cache[p_key] = None
+                            return None
             part_offsets, part_space_ids = _edge_footprint_ids(dp_static, ef_key, footprints)
             if n_priced_sids == 0 or not _any_priced_space_kernel(part_space_ids, space_row_offsets):
                 prefix_rows_cache[p_key] = _EMPTY_INT_FROZENSET
@@ -2733,8 +3080,11 @@ def _certificates_with_handoff(
                 nt = int(tick + durations[source, j])
                 if nt >= ticks:
                     continue
+                rem_cost = int(table[nt, target, headings[j]])
+                if rem_cost >= INF:
+                    continue
                 spent = int(costs[source, j]) + physical
-                lower = spent + int(table[nt, target, headings[j]])
+                lower = spent + rem_cost
                 if lower >= best:
                     continue
                 if _static_edge_footprints(graph, dp_static, source, int(target), heading is None, False) is None:
@@ -2743,8 +3093,8 @@ def _certificates_with_handoff(
                 paid_sum = charged_sum
                 if prefix_links:
                     p_rows = prefix_rows(source, j, target, tick, heading is None)
-                    _require(p_rows is not None, "missing_prefix_rows")
-                    assert p_rows is not None
+                    if p_rows is None:
+                        continue
                     if p_rows:
                         paid = charged.union(p_rows)
                         paid_sum = sum(pos_units_list[r] for r in paid)
@@ -2771,27 +3121,45 @@ def _certificates_with_handoff(
         for dep_idx, departure in enumerate(range(fg.base_step, last_departure + 1)):
             _check_deadline(deadline)
             ground_steps = (departure - fg.base_step) * 4
-            if not orig_has_prices or orig_rids.shape[0] == 0:
-                origin_pos = _EMPTY_INT_FROZENSET
-                origin_pos_sum = 0
+            if custom_rows:
+                orig_vol_rows = graph.rows(graph.endpoint(True, departure * 4.0))
+                if forbidden_rows and not orig_vol_rows.isdisjoint(forbidden_rows):
+                    continue
+                if positive_keys:
+                    o_filtered = [
+                        rid
+                        for r in orig_vol_rows
+                        if (rid := pos_row_to_id.get(r)) is not None and not stage_suffix_mask[rid]
+                    ]
+                    origin_pos = frozenset(o_filtered) if o_filtered else _EMPTY_INT_FROZENSET
+                    origin_pos_sum = sum(pos_units_list[r] for r in origin_pos)
+                else:
+                    origin_pos = _EMPTY_INT_FROZENSET
+                    origin_pos_sum = 0
             else:
-                o_lo = int(orig_offsets[dep_idx])
-                o_hi = int(orig_offsets[dep_idx + 1])
-                if o_lo >= o_hi:
+                if orig_dep_blocked is not None and orig_dep_blocked[dep_idx] != 0:
+                    continue
+                if not orig_has_prices or orig_rids.shape[0] == 0:
                     origin_pos = _EMPTY_INT_FROZENSET
                     origin_pos_sum = 0
                 else:
-                    o_filtered = [
-                        int(orig_rids[idx])
-                        for idx in range(o_lo, o_hi)
-                        if not stage_suffix_mask[int(orig_rids[idx])]
-                    ]
-                    if o_filtered:
-                        origin_pos = frozenset(o_filtered)
-                        origin_pos_sum = sum(pos_units_list[r] for r in origin_pos)
-                    else:
+                    o_lo = int(orig_offsets[dep_idx])
+                    o_hi = int(orig_offsets[dep_idx + 1])
+                    if o_lo >= o_hi:
                         origin_pos = _EMPTY_INT_FROZENSET
                         origin_pos_sum = 0
+                    else:
+                        o_filtered = [
+                            int(orig_rids[idx])
+                            for idx in range(o_lo, o_hi)
+                            if not stage_suffix_mask[int(orig_rids[idx])]
+                        ]
+                        if o_filtered:
+                            origin_pos = frozenset(o_filtered)
+                            origin_pos_sum = sum(pos_units_list[r] for r in origin_pos)
+                        else:
+                            origin_pos = _EMPTY_INT_FROZENSET
+                            origin_pos_sum = 0
             origin_phys = 0
             for lane, cell, lane_steps in graph.origins:
                 start_clock = (departure + fg.takeoff_steps[0] + lane_steps) * 4
@@ -2826,8 +3194,13 @@ def _certificates_with_handoff(
                     best_total = lattice_floor
 
         total_floor = min(late_floor, root_floor)
-        _require(math.isfinite(total_floor), "nonfinite_total_floor")
-        upper = math.nextafter(margin - total_floor, math.inf)
+        _require(math.isfinite(total_floor) or total_floor == math.inf, "nonfinite_total_floor")
+        if total_floor == math.inf:
+            upper = -math.inf
+        elif math.isfinite(margin):
+            upper = math.nextafter(margin - total_floor, math.inf)
+        else:
+            upper = math.inf
         record: dict[str, object] = dict(
             flight=flight,
             suffix_links=suffix_links,
@@ -2862,10 +3235,27 @@ def _certificates_with_handoff(
                 if target < 0 or not allowed[heading, j] or next_tick >= ticks:
                     continue
                 if int(table[next_tick, target, headings[j]]) + int(costs[node, j]) == value:
-                    open_wall = _static_edge_footprints(graph, dp_static, node, int(target), False, False) is not None
-                    ties.append((not open_wall, int(target), next_tick, int(headings[j])))
+                    static_tie = _static_edge_footprints(graph, dp_static, node, int(target), False, False)
+                    open_wall = static_tie is not None
+                    hits_forbidden = False
+                    if open_wall and forbidden_rows:
+                        if custom_rows:
+                            tie_rows, _ = custom_timed_edge_rows(node, int(target), False, False, base_tick + tick)
+                            hits_forbidden = tie_rows is None
+                        elif forbidden_by_space:
+                            assert static_tie is not None
+                            t_ds, t_step_ticks, t_fps = static_tie
+                            t_ws, t_we = ds_windows_arrays(t_ds, t_step_ticks)
+                            hits_forbidden = any(
+                                step_idx in f_set
+                                for p_idx, fp in enumerate(t_fps)
+                                for sp in fp
+                                if (f_set := forbidden_by_space.get(sp)) is not None
+                                for step_idx in range(int(t_ws[tick, p_idx]), int(t_we[tick, p_idx]))
+                            )
+                    ties.append((not open_wall, hits_forbidden, int(target), next_tick, int(headings[j])))
             if ties:
-                _blocked, node, tick, heading = min(ties)
+                _blocked, _forb, node, tick, heading = min(ties)
                 path.append(cells[node])
                 continue
             found = False
@@ -2875,20 +3265,27 @@ def _certificates_with_handoff(
                 total_ticks = sum(int(durations[source, j]) for source, _, j, _, _ in sequence)
                 if tick + total_ticks >= ticks:
                     continue
+                if sink_blocked is not None and sink_blocked[tick + total_ticks] != 0:
+                    continue
                 elapsed = 0
                 charged_ids: set[int] = set()
                 air_cost = dest_fold_delta_units[d_idx]
+                blocked_seq = False
                 for source, end, j, _edge, is_last in sequence:
                     series = claim_series(source, end, is_last)
                     _require(series is not None, "missing_witness_series")
                     assert series is not None
+                    blk = claim_blocked_cache.get((source, end, is_last))
+                    if blk is not None and blk[tick + elapsed] != 0:
+                        blocked_seq = True
+                        break
                     if series is not _EMPTY_CSR:
                         s_off, s_rid = series
                         t_idx = tick + elapsed
                         charged_ids.update(s_rid[int(s_off[t_idx]):int(s_off[t_idx + 1])].tolist())
                     elapsed += int(durations[source, j])
                     air_cost += int(costs[source, j])
-                if tick + elapsed >= ticks:
+                if blocked_seq or tick + elapsed >= ticks:
                     continue
                 if has_sink:
                     t_idx = tick + elapsed
@@ -2907,6 +3304,16 @@ def _certificates_with_handoff(
 
         candidate = Route(flight, root[0], 0, root[1], winning_di, tuple(path), 0.0)
         route = graph.canonical_route(candidate, model)
+        need_escalation_probe = bool(forbidden_rows) and stage_index + 1 < len(suffix_depths)
+        endpoint_forbidden_hit = False
+        if route is not None:
+            if not route.claims.isdisjoint(forbidden_rows):
+                if need_escalation_probe:
+                    endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
+                route = None
+        elif need_escalation_probe:
+            endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
+        record["endpoint_forbidden_hit"] = endpoint_forbidden_hit
         if route is not None:
             retained = set(witness_charged)
             _require(retained.isdisjoint(prefix_paid), "prefix_suffix_row_overlap")
@@ -2917,11 +3324,15 @@ def _certificates_with_handoff(
                 reverse=True,
             )
             claims_cost = math.fsum(prices.get(row, 0.0) for row in route.claims)
-            gain = margin - (route.physical_cost + claims_cost)
-            _require(gain <= upper + 1e-8, "canonical_gain_exceeds_bound")
+            route_cost = route.physical_cost + claims_cost
+            _require(total_floor <= route_cost + 1e-8, "canonical_cost_below_floor")
+            gain = margin - route_cost if math.isfinite(margin) else math.inf
+            if math.isfinite(margin):
+                _require(gain <= upper + 1e-8, "canonical_gain_exceeds_bound")
             _require(graph.intent(route).volumes[-1].t_start == tick + base_tick, "arrival_clock_mismatch")
             record.update(
                 omitted_rows=omitted,
+                canonical_cost=route_cost,
                 canonical_gain=gain,
                 canonical_physical=route.physical_cost,
                 canonical_claim_cost=claims_cost,
@@ -2948,8 +3359,8 @@ def build_suffix_table_bound(
     - graph (ZetaGraph): flight graph and exact reservation/timing authority.
     - prices (Mapping[RowKey, float]): full frozen dual vector.
     - model (CostModel): physical cost weights.
-    - margin (float): target cost threshold (e.g., M - pi_f).
-    - forbidden_rows (AbstractSet[RowKey]): hard-excluded capacity rows (must be empty).
+    - margin (float): target or incumbent cost cutoff, or math.inf when unbounded.
+    - forbidden_rows (AbstractSet[RowKey]): hard-excluded capacity rows.
     - deadline (float | None): optional monotonic cutoff.
     - max_table_states (int): dense table state ceiling.
 
@@ -2984,6 +3395,7 @@ def run_endpoint_dp_check(
     forbidden_rows: AbstractSet[RowKey] = frozenset(),
     known_routes: AbstractSet[Route] = frozenset(),
     *,
+    incumbent_cost: float = math.inf,
     deadline: float | None = None,
 ) -> EndpointDPOutcome:
     """
@@ -2996,6 +3408,7 @@ def run_endpoint_dp_check(
     - settings (SearchSettings): physical cost weights, target_cost, epsilon, and gain_stop.
     - forbidden_rows (AbstractSet[RowKey]): hard-excluded reservations.
     - known_routes (AbstractSet[Route]): canonical routes already in the master pool.
+    - incumbent_cost (float): best full-price feasible route cost found so far, or math.inf.
     - deadline (float | None): monotonic cutoff shared with Zeta*.
 
     Return
@@ -3003,24 +3416,30 @@ def run_endpoint_dp_check(
     - output (EndpointDPOutcome): witness route, exact-price cost floor, and 1-leg SuffixTableBound.
     """
     started = time.perf_counter()
-    if settings.target_cost is None or not graph.options.early_return:
-        return EndpointDPOutcome(
-            None, -math.inf, math.inf, None, 0, time.perf_counter() - started, declined_reason="no_early_return_target",
-        )
     if deadline is not None and (not math.isfinite(deadline) or started >= deadline):
         return EndpointDPOutcome(
             None, -math.inf, math.inf, None, 0, time.perf_counter() - started, declined_reason="deadline",
         )
 
-    margin = float(settings.target_cost)
-    model = settings.model
     opt = graph.options
+    early_return = opt.early_return and settings.target_cost is not None
+    margin = float(settings.target_cost) if early_return else float(incumbent_cost)
+    tol = min(1e-7, settings.epsilon * 0.1)
+    model = settings.model
     total_states = 0
     two_end_used = False
     captured_bound: SuffixTableBound | None = None
     best_route: Route | None = None
     best_floor = -math.inf
     best_upper = math.inf
+
+    def _upper_from_floor(floor_val: float) -> float:
+        """Compute reduced-cost upper bound relative to target_cost when present."""
+        if floor_val == math.inf:
+            return -math.inf
+        if settings.target_cost is not None and math.isfinite(floor_val):
+            return math.nextafter(float(settings.target_cost) - floor_val, math.inf)
+        return math.inf
 
     try:
         edge_radius = opt.connection_radius_m + 1e-7
@@ -3056,40 +3475,62 @@ def run_endpoint_dp_check(
             total_states += stage_states
             best_route = first_route
             best_floor = float(first["priced_cost_floor"])  # type: ignore[arg-type]
-            best_upper = float(first["upper_gain"])  # type: ignore[arg-type]
+            best_upper = _upper_from_floor(best_floor)
 
-            first_gain = float(first.get("canonical_gain", -math.inf))  # type: ignore[arg-type]
+            first_cost = float(first.get("canonical_cost", math.inf))  # type: ignore[arg-type]
+            first_gain = (
+                float(settings.target_cost) - first_cost
+                if settings.target_cost is not None and math.isfinite(first_cost)
+                else -math.inf
+            )
             first_claim_cost = float(first.get("canonical_claim_cost", math.inf))  # type: ignore[arg-type]
             first_improves = (
-                first_route is not None
+                early_return
+                and first_route is not None
                 and first_route not in known_routes
                 and first_gain > settings.epsilon
                 and settings.accepts(first_route.physical_cost, first_claim_cost)
             )
             effective_stop = max(settings.epsilon, settings.gain_stop)
-            if (
-                deep_supported
-                and first_route is not None
-                and not first_improves
-                and best_upper >= effective_stop
-            ):
-                supporting = _endpoint_row_union(graph, first_route)
-                omitted = first.get("omitted_rows", ())
-                recoverable = math.fsum(
-                    p for p, row in omitted  # type: ignore[misc]
-                    if row in supporting
-                )
-                if recoverable >= best_upper - effective_stop:
-                    try:
-                        second, refined_route, _ = next(series)
-                        two_end_used = True
-                        total_states += stage_states
-                        second_floor = float(second["priced_cost_floor"])  # type: ignore[arg-type]
-                        if second_floor >= best_floor:
-                            best_floor = second_floor
-                            best_upper = float(second["upper_gain"])  # type: ignore[arg-type]
-                        if refined_route is not None:
-                            refined_gain = float(second.get("canonical_gain", -math.inf))  # type: ignore[arg-type]
+            endpoint_forbidden_hit = bool(first.get("endpoint_forbidden_hit", False))
+            should_escalate = False
+            if deep_supported and best_floor < math.inf:
+                gap_needed: float | None = None
+                if early_return:
+                    if not first_improves and best_upper >= effective_stop:
+                        gap_needed = best_upper - effective_stop
+                else:
+                    active_best = min(float(incumbent_cost), first_cost)
+                    if not (math.isfinite(active_best) and best_floor >= active_best - tol):
+                        gap_needed = (active_best - best_floor) - tol
+                if gap_needed is not None:
+                    if endpoint_forbidden_hit:
+                        should_escalate = True
+                    elif math.isfinite(gap_needed) and first_route is not None:
+                        omitted = first.get("omitted_rows", ())
+                        if not omitted:
+                            should_escalate = gap_needed <= 0.0
+                        else:
+                            supporting = _endpoint_row_union(graph, first_route)
+                            recoverable = math.fsum(
+                                p for p, row in omitted  # type: ignore[misc]
+                                if row in supporting
+                            )
+                            should_escalate = recoverable >= gap_needed
+
+            if should_escalate:
+                try:
+                    second, refined_route, _ = next(series)
+                    two_end_used = True
+                    total_states += stage_states
+                    second_floor = float(second["priced_cost_floor"])  # type: ignore[arg-type]
+                    if second_floor >= best_floor:
+                        best_floor = second_floor
+                        best_upper = _upper_from_floor(best_floor)
+                    if refined_route is not None:
+                        refined_cost = float(second.get("canonical_cost", math.inf))  # type: ignore[arg-type]
+                        if early_return:
+                            refined_gain = float(settings.target_cost) - refined_cost
                             refined_claim_cost = float(second.get("canonical_claim_cost", math.inf))  # type: ignore[arg-type]
                             refined_improves = (
                                 refined_route not in known_routes
@@ -3102,8 +3543,10 @@ def run_endpoint_dp_check(
                                 or (refined_improves == first_improves and refined_gain > first_gain)
                             ):
                                 best_route = refined_route
-                    except (_DeclineEndpointDP, TimeoutError):
-                        pass
+                        elif best_route is None or refined_cost < first_cost:
+                            best_route = refined_route
+                except (_DeclineEndpointDP, TimeoutError):
+                    pass
     except (_DeclineEndpointDP, TimeoutError) as exc:
         return EndpointDPOutcome(
             best_route,

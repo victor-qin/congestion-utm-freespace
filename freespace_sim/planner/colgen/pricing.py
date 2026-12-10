@@ -142,14 +142,12 @@ class DualView:
 
     __slots__ = (
         "_cell",
-        "_cell_steps",
         "_duals",
         "_gpu_visit_prices",
         "_gpu_summary",
         "_max_negative_credit",
         "_offsets",
         "_terminal",
-        "_terminal_steps",
     )
 
     def __init__(
@@ -196,22 +194,6 @@ class DualView:
         self._cell = {resource: _prefix_series(values) for resource, values in cell_values.items()}
         self._terminal = {
             terminal_id: _prefix_series(values) for terminal_id, values in terminal_values.items()
-        }
-        # The same buckets, kept rather than discarded, so a per-flight consumer
-        # (`dp_prepare.prepare_duals`) can enumerate the resources IT owns instead of scanning
-        # every global row -- an O(flights x rows) cost that grows with the master while each
-        # flight stays the same size.
-        #
-        # These are the accumulated values, not a recomputation: `prefix[k+1] - prefix[k]`
-        # would recover a DIFFERENT float, which `prepare_duals`' docstring forbids.  Tuples
-        # rather than dicts because they are smaller and immutable, and pricing reads one view
-        # from several flights concurrently.
-        self._cell_steps = {
-            resource: tuple(sorted(values.items())) for resource, values in cell_values.items()
-        }
-        self._terminal_steps = {
-            terminal_id: tuple(sorted(values.items()))
-            for terminal_id, values in terminal_values.items()
         }
 
     @property

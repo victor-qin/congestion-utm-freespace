@@ -428,16 +428,19 @@ Stacking `max_expansions=250_000`, `queue_destination_check=True`, `endpoint_dp_
 (`endpoint_dp_after=2_000`, `<= 255` links, `<= 64M` states), and `endpoint_dp_table_handoff=True`
 on top of PR #171 Improvements 1–3 (`ClosestFirstQueue` `0.001` + `zeta_pricing_gain_stop=0.001`,
 `min_norm_duals=True`, and online Hex-distance `hub_distance=True`) eliminated every remaining
-250k expansion/label cap (`0/400` capped flights across Seeds 0, 1, and 2 in Rounds 1 and 2).
-On Seed 2 (`08ece746bde91864…`, 12 workers, 2 rounds), retaining the `1-leg` Endpoint DP table on
+250k expansion/label cap (`0/400` capped flights across local 12-worker Rounds 1 and 2 sweeps on
+Seeds 0, 1, and 2 in `.agent/faa400-queued/round2-top10/cohort/`).
+On Seed 2 (`08ece746bde91864…`, 12 workers, 2 rounds, one guarded full solve per arm in
+`.agent/faa400-queued/round2-top10/cohort/guided-pr171/`), retaining the `1-leg` Endpoint DP table on
 fallback resolved mid-route-congested Flight `608` (`227,949` expansions / `250,000` labels /
 `17.14 s` cap -> `2,282` expansions / `3,115` labels / `0.59 s`, `+5.0622` bypass at `dep = 259`),
-and leaving `arrival_pruning="off"` strictly outperformed `arrival_pruning="eager"` (`105.91 s`
-vs `108.15 s` full solve; `48.80 s` vs `50.28 s` R1+R2 pricing; `129.74 s` vs `141.79 s` summed
+and leaving `arrival_pruning="off"` outperformed `arrival_pruning="eager"` (`105.91 s`
+vs `108.15 s` single-run solve; `48.80 s` vs `50.28 s` R1+R2 pricing; `129.74 s` vs `141.79 s` summed
 worker CPU; `24.38 GiB` vs `25.64 GiB` peak tree RSS) at the identical post-Round-2 certified
 maximization LP gap of **0.02508%** (`LP = 3,988,743.57`, `UB = 3,989,744.13`) and final 2-round
 integer objective **3,988,024.74** (`400/400` served, `0` collisions, **0.04311%** global integer
-gap).
+gap). `arrival_pruning != "off"` is rejected when `endpoint_dp_check` and
+`endpoint_dp_table_handoff` are both enabled.
 
 ## Comparing fleet policies
 

@@ -7,8 +7,9 @@ Durable record of mistakes likely to recur between PRs. Format follows the `CONT
   prefix `positive_paid` double-counts 4D buffered cell/time rows shared across `(Link L-1, Link L)`
   and `(Link L, hover)` unless live `paid` rows are discounted by role: subtract live `paid ∩ suffix_keys`
   when `terminal=False`, subtract only live `paid ∩ sink_keys` when `terminal=True` (so `Link L-1 \ hover`
-  charges are not falsely refunded at the destination), and deduct sub-`epsilon` exact units withheld by
-  `price_snap` so floors stay admissible in snapped search space. Files:
+  charges are not falsely refunded at the destination), deduct sub-`epsilon` exact units withheld by
+  `price_snap`, and include Zeta*'s `+1e-7` edge-connection slack on minimum root-to-goal distance
+  gates so boundary 1-link hops cannot slip inside a `>=2`-link table. Files:
   `freespace_sim/planner/zeta/{endpoint_dp,compact}.py`, `tests/test_zeta_search.py`.
 
 - 2026-12-09T21:35Z [CODE] `signal.pthread_sigmask(SIG_BLOCK, ...)` is inherited across `fork`

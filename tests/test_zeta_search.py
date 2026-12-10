@@ -2691,6 +2691,7 @@ def _endpoint_dp_corridor_graph(
     )
 
     def pt(cell: tuple[int, int]):
+        """Map axial hex coordinates into the test region on the ground plane."""
         x, y = hg.hex_center(*cell, hg.circumradius(cfg))
         return vec(x + 6_000.0, y + 6_000.0, cfg.ground_level_m)
 
@@ -3029,6 +3030,31 @@ def test_endpoint_dp_table_handoff_reorders_queue_and_matches_worker_pool() -> N
     assert serial.reason == "improving_column" and serial.column is not None
     assert serial.endpoint_dp_checks == 1 and serial.endpoint_dp_stops == 0 and serial.endpoint_dp_handoffs == 1
     assert serial.reduced_cost >= 1.0 - 1e-6
+    assert serial.bound_pruned > 0
+
+    no_handoff_graph = ZetaGraph(
+        graph.fg, graph.cfg, graph.row_index, replace(graph.options, endpoint_dp_table_handoff=False),
+    )
+    no_handoff = price_zeta(no_handoff_graph, duals, pi_f, params, known_columns=known)
+    assert no_handoff.endpoint_dp_checks == 1 and no_handoff.endpoint_dp_handoffs == 0
+    assert serial.expanded < no_handoff.expanded
+
+    uncompiled_graph = ZetaGraph(
+        graph.fg,
+        graph.cfg,
+        graph.row_index,
+        replace(
+            graph.options,
+            compiled_search=False,
+            compiled_loop=False,
+            compiled_history=False,
+            compiled_route_coverage=False,
+            native_state_index=False,
+        ),
+    )
+    uncompiled = price_zeta(uncompiled_graph, duals, pi_f, params, known_columns=known)
+    assert uncompiled.endpoint_dp_handoffs == 1 and uncompiled.reason == "improving_column"
+    assert uncompiled.reduced_cost == pytest.approx(serial.reduced_cost, abs=1e-6)
 
     fid = graph.fg.request.flight_id
     with ZetaPricingPool({fid: graph}, replace(params, n_pricing_workers=1)) as pool:
@@ -3047,3 +3073,285 @@ def test_endpoint_dp_table_handoff_reorders_queue_and_matches_worker_pool() -> N
     )
     assert sweep.flight_records[0]["endpoint_dp_handoffs"] == 1
     assert sweep.flight_records[0]["endpoint_dp_s"] == worker.endpoint_dp_s > 0.0
+
+
+def test_endpoint_dp_p1_soundness_bugs(monkeypatch) -> None:
+    """Guard 1-link float slack, tight max_detour_factor/downward fold rounding, and inadmissible DP floors."""
+    from freespace_sim.planner.zeta import endpoint_dp as ep_mod
+    from freespace_sim.planner.zeta.compact import _RowTable
+    from freespace_sim.planner.zeta.endpoint_dp import EndpointDPOutcome, build_suffix_table_bound, run_endpoint_dp_check
+    from freespace_sim.planner.zeta.model import SearchSettings
+    from freespace_sim.planner.zeta.price_floor import prepare_price_floor
+
+    base_graph, base_params = _endpoint_dp_corridor_graph()
+
+    # P1 #1: 1-link boundary flight where Euclidean dist exceeds connection_radius_m by +2.27e-13 m
+    # while Zeta* connects origin to destination in a single cruise link (<= connection_radius_m + 1e-8).
+    cfg_short = replace(base_graph.cfg, max_ground_delay_s=8.0, max_detour_factor=10.0)
+    circum_r = hg.circumradius(cfg_short)
+    knight_rad = 3.0 * circum_r
+
+    def short_pt(cell: tuple[int, int]):
+        """Map axial hex coordinates into the test region for the 1-link boundary check."""
+        x, y = hg.hex_center(*cell, circum_r)
+        return vec(x + 6_000.0, y + 6_000.0, cfg_short.ground_level_m)
+
+    hub = Terminal("p1_short_hub#0", capacity=40, radius=180.0)
+    req_short = FlightRequest(201, short_pt((0, 40)), short_pt((-4, 40)), 200.0, 200.0, origin_terminal=hub)
+    fg_short = build_flight_graph(req_short, cfg_short, [(req_short.origin, hub)], base_params)
+    ri_short = network_mod.RowIndex()
+    ri_short.register_terminal(hub)
+    short_graph = ZetaGraph(fg_short, cfg_short, ri_short, replace(base_graph.options, connection_radius_m=knight_rad))
+    min_root_dist = min(
+        math.dist(short_graph.point(cell), short_graph.point(short_graph.destinations[0][1]))
+        for _, cell, _ in short_graph.origins
+    )
+    assert 0.0 < min_root_dist - knight_rad < 1e-7
+    assert any(len(s.cell_path) == 2 for s in short_graph.seed_columns(base_params))
+    short_model = cost_model(cfg_short, base_params)
+    assert build_suffix_table_bound(short_graph, {}, short_model, margin=100.0) is None
+    short_outcome = run_endpoint_dp_check(
+        short_graph, {}, SearchSettings(short_model, base_params.epsilon, 100.0),
+    )
+    assert short_outcome.declined_reason == "route_too_short"
+
+    # P1 #2: Tight max_detour_factor=1.3 makes HistoryGuard.margin None, yet Endpoint DP does not use
+    # HistoryGuard and must still settle the flight; SuffixTableBound must use downward-rounded lane_fold_m.
+    cfg_tight = replace(base_graph.cfg, max_ground_delay_s=8.0, max_detour_factor=1.3)
+    fg_tight = build_flight_graph(base_graph.fg.request, cfg_tight, [(base_graph.fg.request.origin, base_graph.fg.request.origin_terminal)], base_params)
+    tight_graph = ZetaGraph(fg_tight, cfg_tight, base_graph.row_index, replace(base_graph.options, endpoint_dp_after=2))
+    tight_model = cost_model(cfg_tight, base_params)
+    assert HistoryGuard(tight_graph, tight_model, {}).margin(tight_graph.origins[0][0], None) is None
+    tight_seed = tight_graph.seed_columns(base_params)[0]
+    tight_outcome = run_endpoint_dp_check(
+        tight_graph,
+        {},
+        SearchSettings(tight_model, base_params.epsilon, tight_seed.delay_s - 0.5, gain_stop=0.001),
+    )
+    assert tight_outcome.declined_reason is None and tight_outcome.suffix_bound is not None
+    from freespace_sim.volumes import fold_corners_to_columns
+    target_pt = np.asarray(tight_graph.point(tight_graph.destinations[0][1]))
+    for lane_id, start_cell, _ in tight_graph.origins:
+        start_pt = np.asarray(tight_graph.point(start_cell))
+        folded = fold_corners_to_columns(
+            [start_pt, target_pt],
+            tight_graph.fg.request.origin,
+            tight_graph.fg.request.dest,
+            tight_graph.fg.origin_terminal,
+            tight_graph.fg.dest_terminal,
+            tight_graph.cfg,
+        )
+        exact_fold = sum(
+            Fraction(float(v))
+            for v in np.linalg.norm(np.asarray([folded[0][:2] - start_pt[:2], tight_graph.fg.request.dest[:2] - target_pt[:2]]), axis=1)
+        )
+        assert Fraction(tight_outcome.suffix_bound.lane_fold_m[lane_id]) <= exact_fold
+    rt = _RowTable({}, frozenset())
+    neg, err = prepare_price_floor(())
+    tight_outcome.suffix_bound.bind(rt.rows, {}, neg, err, tol=1e-7)
+    st0 = _replay_prefix_states(tight_graph, tight_seed, {}, rt)[0]
+    ctx = st0["context"]
+    inflated_ctx = (*ctx[:5], ctx[5] + 500.0)  # type: ignore[index]
+    assert tight_outcome.suffix_bound.floor_ids(
+        st0["cell"], inflated_ctx, st0["stamp"], st0["length"], st0["positive"],  # type: ignore[arg-type]
+        st0["paid"], st0["terminal"], st0["first"], st0["heading"],  # type: ignore[arg-type]
+    ) == tight_outcome.suffix_bound.floor_ids(
+        st0["cell"], ctx, st0["stamp"], st0["length"], st0["positive"],  # type: ignore[arg-type]
+        st0["paid"], st0["terminal"], st0["first"], st0["heading"],  # type: ignore[arg-type]
+    )
+    tight_hover_row = next(
+        r for r in sorted(tight_graph.rows(tight_graph.intent(tight_seed).volumes[-1])) if r.kind == "cell"
+    )
+    tight_duals = {
+        RowKey(("cell", tight_hover_row[1], tight_hover_row[2], tight_hover_row[3], tight_hover_row.step + k)): 40.0
+        for k in range(-10, 20)
+    }
+    tight_res = price_zeta(
+        tight_graph, tight_duals, base_params.M - (tight_seed.delay_s + 2.0), base_params, known_columns=(tight_seed,),
+    )
+    assert tight_res.complete and tight_res.reason == "no_improvement" and tight_res.endpoint_dp_stops == 1
+
+    # P1 #3: An inadmissible dp_outcome.cost_floor > active_cost + 1e-8 must raise AssertionError
+    # rather than silently ignoring cost_floor and installing suffix_bound.
+    real_bound = build_suffix_table_bound(base_graph, {}, cost_model(base_graph.cfg, base_params), margin=200.0)
+    assert real_bound is not None
+    base_seed = base_graph.seed_columns(base_params)[0]
+    hover_row = next(r for r in sorted(base_graph.rows(base_graph.intent(base_seed).volumes[-1])) if r.kind == "cell")
+    stall_duals = {
+        RowKey(("cell", hover_row[1], hover_row[2], hover_row[3], hover_row.step + k)): 40.0
+        for k in range(-10, 20)
+    }
+    bad_floor = base_seed.delay_s + math.fsum(stall_duals.get(r, 0.0) for r in base_seed.claims) + 5.0
+    monkeypatch.setattr(
+        ep_mod,
+        "run_endpoint_dp_check",
+        lambda *_a, **_kw: EndpointDPOutcome(None, bad_floor, -5.0, real_bound, 100, 0.01),
+    )
+    with pytest.raises(AssertionError, match="cost floor"):
+        price_zeta(base_graph, stall_duals, base_params.M - (bad_floor - 4.0), base_params, known_columns=(base_seed,))
+
+
+def test_endpoint_dp_p2_and_terminal_label_fixes(queued_landing_case, monkeypatch) -> None:
+    """Verify non-improving queued terminal updates/dedup, option gate, memory caps, 2-end witness, 64-bit threshold, and finish() override."""
+    from freespace_sim.planner.colgen import zeta_solver
+    from freespace_sim.planner.colgen.zeta_pool import SEARCH_BYTES_PER_LABEL
+    from freespace_sim.planner.zeta import SearchSettings, endpoint_dp as ep_mod, search
+    from freespace_sim.planner.zeta.endpoint_dp import EndpointDPOutcome, run_endpoint_dp_check
+
+    # 1. Terminal label fix: non-improving queued destination updates incumbent immediately on cap
+    # and never triggers a second canonical_route check when that terminal label later pops.
+    q_graph, q_params, q_routes, q_prices = queued_landing_case
+    q_model = cost_model(q_graph.cfg, q_params)
+    nominal = min(q_routes, key=lambda c: c.delay_s)
+    nom_cost = nominal.delay_s + math.fsum(q_prices.get(r, 0.0) for r in nominal.claims)
+    # Set target_cost strictly below EVERY route's full cost so every generated destination is non-improving,
+    # while pre-hover cruise floor (0.0) is < target_cost so search queues the terminal label and keeps exploring.
+    min_full_cost = min(c.delay_s + math.fsum(q_prices.get(r, 0.0) for r in c.claims) for c in q_routes)
+    low_target = min_full_cost - 0.5
+    assert low_target > 1.0
+
+    # Record non-improving queued destination immediately before the terminal label pops
+    # (both when queue floor certifies no_improvement and when max_expansions caps the search).
+    no_seed_graph = ZetaGraph(
+        q_graph.fg,
+        q_graph.cfg,
+        q_graph.row_index,
+        replace(q_graph.options, queue_destination_check=True, lazy_successors=False),
+    )
+    no_seed_graph.prepare()
+    monkeypatch.setattr(no_seed_graph, "seed_routes", lambda *_a, **_kw: ())
+    probe_full = search(no_seed_graph, q_prices, SearchSettings(q_model, q_params.epsilon, low_target))
+    assert probe_full.queued_destination_checks >= 1
+    assert probe_full.route is not None and probe_full.priced_cost == pytest.approx(nom_cost)
+
+    # Also test capping at high target (where queue does not immediately close on no_improvement,
+    # yet every route's full cost exceeds target so queued destination is non-improving).
+    shared_landing = max(row for row in nominal.claims if row[1:3] == q_graph.fg.dest_cell)
+    assert all(shared_landing in c.claims for c in q_routes)
+    high_landing_prices = {shared_landing: 25.0, min(nominal.claims): -1e-5}
+    high_nom_cost = nominal.delay_s + math.fsum(high_landing_prices.get(r, 0.0) for r in nominal.claims)
+    mid_target = 10.0  # > delayed cruise roots (4.0, 8.0), < every route's full landing cost (>= 25.0)
+    no_seed_graph.options = replace(no_seed_graph.options, max_expansions=2)
+    cap_res = search(no_seed_graph, high_landing_prices, SearchSettings(q_model, q_params.epsilon, mid_target))
+    assert cap_res.reason == "search_cap" and cap_res.queued_destination_checks >= 1
+    assert cap_res.route is not None and cap_res.priced_cost <= high_nom_cost + 1e-9
+
+    # Running to exhaustion must canonicalize each terminal path once (at insertion), never again at pop.
+    no_seed_graph.options = replace(no_seed_graph.options, max_expansions=None)
+    real_canonical = no_seed_graph.canonical_route
+    canonical_calls: list[tuple[int, tuple[tuple[int, int], ...]]] = []
+
+    def count_canonical(route, mdl):
+        """Record each canonical_route invocation by (departure_step, cell_path)."""
+        res_c = real_canonical(route, mdl)
+        if res_c is not None:
+            canonical_calls.append((route.departure_step, route.cell_path))
+        return res_c
+
+    monkeypatch.setattr(no_seed_graph, "canonical_route", count_canonical)
+    exhausted = search(no_seed_graph, high_landing_prices, SearchSettings(q_model, q_params.epsilon, mid_target))
+    assert exhausted.complete and exhausted.reason == "no_improvement"
+    from collections import Counter
+    counts = Counter(canonical_calls)
+    assert counts and max(counts.values()) == 1
+
+    # 2. Option gate: arrival_pruning != 'off' cannot be combined with endpoint_dp_check + endpoint_dp_table_handoff.
+    base_graph, base_params = _endpoint_dp_corridor_graph(dest_q=22, max_ground_delay_s=12.0, overrun_hops=6, endpoint_dp_after=4)
+    for mode in ("eager", "lazy"):
+        with pytest.raises(ValueError, match="arrival_pruning"):
+            replace(base_graph.options, arrival_pruning=mode, endpoint_dp_check=True, endpoint_dp_table_handoff=True)
+    # Allowed when handoff is off or arrival_pruning is off.
+    assert replace(base_graph.options, arrival_pruning="eager", endpoint_dp_check=True, endpoint_dp_table_handoff=False).arrival_pruning == "eager"
+
+    # 3. Memory retention & solve_zeta memory budgeting:
+    # (a) endpoint_dp_table_handoff=False must not construct/retain SuffixTableBound.
+    no_hb_graph = ZetaGraph(
+        base_graph.fg, base_graph.cfg, base_graph.row_index, replace(base_graph.options, endpoint_dp_table_handoff=False),
+    )
+    base_model = cost_model(base_graph.cfg, base_params)
+    s0 = base_graph.seed_columns(base_params)[0]
+    out_no_hb = run_endpoint_dp_check(
+        no_hb_graph, {}, SearchSettings(base_model, base_params.epsilon, s0.delay_s + 5.0, gain_stop=0.001),
+    )
+    assert out_no_hb.declined_reason is None and out_no_hb.suffix_bound is None
+
+    # (b) solve_zeta with tight zeta_search_memory_bytes must tighten endpoint_dp_max_states and max_labels.
+    tight_budget = 64 * 2**20
+    solve_res = zeta_solver.solve_zeta(
+        [base_graph.fg.request],
+        base_graph.cfg,
+        [(base_graph.fg.request.origin, base_graph.fg.request.origin_terminal)],
+        replace(base_params, n_pricing_workers=0, max_iterations=1, zeta_search_memory_bytes=tight_budget, ip_time_limit_s=1.0),
+        options=replace(base_graph.options, max_labels=None, endpoint_dp_after=100),
+    )
+    eff_states = solve_res.stats["endpoint_dp_max_states"]
+    eff_labels = solve_res.stats["search_label_cap"]
+    assert 2 * eff_states * 8 + 100 * SEARCH_BYTES_PER_LABEL <= tight_budget
+    assert eff_states * 8 + eff_labels * SEARCH_BYTES_PER_LABEL <= tight_budget
+
+    # 4. 2-end witness selection: prefer an improving Stage-2 route over a higher-gain rejected Stage-1 route.
+    seeds = base_graph.seed_columns(base_params)
+    base_dep = s0.departure_step
+    s3 = base_graph.canonical_column(replace(s0, departure_step=base_dep + 3), base_model)
+    assert s3 is not None
+    s3_all = {
+        r for s in seeds
+        if (sl := base_graph.canonical_column(replace(s, departure_step=base_dep + 3), base_model)) is not None
+        for r in sl.claims
+    }
+    w_duals: dict[RowKey, float] = {
+        r: 5.0
+        for d in (base_dep, base_dep + 1, base_dep + 2)
+        for s in seeds
+        if (sd := base_graph.canonical_column(replace(s, departure_step=d), base_model)) is not None
+        for r in sorted(base_graph.rows(base_graph.intent(sd).volumes[1]))
+        if r.kind == "cell" and r not in s3_all
+    }
+    probe_w = run_endpoint_dp_check(base_graph, w_duals, SearchSettings(base_model, 1e-6, s0.delay_s + 50.0, gain_stop=0.001))
+    assert probe_w.route is not None
+    c50 = sum(w_duals.get(r, 0.0) for r in probe_w.route.claims)
+    w_duals = {r: v * (12.0003 / c50) for r, v in w_duals.items()}
+    target_q = s3.cell_path[5][0]
+    late_mid_step = max(r.step for r in base_graph.rows(base_graph.intent(s3).volumes[5]) if r.kind == "cell" and r[1] == target_q)
+    for cq, cr in base_graph.cells:
+        if cq == target_q:
+            w_duals[RowKey(("cell", cq, cr, 0, late_mid_step))] = 0.0006
+    w_margin = s0.delay_s + 12.0008
+
+    def w_guard(phys: float, _claim: float) -> bool:
+        """Reject early departure witnesses so Stage 2's late departure is the first acceptable improvement."""
+        return phys > s0.delay_s + 10.0
+
+    out_w = run_endpoint_dp_check(
+        base_graph, w_duals, SearchSettings(base_model, 1e-6, w_margin, w_guard, gain_stop=0.001),
+    )
+    assert out_w.two_end_used is True and out_w.route is not None
+    assert out_w.route.departure_step == base_dep + 3
+
+    # 5. 64-bit threshold: endpoint_dp_after >= 2**31 must not overflow Cython int32.
+    huge_after_graph = ZetaGraph(
+        base_graph.fg, base_graph.cfg, base_graph.row_index, replace(base_graph.options, endpoint_dp_after=2**31, max_expansions=5),
+    )
+    huge_res = price_zeta(huge_after_graph, {}, base_params.M - (s0.delay_s + 5.0), base_params, known_columns=(s0,))
+    assert huge_res.endpoint_dp_checks == 0
+
+    # 6. Post-checkpoint finish() override: if search hits search_cap after Endpoint DP certified a tighter floor
+    # (e.g. gain_stop == 0 forced continuation or tight cap), finish() upgrades lower_bound and status.
+    cap_override_graph = ZetaGraph(
+        base_graph.fg, base_graph.cfg, base_graph.row_index, replace(base_graph.options, endpoint_dp_after=2, max_expansions=3),
+    )
+    hover_r = next(r for r in sorted(base_graph.rows(base_graph.intent(s0).volumes[-1])) if r.kind == "cell")
+    ov_duals = {RowKey(("cell", hover_r[1], hover_r[2], hover_r[3], hover_r.step + k)): 40.0 for k in range(-10, 20)}
+    s0_cost = s0.delay_s + math.fsum(ov_duals.get(r, 0.0) for r in s0.claims)
+    # Return a certified floor within 5e-4 (< gain_stop=0.001 if gain_stop=0.0, > epsilon=1e-6) and test search_cap upgrade when <= epsilon:
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(
+            ep_mod,
+            "run_endpoint_dp_check",
+            lambda *_a, **_kw: EndpointDPOutcome(None, s0_cost - 5e-4, 5e-4, None, 50, 0.01),
+        )
+        # With gain_stop=0.0, checkpoint does not stop on gain_bound, hits max_expansions=3, and finish() reports DP floor!
+        ov_res = price_zeta(
+            cap_override_graph, ov_duals, base_params.M - s0_cost, replace(base_params, zeta_pricing_gain_stop=0.0), known_columns=(s0,),
+        )
+        assert ov_res.reason == "search_cap" and ov_res.upper_bound == pytest.approx(5e-4, abs=1e-9)

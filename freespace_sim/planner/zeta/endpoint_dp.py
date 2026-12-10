@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Set as AbstractSet
+from collections.abc import Iterator, Mapping, Sequence, Set as AbstractSet
 from contextlib import closing
 from dataclasses import dataclass
 from fractions import Fraction
@@ -19,7 +19,6 @@ from ...volumes import Volume4D, exit_radius, fold_corners_to_columns
 from ..route_cost import CostModel
 from ..route_domain import RowKey
 from .completion_geometry import distance_error, geometry
-from .history_guard import HistoryGuard
 from .model import Cell, Route, SearchSettings
 from .timing import edge_end_times
 
@@ -79,7 +78,10 @@ def propagate(
                 destination_tick = tick + durations[node, edge]
                 if neighbor < 0 or destination_tick >= table.shape[0]:
                     continue
-                value = table[destination_tick, neighbor, headings[edge]] + cost[node, edge]
+                dest_val = table[destination_tick, neighbor, headings[edge]]
+                if dest_val >= INF:
+                    continue
+                value = dest_val + cost[node, edge]
                 for heading in range(best.size):
                     if allowed[heading, edge] and value < best[heading]:
                         best[heading] = value
@@ -113,6 +115,7 @@ class SuffixTableBound:
     - suffix_keys (frozenset[RowKey]): positive rows charged anywhere in a final link or customer hover.
     - sink_keys (frozenset[RowKey]): positive rows charged anywhere in customer hover alone.
     - units (dict[RowKey, int]): exact-price downward-quantized integer weights at scale 2**-34.
+    - lane_fold_m (dict[int | None, float]): downward-rounded folded endpoint distances per origin lane.
     - cell_ids (dict[Cell, int]): mapping from waypoint cell (q, r) to DP node index.
     - target_cell (Cell): destination attachment cell for this single-destination graph.
     - base_tick (int): earliest 1-second integer clock index represented at tick 0.
@@ -134,6 +137,7 @@ class SuffixTableBound:
     suffix_keys: frozenset[RowKey]
     sink_keys: frozenset[RowKey]
     units: dict[RowKey, int]
+    lane_fold_m: dict[int | None, float]
     cell_ids: dict[Cell, int]
     target_cell: Cell
     base_tick: int
@@ -237,8 +241,9 @@ class SuffixTableBound:
         """
         if not self._bound_ready:
             raise RuntimeError("SuffixTableBound.bind() must be called before floor_ids()")
-        dep, _oi, _di, goal, ground, fold_m = context_tuple
-        if goal != self.target_cell or fold_m is None or dep > self.last_departure:
+        dep, oi, _di, goal, ground, fold_m = context_tuple
+        lane_fold = self.lane_fold_m.get(oi)
+        if goal != self.target_cell or fold_m is None or lane_fold is None or dep > self.last_departure:
             return -math.inf
         if not (math.isfinite(stamp) and math.isfinite(length) and math.isfinite(positive_paid)):
             return -math.inf
@@ -261,11 +266,12 @@ class SuffixTableBound:
                 return -math.inf
             if first:
                 first_arr = self.first_step_table.get(dp_node)
-                raw_units = int(first_arr[tick]) if first_arr is not None else int(self.table[tick, dp_node, 0])
+                raw_units = int(first_arr[tick]) if first_arr is not None else int(self.table[tick, dp_node].min())
             else:
-                if heading < 0 or heading >= self.n_headings:
+                dp_heading = heading - 1
+                if dp_heading < 0 or dp_heading >= self.n_headings:
                     return -math.inf
-                raw_units = int(self.table[tick, dp_node, heading])
+                raw_units = int(self.table[tick, dp_node, dp_heading])
             withheld = self._withheld_suffix_units
             row_prices = self._suffix_row_prices
 
@@ -291,7 +297,7 @@ class SuffixTableBound:
                     else 0.0
                 )
 
-        s1 = math.nextafter(length + fold_m, -math.inf)
+        s1 = math.nextafter(length + lane_fold, -math.inf)
         delta_m = math.nextafter(s1 - self.reference, -math.inf)
         coeff = self.coeff_pos if delta_m >= 0.0 else self.coeff_neg
         air_offset = math.nextafter(coeff * delta_m, -math.inf)
@@ -357,9 +363,10 @@ def _certificates_with_handoff(
     deadline: float | None = None,
     max_table_states: int | None = None,
     prefix_schedule: tuple[int, ...] | None = None,
+    retain_bound: bool = True,
 ) -> Iterator[tuple[dict[str, object], Route | None, SuffixTableBound | None]]:
     """
-    Run the 1-leg (and optional 2-end) Endpoint DP while capturing the 1-leg SuffixTableBound.
+    Run the 1-leg (and optional 2-end) Endpoint DP while optionally capturing the 1-leg SuffixTableBound.
 
     Parameters
     ------------
@@ -372,6 +379,7 @@ def _certificates_with_handoff(
     - deadline (float | None): monotonic cutoff shared with pricing.
     - max_table_states (int | None): dense table state ceiling per stage.
     - prefix_schedule (tuple[int, ...] | None): matching prefix link counts per stage.
+    - retain_bound (bool): whether to materialize and retain the 1-leg SuffixTableBound.
 
     Return
     --------
@@ -414,7 +422,8 @@ def _certificates_with_handoff(
     roots = [graph.point(cell) for _, cell, _ in graph.origins]
     min_exit = exit_radius(fg.origin_terminal, cfg)
     _require(
-        all(math.dist(root[:2], fg.request.origin[:2]) >= min_exit for root in roots),
+        all(math.dist(root[:2], fg.request.origin[:2]) >= min_exit for root in roots)
+        and all(graph.fold_length(lane, None) is not None for lane, _, _ in graph.origins),
         "origin_inside_exit_radius",
     )
 
@@ -452,9 +461,6 @@ def _certificates_with_handoff(
     if static is None:
         raise TimeoutError("Endpoint DP topology preparation exceeded the pricing deadline")
     cells, outgoing = static
-    guard = HistoryGuard(graph, model, prices)
-    fold_errors = [guard.margin(lane, None) for lane, _, _ in graph.origins]
-    _require(all(error is not None for error in fold_errors), "missing_fold_guard")
     dist_err_info = distance_error(graph, cells, outgoing)
     _require(dist_err_info is not None, "unsupported_distance_guard")
     assert dist_err_info is not None
@@ -484,11 +490,13 @@ def _certificates_with_handoff(
     _require(target_cell in cell_ids, "unreachable_target_cell")
     destination = cell_ids[target_cell]
     assert graph.turns is not None
+    # Class 0 is unconstrained (roots/sinks); every cruise link produces a positive TurnClasses index 1..count-1.
     allowed = np.asarray(
-        [[offset in choices for offset in offsets] for choices in graph.turns.allowed],
+        [[offset in choices for offset in offsets] for choices in graph.turns.allowed[1:]],
         dtype=np.bool_,
     )
-    headings = np.asarray([graph.turns.classes[offset] for offset in offsets], dtype=np.int64)
+    headings = np.asarray([graph.turns.classes[offset] - 1 for offset in offsets], dtype=np.int64)
+    _require(allowed.shape[0] > 0 and bool(np.all(headings >= 0)), "invalid_turn_classes")
     targets = np.full((len(cells), len(offsets)), -1, dtype=np.int32)
     durations = np.zeros_like(targets)
     costs = np.zeros(targets.shape, dtype=np.int64)
@@ -562,9 +570,12 @@ def _certificates_with_handoff(
         len(prefixes) == len(suffix_depths) and all(p in (0, 1, 2, 3) for p in prefixes),
         "invalid_prefix_schedule",
     )
-    _require(minimum_root_dist > suffix_depths[0] * options.connection_radius_m, "route_too_short")
+    # Match ZetaGraph's +1e-8/+1e-7 edge-connection slack so no legal 1-link (or <=k-link) route slips inside the DP's >=2-link envelope.
+    edge_radius = options.connection_radius_m + 1e-7
+    _require(minimum_root_dist > suffix_depths[0] * edge_radius, "route_too_short")
 
     endpoint_lengths: dict[int | None, Fraction] = {}
+    lane_fold_m: dict[int | None, float] = {}
     target_point = np.asarray(graph.point(target_cell))
     for lane, start, _ in graph.origins:
         start_point = np.asarray(graph.point(start))
@@ -579,10 +590,32 @@ def _certificates_with_handoff(
         _require(len(folded) == 3 and np.array_equal(folded[1], start_point), "unexpected_endpoint_fold")
         endpoint_segments = np.asarray([folded[0][:2] - start_point[:2], fg.request.dest[:2] - target_point[:2]])
         parts = np.linalg.norm(endpoint_segments, axis=1)
-        endpoint_lengths[lane] = sum(Fraction(float(value)) for value in parts)
+        fold_frac = sum(Fraction(float(value)) for value in parts)
+        endpoint_lengths[lane] = fold_frac
+        fold_f = float(fold_frac)
+        lane_fold_m[lane] = math.nextafter(fold_f, -math.inf) if Fraction(fold_f) > fold_frac else fold_f
 
     suffix_keys_acc: set[RowKey] = set()
     sink_keys_acc: set[RowKey] = set()
+
+    def timed_edge_rows(parts: Sequence[object], ds: tuple[float, ...], clock: int) -> tuple[frozenset[RowKey], float]:
+        """Collect positive buffered 4D reservation rows across one multi-part link starting at integer clock."""
+        rows: set[RowKey] = set()
+        stamp = float(clock)
+        for part, arrival in zip(
+            parts,
+            edge_end_times(stamp, ds, options.arrival_snap_s, options.speed_fraction),
+            strict=True,
+        ):
+            volume = Volume4D(
+                part.shape,  # type: ignore[attr-defined]
+                stamp - cfg.time_buffer_s,
+                arrival + cfg.time_buffer_s,
+                terminal_id=part.terminal_id,  # type: ignore[attr-defined]
+            )
+            rows.update(graph.rows(volume) & positive_keys)
+            stamp = arrival
+        return frozenset(rows), stamp
 
     @lru_cache(None)
     def claim_series(source: int, end: int) -> list[frozenset[RowKey]] | None:
@@ -598,26 +631,12 @@ def _certificates_with_handoff(
             ds == theoretical.durations and tuple(part.length for part in parts) == theoretical.lengths,
             "suffix_part_geometry_mismatch",
         )
+        step_ticks = round(math.fsum(ds))
         result = []
         for clock in range(base_tick, horizon + 1):
             _check_deadline(deadline)
-            rows: set[RowKey] = set()
-            stamp = float(clock)
-            for part, arrival in zip(
-                parts,
-                edge_end_times(stamp, ds, options.arrival_snap_s, options.speed_fraction),
-                strict=True,
-            ):
-                volume = Volume4D(
-                    part.shape,
-                    stamp - cfg.time_buffer_s,
-                    arrival + cfg.time_buffer_s,
-                    terminal_id=part.terminal_id,
-                )
-                rows.update(graph.rows(volume) & positive_keys)
-                stamp = arrival
-            _require(stamp == clock + round(math.fsum(ds)), "suffix_clock_drift")
-            frozen = frozenset(rows)
+            frozen, end_stamp = timed_edge_rows(parts, ds, clock)
+            _require(end_stamp == clock + step_ticks, "suffix_clock_drift")
             result.append(frozen)
             suffix_keys_acc.update(frozen)
         return result
@@ -647,17 +666,21 @@ def _certificates_with_handoff(
                 yield (*tail, (source, end, j, edge))
 
     captured_bound: SuffixTableBound | None = None
+    table: np.ndarray | None = None
     ground_weight_frac = Fraction(model.ground_weight)
 
     for suffix_links, prefix_links in zip(suffix_depths, prefixes, strict=True):
         _check_deadline(deadline)
         if suffix_links > 1 or prefix_links > 0:
             _require(
-                minimum_root_dist > (suffix_links + max(1, prefix_links)) * options.connection_radius_m,
+                minimum_root_dist > (suffix_links + max(1, prefix_links)) * edge_radius,
                 "route_too_short_for_refinement",
             )
         begin = time.perf_counter()
-        table = np.full((ticks, len(cells), allowed.shape[0]), INF, dtype=np.int64)
+        if table is None or captured_bound is not None:
+            table = np.full((ticks, len(cells), allowed.shape[0]), INF, dtype=np.int64)
+        else:
+            table.fill(INF)
         count = 0
         suffix_catalog: defaultdict[int, list[tuple[tuple[int, int, int, object], ...]]] = defaultdict(list)
         for sequence in sequences(suffix_links, destination):
@@ -690,7 +713,7 @@ def _certificates_with_handoff(
                 np.minimum(current, values, out=current)
         propagate(table, targets, durations, costs, headings, allowed)
 
-        if suffix_links == 1 and captured_bound is None:
+        if retain_bound and suffix_links == 1 and captured_bound is None:
             first_step_table: dict[int, np.ndarray] = {}
             for _, origin_cell, _ in graph.origins:
                 src_idx = cell_ids[origin_cell]
@@ -713,6 +736,7 @@ def _certificates_with_handoff(
                 suffix_keys=frozenset(suffix_keys_acc),
                 sink_keys=frozenset(sink_keys_acc),
                 units=units,
+                lane_fold_m=lane_fold_m,
                 cell_ids=cell_ids,
                 target_cell=target_cell,
                 base_tick=base_tick,
@@ -742,26 +766,9 @@ def _certificates_with_handoff(
                 ds == reference.durations and tuple(p.length for p in parts) == reference.lengths,
                 "prefix_part_geometry_mismatch",
             )
-            stamp = float(tick + base_tick)
-            rows: set[RowKey] = set()
-            for part, end in zip(
-                parts,
-                edge_end_times(stamp, ds, options.arrival_snap_s, options.speed_fraction),
-                strict=True,
-            ):
-                rows.update(
-                    graph.rows(
-                        Volume4D(
-                            part.shape,
-                            stamp - cfg.time_buffer_s,
-                            end + cfg.time_buffer_s,
-                            terminal_id=part.terminal_id,
-                        )
-                    )
-                    & positive_keys
-                )
-                stamp = end
-            _require(stamp == base_tick + tick + int(durations[source, edge]), "prefix_clock_drift")
+            clock = base_tick + tick
+            rows, end_stamp = timed_edge_rows(parts, ds, clock)
+            _require(end_stamp == clock + int(durations[source, edge]), "prefix_clock_drift")
             return frozenset(rows - stage_suffix_keys)
 
         def best_prefix(
@@ -774,7 +781,24 @@ def _certificates_with_handoff(
             best: int,
             path: tuple[int, ...],
         ) -> tuple[int, tuple[tuple[int, ...], int, int, frozenset[RowKey]] | None]:
-            """Prune candidate prefixes by already-paid costs plus the optimistic DP table."""
+            """
+            Search initial cruise links with branch-and-bound against the reverse suffix table.
+
+            Parameters
+            ------------
+            - source (int): current DP cell index.
+            - tick (int): 0-based clock offset from base_tick at source.
+            - heading (int | None): incoming 0-based turn-class index, or None at takeoff root.
+            - remaining (int): remaining prefix links to expand (>= 1).
+            - charged (frozenset[RowKey]): non-suffix positive rows accumulated along this prefix.
+            - physical (int): quantized physical air cost accumulated along this prefix.
+            - best (int): active branch-and-bound upper cutoff in integer units.
+            - path (tuple[int, ...]): DP cell indices visited from the takeoff root through source.
+
+            Return
+            --------
+            - output (tuple[int, tuple | None]): tightest quantized root cost and winning prefix tuple.
+            """
             selected = None
             for j, target in enumerate(targets[source]):
                 if target < 0 or (heading is not None and not allowed[heading, j]):
@@ -877,6 +901,7 @@ def _certificates_with_handoff(
         prefix_nodes, tick, heading, prefix_paid = winning_first
         node = prefix_nodes[-1]
         path = [cells[i] for i in prefix_nodes]
+        witness_charged: set[RowKey] = set()
         while True:
             _check_deadline(deadline)
             value = int(table[tick, node, heading])
@@ -915,6 +940,7 @@ def _certificates_with_handoff(
                 if air_cost + sum(units[r] for r in charged) == value:
                     path.extend(cells[end] for _, end, _, _ in sequence)
                     tick += elapsed
+                    witness_charged = charged
                     found = True
                     break
             _require(found, "witness_reconstruction_failed")
@@ -923,16 +949,7 @@ def _certificates_with_handoff(
         candidate = Route(flight, root[0], 0, root[1], None, tuple(path), 0.0)
         route = graph.canonical_route(candidate, model)
         if route is not None:
-            charge_clock = tick
-            retained = set(sink_rows[charge_clock])
-            for a, b in reversed(list(zip(path, path[1:]))[-suffix_links:]):
-                src, end = cell_ids[a], cell_ids[b]
-                j = offsets[(b[0] - a[0], b[1] - a[1])]
-                charge_clock -= int(durations[src, j])
-                series = claim_series(src, end)
-                _require(series is not None, "missing_canonical_series")
-                assert series is not None
-                retained.update(series[charge_clock])
+            retained = set(witness_charged)
             _require(retained.isdisjoint(prefix_paid), "prefix_suffix_row_overlap")
             retained.update(prefix_paid)
             _require(retained.issubset(route.claims), "retained_rows_outside_canonical_claims")
@@ -1047,12 +1064,16 @@ def run_endpoint_dp_check(
     best_upper = math.inf
 
     try:
-        _require(bool(graph.origins) and len(graph.destinations) == 1, "unsupported_endpoints")
-        roots = [graph.point(cell) for _, cell, _ in graph.origins]
-        distance = min(math.dist(point, graph.point(graph.destinations[0][1])) for point in roots)
-        radius = opt.connection_radius_m + 1e-7
-        _require(distance > radius, "route_too_short")
-        deep_supported = distance > 4.0 * radius
+        edge_radius = opt.connection_radius_m + 1e-7
+        deep_supported = (
+            bool(graph.origins)
+            and len(graph.destinations) == 1
+            and min(
+                math.dist(graph.point(cell), graph.point(graph.destinations[0][1]))
+                for _, cell, _ in graph.origins
+            )
+            > 4.0 * edge_radius
+        )
         depths = (1, 2) if deep_supported else (1,)
         prefixes = (0, 2) if deep_supported else (0,)
 
@@ -1066,6 +1087,7 @@ def run_endpoint_dp_check(
             deadline=deadline,
             max_table_states=opt.endpoint_dp_max_states,
             prefix_schedule=prefixes,
+            retain_bound=opt.endpoint_dp_table_handoff,
         )
         with closing(gen) as series:
             setup, _, _ = next(series)
@@ -1108,7 +1130,17 @@ def run_endpoint_dp_check(
                             best_upper = float(second["upper_gain"])  # type: ignore[arg-type]
                         if refined_route is not None:
                             refined_gain = float(second.get("canonical_gain", -math.inf))  # type: ignore[arg-type]
-                            if best_route is None or refined_gain > first_gain:
+                            refined_claim_cost = float(second.get("canonical_claim_cost", math.inf))  # type: ignore[arg-type]
+                            refined_improves = (
+                                refined_route not in known_routes
+                                and refined_gain > settings.epsilon
+                                and settings.accepts(refined_route.physical_cost, refined_claim_cost)
+                            )
+                            if (
+                                best_route is None
+                                or (refined_improves and not first_improves)
+                                or (refined_improves == first_improves and refined_gain > first_gain)
+                            ):
                                 best_route = refined_route
                     except (_DeclineEndpointDP, TimeoutError):
                         pass

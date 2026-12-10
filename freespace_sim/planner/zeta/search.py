@@ -210,6 +210,11 @@ class ZetaOptions:
             raise ValueError("queue_destination_check requires compiled best_first")
         if self.endpoint_dp_check and (self.backend != "compiled" or self.traversal != "best_first"):
             raise ValueError("endpoint_dp_check requires compiled best_first")
+        if self.arrival_pruning != "off" and self.endpoint_dp_check and self.endpoint_dp_table_handoff:
+            raise ValueError(
+                "arrival_pruning cannot be combined with endpoint_dp_table_handoff; "
+                "use arrival_pruning='off' or completion_bounds=('arrival',)"
+            )
         if isinstance(self.endpoint_dp_after, bool) or operator.index(self.endpoint_dp_after) < 0:
             raise ValueError("endpoint_dp_after must be a nonnegative integer")
         if isinstance(self.endpoint_dp_max_states, bool) or operator.index(self.endpoint_dp_max_states) <= 0:
@@ -244,7 +249,8 @@ class SearchResult:
     - endpoint_dp_checks (int): Endpoint DP checkpoints invoked during search.
     - endpoint_dp_stops (int): searches settled immediately by the Endpoint DP certificate.
     - endpoint_dp_handoffs (int): 1-leg SuffixTableBound handoffs wired into Zeta* on fallback.
-    - endpoint_dp_s (float): elapsed seconds spent inside the Endpoint DP check.
+    - endpoint_dp_s (float): elapsed seconds spent inside the Endpoint DP check (also included
+      in cumulative ``bound_build_s``, just as ``bound_table_states`` includes Endpoint DP states).
     """
 
     route: Route | None

@@ -32,7 +32,13 @@ from .solver import (
 )
 from .translate import Column
 from .zeta import ZetaGraph, ZetaOptions, ZetaPricingResult, price_zeta
-from .zeta_pool import ZetaPricingPool, ZetaSeedResult, build_seed_columns, search_label_cap
+from .zeta_pool import (
+    SEARCH_BYTES_PER_LABEL,
+    ZetaPricingPool,
+    ZetaSeedResult,
+    build_seed_columns,
+    search_label_cap,
+)
 
 
 @dataclass(frozen=True)
@@ -192,9 +198,19 @@ def solve_zeta(
         reserve = min(5.0, 0.05 * params.time_limit_s)
     pricing_deadline = deadline - reserve
     if params.zeta_search_memory_bytes is not None:
-        # The memory cap only ever tightens a caller's label limit; options travel with the
-        # graph definitions, so pool workers and serial pricing share the same cap.
-        label_cap = search_label_cap(params.zeta_search_memory_bytes)
+        # The memory cap only ever tightens a caller's limits; options travel with the
+        # graph definitions, so pool workers and serial pricing share the same caps.
+        label_budget = params.zeta_search_memory_bytes
+        if options.endpoint_dp_check:
+            checkpoint_labels = min(options.endpoint_dp_after, search_label_cap(label_budget))
+            dp_budget = max(8, label_budget - checkpoint_labels * SEARCH_BYTES_PER_LABEL)
+            peak_tables = 2 if options.endpoint_dp_table_handoff else 1
+            dp_state_cap = max(1, dp_budget // (peak_tables * 8))
+            if options.endpoint_dp_max_states > dp_state_cap:
+                options = replace(options, endpoint_dp_max_states=dp_state_cap)
+            if options.endpoint_dp_table_handoff:
+                label_budget = max(SEARCH_BYTES_PER_LABEL, label_budget - options.endpoint_dp_max_states * 8)
+        label_cap = search_label_cap(label_budget)
         if options.max_labels is None or options.max_labels > label_cap:
             options = replace(options, max_labels=label_cap)
     model = cost_model(cfg, params)

@@ -69,6 +69,14 @@ class ClosestFirstQueue(Generic[Work]):
             heapq.heappop(self._raw)
         return self._raw[0][0] if self._raw else math.inf
 
+    def live_entries(self) -> list[tuple[float, int, Work]]:
+        """Return active (floor, label, work) entries ordered by insertion serial."""
+        live = self._live
+        return [
+            (entry[0], entry[2], entry[3])
+            for entry in sorted((e for e in self._raw if live.get(e[2]) == e[1]), key=lambda e: e[1])
+        ]
+
     def pop(self, floor: float, limit: float) -> Work:
         """
         Select the closest eligible item, breaking distance ties by insertion order.

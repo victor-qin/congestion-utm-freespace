@@ -48,6 +48,7 @@ def tuned_options(*, native: bool = True) -> ZetaOptions:
     - output (ZetaOptions): tuned search options.
     """
     pruning = dict(
+        max_expansions=1_000_000, max_labels=1_000_000, seed_ladder_steps=900,
         lazy_successors=True, expire_history=True, history_dominance=True,
         strong_history_dominance=True, history_group_skips=True,
         merge_equivalent_histories=True, merge_shorter_histories=True,
@@ -57,7 +58,8 @@ def tuned_options(*, native: bool = True) -> ZetaOptions:
     if not native:
         return ZetaOptions(**pruning)
     return ZetaOptions(**pruning, backend="compiled", compiled_loop=True, compiled_history=True,
-                       compiled_route_coverage=True, native_state_index=True)
+                       compiled_route_coverage=True, native_state_index=True,
+                       queue_destination_check=True, endpoint_dp_check=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,6 +325,10 @@ class ZetaPlanner:
             # Build once outside the leg's budget: a cold build (~8 s) under a shorter budget is
             # killed on every leg and caches nothing, so every leg would be denied as a deadline.
             prepare_compiled_loop()
+        if self.params.options.endpoint_dp_check:
+            from .endpoint_dp import warm_endpoint_dp
+
+            warm_endpoint_dp()
         started = time.perf_counter()
         budget = self.params.time_limit_s
         deadline = None if budget is None else started + budget

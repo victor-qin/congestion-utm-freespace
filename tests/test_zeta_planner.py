@@ -172,6 +172,8 @@ def test_standalone_zeta_runs_without_importing_column_generation() -> None:
     """FCFS route planning must work when the CG package is unavailable."""
     code = """
 import importlib.abc
+import importlib.util
+from dataclasses import replace
 import sys
 class NoColgen(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -180,12 +182,22 @@ class NoColgen(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, NoColgen())
 from freespace_sim.config import SimConfig
 from freespace_sim.ledger import ReservationLedger
-from freespace_sim.planner import get_planner
-from freespace_sim.planner.zeta import ZetaPlannerParams, tuned_options
-from freespace_sim.types import FlightRequest, vec
+from freespace_sim.planner import get_planner, hexgrid as hg
+from freespace_sim.planner.zeta import ZetaOptions, ZetaPlannerParams, tuned_options
+from freespace_sim.types import FlightRequest, Terminal, vec
 from freespace_sim.planner.zeta.fcfs import run_fcfs
+assert ZetaOptions().endpoint_dp_check is False
+assert ZetaOptions().endpoint_dp_table_handoff is True
+assert ZetaOptions().queue_destination_check is False
+assert ZetaOptions().seed_ladder_steps == 0
+assert ZetaOptions().max_expansions == 250_000 and ZetaOptions().max_labels == 250_000
+ref_opts = tuned_options(native=False)
+assert ref_opts.endpoint_dp_check is False
+assert ref_opts.queue_destination_check is False
+assert ref_opts.seed_ladder_steps == 900
+assert ref_opts.max_expansions == 1_000_000 and ref_opts.max_labels == 1_000_000
 cfg = SimConfig(flight_levels_m=(100.0,), airspace_ceiling_m=125.0, max_ground_delay_s=0.0)
-planner = get_planner('zeta', ZetaPlannerParams(max_air_overrun_hops=0, options=tuned_options(native=False)))
+planner = get_planner('zeta', ZetaPlannerParams(max_air_overrun_hops=0, options=ref_opts))
 intent = planner.plan(FlightRequest(1, vec(0,0,0), vec(480,0,0), 0.0), ReservationLedger(cfg), cfg)
 assert intent.accepted
 assert planner.inner.last_result.complete
@@ -195,9 +207,42 @@ record, = stats['search_records']
 searched = planner.inner.last_result
 assert record['route_cost_lower_bound'] == searched.lower_bound
 assert record['merge_error_bound'] == searched.merge_error_bound
+assert record['endpoint_dp_checks'] == stats['endpoint_dp_checks'] == 0
+if importlib.util.find_spec('Cython') is not None and importlib.util.find_spec('numba') is not None:
+    native_opts = tuned_options(native=True)
+    assert native_opts.endpoint_dp_check is True
+    assert native_opts.endpoint_dp_table_handoff is True
+    assert native_opts.queue_destination_check is True
+    assert native_opts.seed_ladder_steps == 900
+    assert native_opts.max_expansions == 1_000_000 and native_opts.max_labels == 1_000_000
+    hub_cfg = SimConfig(
+        flight_levels_m=(100.0,), airspace_ceiling_m=125.0, region_size_m=(20_000.0, 20_000.0),
+        terminal_airspace_always_active=True, fixed_exit_lanes=True, max_ground_delay_s=24.0,
+    )
+    rx, ry = hg.hex_center(14, 0, hg.circumradius(hub_cfg))
+    hub = Terminal('iso_hub', capacity=10, radius=180.0)
+    origin = vec(4_000.0, 4_000.0, 0.0)
+    dest = vec(4_000.0 + rx, 4_000.0 + ry, 0.0)
+    reqs = [
+        FlightRequest(10, origin, dest, 100.0, 100.0, origin_terminal=hub),
+        FlightRequest(11, origin, dest, 100.0, 100.0, origin_terminal=hub),
+    ]
+    fcfs_params = ZetaPlannerParams(
+        max_air_overrun_hops=4,
+        options=replace(
+            native_opts, connection_mode='hex12', turn_below_90=True,
+            arrival_snap_s=1.0, speed_fraction=0.05, endpoint_dp_after=1,
+        ),
+    )
+    n_routes, n_intents, n_stats = run_fcfs(hub_cfg, reqs, ((origin, hub),), fcfs_params)
+    assert len(n_routes) == len(n_intents) == 2 and n_stats['violated_rows'] == 0
+    assert n_stats['endpoint_dp_checks'] >= 1
+    assert sum(r['endpoint_dp_checks'] for r in n_stats['search_records']) == n_stats['endpoint_dp_checks']
+    assert sum(r['endpoint_dp_stops'] for r in n_stats['search_records']) == n_stats['endpoint_dp_stops']
+    assert sum(r['endpoint_dp_handoffs'] for r in n_stats['search_records']) == n_stats['endpoint_dp_handoffs']
 assert not any(name.startswith('freespace_sim.planner.colgen') for name in sys.modules)
 """
-    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
 def test_zeta_rejects_unwrapped_itinerary_and_reports_preparation_deadline() -> None:
@@ -320,10 +365,10 @@ def test_zeta_refuses_unsupported_setups_before_any_work(setting: str, monkeypat
 
 
 def test_zeta_first_native_build_does_not_spend_a_short_leg_budget(monkeypatch) -> None:
-    """A first native build that outlasts the leg budget must not deny the leg."""
+    """A first native build or Endpoint DP warmup that outlasts the leg budget must not deny the leg."""
     pytest.importorskip("numba")
     pytest.importorskip("Cython")
-    from freespace_sim.planner.zeta import native
+    from freespace_sim.planner.zeta import endpoint_dp, native
 
     cfg = _config()
     request = FlightRequest(1, vec(0, 0, 0), vec(480, 0, 0), 0.0)
@@ -338,10 +383,82 @@ def test_zeta_first_native_build_does_not_spend_a_short_leg_budget(monkeypatch) 
         native._remaining(deadline)
         return built
 
+    slow_warm_calls = 0
+    real_warm = endpoint_dp.warm_endpoint_dp
+
+    def slow_warm():
+        """Stand in for cold Numba JIT of propagate outside the per-leg timer."""
+        nonlocal slow_warm_calls
+        slow_warm_calls += 1
+        time.sleep(0.6)
+        real_warm()
+
     monkeypatch.setattr(native, "_LOADED", None)
     monkeypatch.setattr(native, "_load", slow_build)
+    monkeypatch.setattr(endpoint_dp, "warm_endpoint_dp", slow_warm)
     planner = get_planner("zeta", replace(params, time_limit_s=0.5))
     assert planner.plan(request, ReservationLedger(cfg), cfg).accepted
+    assert slow_warm_calls == 1
+
+
+def test_fcfs_planner_suffix_table_bound_end_to_end() -> None:
+    """FCFS Zeta* with SuffixTableBound enabled matches optimal per-leg costs and denials with fewer expansions."""
+    pytest.importorskip("numba")
+    pytest.importorskip("Cython")
+    from freespace_sim.planner import hexgrid as hg
+    from freespace_sim.planner.zeta.fcfs import run_fcfs
+
+    cfg = _config(
+        region_size_m=(25_000.0, 25_000.0),
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+        max_ground_delay_s=16.0,
+    )
+    hub = Terminal("fcfs_hub#0", capacity=10, radius=180.0)
+    ox, oy = hg.hex_center(0, 0, hg.circumradius(cfg))
+    dx, dy = hg.hex_center(10, 0, hg.circumradius(cfg))
+    origin = vec(ox + 5_000.0, oy + 5_000.0, cfg.ground_level_m)
+    dest = vec(dx + 5_000.0, dy + 5_000.0, cfg.ground_level_m)
+    # Customer hover + descent lasts ~32.7s: Flight 1 (t=100) files nominal; Flight 3 (t=112, filed 2nd)
+    # combines 16s ground delay with an opposite-lane detour arriving at 208s (accepted, cost ~42.08);
+    # Flight 2 (t=140, filed 3rd) is then blocked across its entire 16s + 2-hop window (BUDGET_EXCEEDED).
+    requests = [
+        FlightRequest(1, origin, dest, 100.0, 100.0, origin_terminal=hub),
+        FlightRequest(2, origin, dest, 140.0, 140.0, origin_terminal=hub),
+        FlightRequest(3, origin, dest, 112.0, 112.0, origin_terminal=hub),
+    ]
+    base_opts = replace(
+        zeta_planner.tuned_options(native=True),
+        connection_mode="hex12",
+        turn_below_90=True,
+        arrival_snap_s=1.0,
+        speed_fraction=0.05,
+        endpoint_dp_after=2,
+    )
+    assert base_opts.endpoint_dp_check is True and base_opts.endpoint_dp_table_handoff is True
+    params_on = ZetaPlannerParams(max_air_overrun_hops=2, options=base_opts)
+    params_off = ZetaPlannerParams(
+        max_air_overrun_hops=2, options=replace(base_opts, endpoint_dp_check=False),
+    )
+
+    routes_on, intents_on, stats_on = run_fcfs(cfg, requests, ((origin, hub),), params_on)
+    routes_off, intents_off, stats_off = run_fcfs(cfg, requests, ((origin, hub),), params_off)
+
+    assert stats_on["violated_rows"] == stats_off["violated_rows"] == 0
+    assert set(routes_on) == set(routes_off) == {1, 3}
+    for fid in routes_on:
+        assert routes_on[fid].physical_cost == pytest.approx(routes_off[fid].physical_cost, abs=1e-7)
+        assert intents_on[fid].cost == pytest.approx(intents_off[fid].cost, abs=1e-7)
+    rec_on = {r["flight_id"]: r for r in stats_on["search_records"]}
+    rec_off = {r["flight_id"]: r for r in stats_off["search_records"]}
+    assert rec_on[2]["accepted"] is False and rec_off[2]["accepted"] is False
+    assert rec_on[2]["denial_reason"] == rec_off[2]["denial_reason"] == DenialReason.BUDGET_EXCEEDED.value
+    assert rec_on[2]["complete"] is True and rec_on[2]["reason"] == "infeasible"
+    assert stats_on["endpoint_dp_checks"] >= 2
+    assert stats_on["endpoint_dp_stops"] >= 1
+    assert sum(r["expanded"] for r in stats_on["search_records"]) < sum(
+        r["expanded"] for r in stats_off["search_records"]
+    )
 
 
 def test_zeta_default_names_the_native_extra_when_cython_is_missing(monkeypatch) -> None:

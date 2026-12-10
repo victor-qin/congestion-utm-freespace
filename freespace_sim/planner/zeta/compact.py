@@ -231,7 +231,9 @@ def search_compact(
         # Expired native loading returns the ordinary interrupted-setup bound below;
         # the existing deadline checks prohibit a search with an uncompiled helper.
     route_prices = graph.route_coverage.bind(prices) if graph.options.route_coverage_cache else None
-    check_queued = early_return and graph.options.queue_destination_check
+    check_queued = graph.options.queue_destination_check and (
+        early_return or settings.target_cost is None
+    )
     queued_checks = 0
     queued_check_s = 0.0
     early_candidate_ready = False
@@ -296,7 +298,7 @@ def search_compact(
     checked_terminals: set[int] = set()
     endpoint_dp_at: cython.Py_ssize_t = (
         min(int(graph.options.endpoint_dp_after), sys.maxsize)
-        if (early_return and graph.options.endpoint_dp_check)
+        if graph.options.endpoint_dp_check
         else -1
     )
     endpoint_dp_floor: float = -math.inf
@@ -348,20 +350,37 @@ def search_compact(
                 complete, reason, raw, cost, upper, settings.target_cost,
                 improvement_tolerance, tol, reported_improves)
         lower = math.nextafter(raw - uncertainty, -math.inf) if uncertainty > 0.0 else raw
-        if (
-            math.isfinite(endpoint_dp_floor)
-            and endpoint_dp_floor <= cost
-            and endpoint_dp_floor > lower
-        ):
-            raw = endpoint_dp_floor
-            lower = endpoint_dp_floor
+        if endpoint_dp_floor == math.inf and cost == math.inf:
+            raw = math.inf
+            lower = math.inf
             uncertainty = 0.0
-            upper = pricing_margin - endpoint_dp_floor
-            if early_return and upper <= improvement_tolerance and reason in (
-                "no_improvement", "gain_bound", "merge_uncertainty", "snap_uncertainty", "search_cap",
+            upper = -math.inf
+            complete = True
+            reason = "no_improvement" if early_return else "infeasible"
+        elif math.isfinite(endpoint_dp_floor) and endpoint_dp_floor <= cost:
+            if endpoint_dp_floor > lower:
+                raw = endpoint_dp_floor
+                lower = endpoint_dp_floor
+                uncertainty = 0.0
+                upper = pricing_margin - endpoint_dp_floor
+                if early_return and upper <= improvement_tolerance and reason in (
+                    "no_improvement", "gain_bound", "merge_uncertainty", "snap_uncertainty", "search_cap",
+                ):
+                    complete = True
+                    reason = "no_improvement"
+            if (
+                not early_return
+                and snap is None
+                and route is not None
+                and endpoint_dp_floor >= cost - tol
+                and reason in ("optimal", "merge_uncertainty", "search_cap")
             ):
+                raw = max(lower, endpoint_dp_floor)
+                lower = raw
+                uncertainty = 0.0
+                upper = pricing_margin - lower
                 complete = True
-                reason = "no_improvement"
+                reason = "optimal"
         total_table_states = (
             (0 if completion_bounds is None else completion_bounds.table_states)
             + endpoint_dp_states
@@ -940,7 +959,7 @@ def search_compact(
                 return finish(False, "deadline", global_floor)
             accept(column, known=True)
         if incumbent is None:
-            for column in graph.seed_routes(model, deadline):
+            for column in graph.seed_routes(model, deadline, forbidden_rows):
                 accept(column)
         incumbent_setup_s = time.perf_counter() - setup_started
         if early_candidate_ready:
@@ -1024,9 +1043,10 @@ def search_compact(
             if endpoint_dp_at >= 0 and expanded >= endpoint_dp_at:
                 endpoint_dp_at = -1
                 from .endpoint_dp import run_endpoint_dp_check
+                active_cost = best if snap is None else reported_cost
                 dp_outcome = run_endpoint_dp_check(
                     graph, exact_prices, settings, forbidden_rows, known_canonical,
-                    deadline=deadline,
+                    incumbent_cost=active_cost, deadline=deadline,
                 )
                 endpoint_dp_checks += 1
                 endpoint_dp_s += dp_outcome.elapsed_s
@@ -1043,22 +1063,36 @@ def search_compact(
                             f"Endpoint DP cost floor {dp_outcome.cost_floor} exceeds feasible incumbent {active_cost}"
                         )
                     endpoint_dp_floor = max(endpoint_dp_floor, min(dp_outcome.cost_floor, active_cost))
+                elif dp_outcome.cost_floor == math.inf:
+                    if math.isfinite(active_cost):
+                        raise AssertionError(
+                            f"Endpoint DP certified infeasible (+inf) despite feasible incumbent {active_cost}"
+                        )
+                    endpoint_dp_floor = math.inf
                 handoff_bound = dp_outcome.suffix_bound if graph.options.endpoint_dp_table_handoff else None
                 dp_outcome = None
-                if math.isfinite(endpoint_dp_floor):
-                    dp_upper = pricing_margin - endpoint_dp_floor
-                    if early_return and dp_upper <= improvement_tolerance:
-                        endpoint_dp_stops += 1
-                        return finish(True, "no_improvement", floor)
-                    if early_candidate_ready:
+                if early_return:
+                    if math.isfinite(endpoint_dp_floor) or endpoint_dp_floor == math.inf:
+                        dp_upper = pricing_margin - endpoint_dp_floor
+                        if dp_upper <= improvement_tolerance:
+                            endpoint_dp_stops += 1
+                            return finish(True, "no_improvement", floor)
+                        if early_candidate_ready:
+                            endpoint_dp_stops += 1
+                            return finish(False, "improving_column", floor)
+                        if dp_upper < gain_stop:
+                            endpoint_dp_stops += 1
+                            return finish(False, "gain_bound", floor)
+                    elif early_candidate_ready:
                         endpoint_dp_stops += 1
                         return finish(False, "improving_column", floor)
-                    if early_return and dp_upper < gain_stop:
+                else:
+                    if incumbent is not None and snap is None and endpoint_dp_floor >= best - tol:
                         endpoint_dp_stops += 1
-                        return finish(False, "gain_bound", floor)
-                elif early_candidate_ready:
-                    endpoint_dp_stops += 1
-                    return finish(False, "improving_column", floor)
+                        return finish(True, "optimal", min(best, endpoint_dp_floor))
+                    if incumbent is None and endpoint_dp_floor == math.inf:
+                        endpoint_dp_stops += 1
+                        return finish(True, "infeasible", math.inf)
                 if handoff_bound is not None:
                     endpoint_dp_handoffs += 1
                     install_suffix_bound(handoff_bound)

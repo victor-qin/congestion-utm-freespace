@@ -3355,3 +3355,422 @@ def test_endpoint_dp_p2_and_terminal_label_fixes(queued_landing_case, monkeypatc
             cap_override_graph, ov_duals, base_params.M - s0_cost, replace(base_params, zeta_pricing_gain_stop=0.0), known_columns=(s0,),
         )
         assert ov_res.reason == "search_cap" and ov_res.upper_bound == pytest.approx(5e-4, abs=1e-9)
+
+
+def test_fcfs_endpoint_dp_and_suffix_table_bound_soundness() -> None:
+    """Verify FCFS (early_return=False, prices={}, target_cost=None) admissibility, forbidden_rows, validator, and horizon cap."""
+    from freespace_sim.planner.zeta import SearchSettings, search
+    from freespace_sim.planner.zeta.compact import _RowTable
+    from freespace_sim.planner.zeta.endpoint_dp import INF, build_suffix_table_bound, run_endpoint_dp_check
+    from freespace_sim.planner.zeta.model import Route
+    from freespace_sim.planner.zeta.price_floor import prepare_price_floor
+
+    base_graph, base_params = _endpoint_dp_corridor_graph(
+        dest_q=22, max_ground_delay_s=32.0, overrun_hops=6, price_snap=False, endpoint_dp_after=4,
+    )
+    fcfs_opts = replace(
+        base_graph.options,
+        early_return=False,
+        queue_destination_check=False,
+        price_snap=False,
+        endpoint_dp_check=True,
+        endpoint_dp_table_handoff=True,
+        endpoint_dp_after=4,
+    )
+    graph = ZetaGraph(base_graph.fg, base_graph.cfg, base_graph.row_index, fcfs_opts)
+    model = cost_model(graph.cfg, base_params)
+    settings = SearchSettings(model=model)
+    seeds = graph.seed_routes(model)
+    assert seeds
+    seed0 = seeds[0]
+    base_dep = seed0.departure_step
+    late_route = graph.canonical_route(replace(seed0, departure_step=base_dep + 6), model)
+    assert late_route is not None
+
+    # 1. Build forbidden_rows exercising origin_rows (term), first_step_table, claim_series, and sink_rows,
+    # while leaving late_route (base_dep + 6) completely feasible.
+    forbidden: set[RowKey] = set()
+    # (a) Block base_dep origin terminal row -> skipped in departure scan.
+    for r in graph.rows(graph.endpoint(True, base_dep * graph.cfg.dt_s)):
+        if r not in late_route.claims:
+            forbidden.add(r)
+    # (b) Block seed0's first cruise link at base_dep + 1 -> INF in first_step_table for seed0's lane.
+    s1 = graph.canonical_route(replace(seed0, departure_step=base_dep + 1), model)
+    assert s1 is not None
+    s1_intent = graph.intent(s1)
+    for r in graph.rows(s1_intent.volumes[1]):
+        if r.kind == "cell" and r not in late_route.claims:
+            forbidden.add(r)
+    # (c) Block final Link L and customer hover across early arrivals (< base_dep + 6).
+    late_intent = graph.intent(late_route)
+    final_cell = next(
+        r for r in sorted(graph.rows(late_intent.volumes[-2]) - graph.rows(late_intent.volumes[-1]))
+        if r.kind == "cell"
+    )
+    hover_cell = next(r for r in sorted(graph.rows(late_intent.volumes[-1])) if r.kind == "cell")
+    min_final_step = min(r.step for r in late_route.claims if r.kind == "cell" and r[1:4] == final_cell[1:4])
+    min_hover_step = min(r.step for r in late_route.claims if r.kind == "cell" and r[1:4] == hover_cell[1:4])
+    for step_idx in range(max(0, min_final_step - 30), min_final_step):
+        forbidden.add(RowKey(("cell", final_cell[1], final_cell[2], final_cell[3], step_idx)))
+    for step_idx in range(max(0, min_hover_step - 30), min_hover_step):
+        forbidden.add(RowKey(("cell", hover_cell[1], hover_cell[2], hover_cell[3], step_idx)))
+    assert late_route.claims.isdisjoint(forbidden)
+
+    # 2. Infinite-incumbent SuffixTableBound admissibility + custom_rows parity + max_table_states horizon cap.
+    bound = build_suffix_table_bound(graph, {}, model, margin=math.inf, forbidden_rows=forbidden)
+    assert bound is not None
+    assert int((bound.sink_units >= INF).sum()) > 0
+    origin_dp_node = bound.cell_ids[seed0.cell_path[0]]
+    assert int((bound.first_step_table[origin_dp_node] >= INF).sum()) > 0
+
+    custom_graph = ZetaGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
+    orig_rows_fn = custom_graph.rows
+    custom_graph.rows = lambda vol: orig_rows_fn(vol)
+    custom_bound = build_suffix_table_bound(custom_graph, {}, model, margin=math.inf, forbidden_rows=forbidden)
+    assert custom_bound is not None
+    assert np.array_equal(bound.table, custom_bound.table)
+    assert np.array_equal(bound.sink_units, custom_bound.sink_units)
+    assert np.array_equal(bound.first_step_table[origin_dp_node], custom_bound.first_step_table[origin_dp_node])
+
+    rt = _RowTable({}, forbidden)
+    neg, err = prepare_price_floor(())
+    bound.bind(rt.rows, {}, neg, err, tol=1e-7)
+    late_col = graph.canonical_column(
+        Column(101, late_route.departure_step, 0, late_route.origin_lane_idx, None, late_route.cell_path, 0.0), model,
+    )
+    assert late_col is not None
+    states = _replay_prefix_states(graph, late_col, {}, rt)
+    for idx, st in enumerate(states):
+        fl = bound.floor_ids(
+            st["cell"], st["context"], st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type]
+            st["paid"], st["terminal"], st["first"], st["heading"],  # type: ignore[arg-type]
+        )
+        assert fl <= late_route.physical_cost + 1e-9, f"Inadmissible FCFS floor at step {idx}: {fl}"
+    assert bound.floor_ids(
+        states[-1]["cell"], states[-1]["context"], states[-1]["stamp"], states[-1]["length"],  # type: ignore[arg-type]
+        states[-1]["positive"], states[-1]["paid"], True, False, 0,  # type: ignore[arg-type]
+    ) == pytest.approx(late_route.physical_cost, abs=1e-4)
+
+    # Blocked early terminal hover tick returns +inf.
+    s1_col = graph.canonical_column(Column(101, s1.departure_step, 0, s1.origin_lane_idx, None, s1.cell_path, 0.0), model)
+    assert s1_col is not None
+    s1_term = _replay_prefix_states(graph, s1_col, {}, rt)[-1]
+    assert bound.floor_ids(
+        s1_term["cell"], s1_term["context"], s1_term["stamp"], s1_term["length"],  # type: ignore[arg-type]
+        s1_term["positive"], s1_term["paid"], True, False, 0,  # type: ignore[arg-type]
+    ) == math.inf
+
+    # Capping max_table_states under infinite incumbent caps last_departure (< latest_departure_step)
+    # without declining, keeps late_floor admissible, and returns -inf for dep > last_departure.
+    states_per_tick = len(bound.cell_ids) * bound.n_headings
+    tight_max_states = (bound.ticks - 12) * states_per_tick
+    capped_graph = ZetaGraph(
+        graph.fg, graph.cfg, graph.row_index, replace(fcfs_opts, endpoint_dp_max_states=tight_max_states),
+    )
+    capped_out = run_endpoint_dp_check(capped_graph, {}, settings, forbidden, incumbent_cost=math.inf)
+    assert capped_out.declined_reason is None and capped_out.suffix_bound is not None
+    assert capped_out.suffix_bound.table_states <= tight_max_states
+    assert graph.fg.base_step <= capped_out.suffix_bound.last_departure < graph.fg.latest_departure_step
+    assert capped_out.cost_floor <= late_route.physical_cost + 1e-8
+    # Finite incumbent_cost exceeding ground-delay horizon must still apply the same horizon/table_states clamp.
+    capped_finite_out = run_endpoint_dp_check(capped_graph, {}, settings, forbidden, incumbent_cost=120.0)
+    assert capped_finite_out.declined_reason is None and capped_finite_out.suffix_bound is not None
+    assert capped_finite_out.suffix_bound.table_states <= tight_max_states
+    assert graph.fg.base_step <= capped_finite_out.suffix_bound.last_departure < graph.fg.latest_departure_step
+    capped_out.suffix_bound.bind(rt.rows, {}, neg, err, tol=1e-7)
+    beyond_ctx = (
+        capped_out.suffix_bound.last_departure + 1,
+        states[0]["context"][1],  # type: ignore[index]
+        None,
+        states[0]["context"][3],  # type: ignore[index]
+        float((capped_out.suffix_bound.last_departure + 1 - base_dep) * graph.cfg.dt_s),
+        states[0]["context"][5],  # type: ignore[index]
+    )
+    assert capped_out.suffix_bound.floor_ids(
+        states[0]["cell"], beyond_ctx, states[0]["stamp"], 0.0, 0.0,  # type: ignore[arg-type]
+        states[0]["paid"], False, True, 0,  # type: ignore[arg-type]
+    ) == -math.inf
+
+    # 3. Immediate checkpoint "optimal" stop in FCFS search (1-leg witness clear at late_route).
+    res_opt = search(graph, {}, settings, forbidden_rows=forbidden)
+    graph_off = ZetaGraph(graph.fg, graph.cfg, graph.row_index, replace(fcfs_opts, endpoint_dp_check=False))
+    res_opt_off = search(graph_off, {}, settings, forbidden_rows=forbidden)
+    assert res_opt.complete and res_opt.reason == "optimal" and res_opt.route is not None
+    assert res_opt.route.claims.isdisjoint(forbidden)
+    assert res_opt.priced_cost == pytest.approx(res_opt_off.priced_cost, abs=1e-7)
+    assert res_opt.expanded == 4 and res_opt.endpoint_dp_checks == 1 and res_opt.endpoint_dp_stops == 1
+    assert res_opt.merge_error_bound == 0.0
+
+    # 4. 2-end escalation on blocked first-two takeoff links: prefix_rows treats blocked takeoff edge as
+    # infeasible branch (not a decline), escalates from Stage 1, and never emits a forbidden witness.
+    takeoff_block: set[RowKey] = set()
+    for d in range(base_dep, base_dep + 4):
+        for s in seeds:
+            sr = graph.canonical_route(replace(s, departure_step=d), model)
+            if sr is None:
+                continue
+            for vol in graph.intent(sr).volumes[1:3]:
+                for r in graph.rows(vol):
+                    if r.kind == "cell" and r not in late_route.claims:
+                        takeoff_block.add(r)
+    out_two_end = run_endpoint_dp_check(graph, {}, settings, takeoff_block, incumbent_cost=math.inf)
+    assert out_two_end.declined_reason is None and out_two_end.two_end_used is True
+    assert out_two_end.route is not None and out_two_end.route.claims.isdisjoint(takeoff_block)
+    res_two_end = search(graph, {}, settings, forbidden_rows=takeoff_block)
+    res_two_end_off = search(graph_off, {}, settings, forbidden_rows=takeoff_block)
+    assert res_two_end.complete and res_two_end.reason == "optimal" and res_two_end.route is not None
+    assert res_two_end.route.claims.isdisjoint(takeoff_block)
+    assert res_two_end.priced_cost == pytest.approx(res_two_end_off.priced_cost, abs=1e-7)
+    assert res_two_end.expanded == 4 and res_two_end.endpoint_dp_stops == 1
+
+    # 5. Immediate checkpoint "infeasible" stop when all departures across horizon are blocked.
+    all_hover_blocked = {
+        RowKey(("cell", hover_cell[1], hover_cell[2], hover_cell[3], step_idx))
+        for step_idx in range(0, min_hover_step + 80)
+    }
+    res_inf = search(graph, {}, settings, forbidden_rows=all_hover_blocked)
+    res_inf_off = search(graph_off, {}, settings, forbidden_rows=all_hover_blocked)
+    assert res_inf.route is None and res_inf_off.route is None
+    assert res_inf.complete and res_inf.reason == "infeasible" and res_inf.lower_bound == math.inf
+    assert res_inf.expanded == 4 and res_inf.endpoint_dp_checks == 1 and res_inf.endpoint_dp_stops == 1
+
+    # 6. Mid-route forbidden_rows obstacle + endpoint_validator: SuffixTableBound handoff preserves exact
+    # optimal route cost while pruning congested early departures and expanding fewer states than OFF.
+    straight = late_route.cell_path
+    mid_q, mid_r = straight[10]
+    bypass_route = None
+    bypass_row = mid_r - 1
+    cells_set = set(graph.cells)
+    for cand_mid, row_choice in (
+        ([(mid_q - 2, mid_r), (mid_q, mid_r - 1), (mid_q + 1, mid_r - 1), (mid_q + 2, mid_r)], mid_r - 1),
+        ([(mid_q - 2, mid_r), (mid_q - 1, mid_r + 1), (mid_q, mid_r + 1), (mid_q + 2, mid_r)], mid_r + 1),
+    ):
+        p = (
+            straight[: straight.index((mid_q - 2, mid_r))]
+            + tuple(cand_mid)
+            + straight[straight.index((mid_q + 2, mid_r)) + 1 :]
+        )
+        if all(c in cells_set for c in p):
+            r_try = graph.canonical_route(
+                Route(101, base_dep + 7, 0, seed0.origin_lane_idx, None, p, 0.0), model,
+            )
+            if r_try is not None:
+                bypass_route = r_try
+                bypass_row = row_choice
+                break
+    assert bypass_route is not None
+    mid_forbidden = set(forbidden)
+    for r_off in range(-6, 7):
+        if mid_r + r_off == bypass_row:
+            continue
+        for step_idx in range(base_dep, min_hover_step + 40):
+            cand = RowKey(("cell", mid_q, mid_r + r_off, hover_cell[3], step_idx))
+            if cand not in bypass_route.claims:
+                mid_forbidden.add(cand)
+    # endpoint_validator rejects departure == base_dep + 6, forcing true optimum >= base_dep + 7!
+    rejected_t0 = (base_dep + 6) * graph.cfg.dt_s
+    validator = lambda intent: abs(intent.volumes[0].t_start - rejected_t0) > 1e-6  # noqa: E731
+    val_graph_on = ZetaGraph(
+        graph.fg, graph.cfg, graph.row_index, fcfs_opts, endpoint_validator=validator,
+    )
+    val_graph_off = ZetaGraph(
+        graph.fg,
+        graph.cfg,
+        graph.row_index,
+        replace(fcfs_opts, endpoint_dp_check=False),
+        endpoint_validator=validator,
+    )
+    res_mid_on = search(val_graph_on, {}, settings, forbidden_rows=mid_forbidden)
+    res_mid_off = search(val_graph_off, {}, settings, forbidden_rows=mid_forbidden)
+    assert res_mid_on.route is not None and res_mid_off.route is not None
+    assert res_mid_on.route.claims.isdisjoint(mid_forbidden)
+    assert validator(val_graph_on.intent(res_mid_on.route))
+    assert res_mid_on.priced_cost == pytest.approx(res_mid_off.priced_cost, abs=1e-7)
+    assert res_mid_on.endpoint_dp_checks == 1 and res_mid_on.endpoint_dp_handoffs == 1
+    assert res_mid_on.bound_pruned > 0
+    assert res_mid_on.expanded < res_mid_off.expanded
+
+    # 7. FCFS queue_destination_check (early_return=False, target_cost=None): records a terminal label as
+    # incumbent upon insertion so a search cap hit before pop never drops the route, while uncapped
+    # search still runs to full optimality rather than stopping early.
+    unseeded_no_q = ZetaGraph(
+        graph.fg,
+        graph.cfg,
+        graph.row_index,
+        replace(fcfs_opts, endpoint_dp_check=False, queue_destination_check=False, seed_ladder_steps=0),
+    )
+    res_full_no_q = search(unseeded_no_q, {}, settings, forbidden_rows=forbidden)
+    assert res_full_no_q.route is not None and res_full_no_q.queued_destination_checks == 0
+    unseeded_with_q = ZetaGraph(
+        graph.fg,
+        graph.cfg,
+        graph.row_index,
+        replace(fcfs_opts, endpoint_dp_check=False, queue_destination_check=True, seed_ladder_steps=0),
+    )
+    res_full_with_q = search(unseeded_with_q, {}, settings, forbidden_rows=forbidden)
+    assert res_full_with_q.queued_destination_checks >= 1
+    assert res_full_with_q.priced_cost == pytest.approx(res_full_no_q.priced_cost, abs=1e-7)
+
+    # (a) Label cap triggered after the first terminal label is queued but before it is popped:
+    unseeded_no_q.options = replace(unseeded_no_q.options, max_labels=res_full_no_q.generated - 1)
+    unseeded_with_q.options = replace(unseeded_with_q.options, max_labels=res_full_no_q.generated - 1)
+    res_lcap_no_q = search(unseeded_no_q, {}, settings, forbidden_rows=forbidden)
+    res_lcap_with_q = search(unseeded_with_q, {}, settings, forbidden_rows=forbidden)
+    assert res_lcap_no_q.route is None and res_lcap_no_q.reason == "search_cap"
+    assert res_lcap_no_q.queued_destination_checks == 0
+    assert res_lcap_with_q.route is not None and res_lcap_with_q.reason == "search_cap"
+    assert res_lcap_with_q.queued_destination_checks >= 1
+    assert res_lcap_with_q.route.claims.isdisjoint(forbidden)
+
+    # (b) Expansion cap triggered after a hover-priced terminal label is queued at a higher floor:
+    hover_only_prices = {RowKey(("cell", hover_cell[1], hover_cell[2], hover_cell[3], min_hover_step)): 12.0}
+    unseeded_no_q.options = replace(unseeded_no_q.options, max_labels=250_000, max_expansions=21)
+    unseeded_with_q.options = replace(unseeded_with_q.options, max_labels=250_000, max_expansions=21)
+    res_ecap_no_q = search(unseeded_no_q, hover_only_prices, settings, forbidden_rows=forbidden)
+    res_ecap_with_q = search(unseeded_with_q, hover_only_prices, settings, forbidden_rows=forbidden)
+    assert res_ecap_no_q.route is None and res_ecap_no_q.queued_destination_checks == 0
+    assert res_ecap_with_q.route is not None and res_ecap_with_q.queued_destination_checks >= 1
+    unseeded_no_q.options = replace(unseeded_no_q.options, max_expansions=250_000)
+    unseeded_with_q.options = replace(unseeded_with_q.options, max_expansions=250_000)
+    assert search(unseeded_with_q, hover_only_prices, settings, forbidden_rows=forbidden).priced_cost == pytest.approx(
+        search(unseeded_no_q, hover_only_prices, settings, forbidden_rows=forbidden).priced_cost,
+        abs=1e-7,
+    )
+
+    # 8. Departure seed ladder (seed_ladder_steps > 0): when base_step and early steps are blocked by
+    # mid-route forbidden_rows + endpoint_validator, seed_routes scans delayed static paths to provide an
+    # immediate conflict-free fallback incumbent even at max_expansions=5, and tightens limit for full search.
+    mid_straight_block = set(forbidden)
+    late_straight = graph.canonical_route(replace(seed0, departure_step=base_dep + 8), model)
+    assert late_straight is not None
+    for step_idx in range(base_dep, min_hover_step + 40):
+        for r_off in range(-6, 7):
+            cand = RowKey(("cell", mid_q, mid_r + r_off, hover_cell[3], step_idx))
+            if cand not in late_straight.claims:
+                mid_straight_block.add(cand)
+    tight_no_ladder = ZetaGraph(
+        graph.fg,
+        graph.cfg,
+        graph.row_index,
+        replace(fcfs_opts, endpoint_dp_check=False, seed_ladder_steps=0, max_expansions=5),
+        endpoint_validator=validator,
+    )
+    tight_with_ladder = ZetaGraph(
+        graph.fg,
+        graph.cfg,
+        graph.row_index,
+        replace(fcfs_opts, endpoint_dp_check=False, seed_ladder_steps=20, max_expansions=5),
+        endpoint_validator=validator,
+    )
+    res_tight_no_ladder = search(tight_no_ladder, {}, settings, forbidden_rows=mid_straight_block)
+    res_tight_with_ladder = search(tight_with_ladder, {}, settings, forbidden_rows=mid_straight_block)
+    assert res_tight_no_ladder.route is None and res_tight_no_ladder.reason == "search_cap"
+    assert res_tight_with_ladder.route is not None and res_tight_with_ladder.reason == "search_cap"
+    assert res_tight_with_ladder.route.claims.isdisjoint(mid_straight_block)
+    assert validator(tight_with_ladder.intent(res_tight_with_ladder.route))
+    assert res_tight_with_ladder.route.departure_step >= base_dep + 7
+
+    full_no_ladder = ZetaGraph(
+        graph.fg,
+        graph.cfg,
+        graph.row_index,
+        replace(fcfs_opts, seed_ladder_steps=0),
+        endpoint_validator=validator,
+    )
+    full_with_ladder = ZetaGraph(
+        graph.fg,
+        graph.cfg,
+        graph.row_index,
+        replace(fcfs_opts, seed_ladder_steps=20),
+        endpoint_validator=validator,
+    )
+    res_full_no_ladder = search(full_no_ladder, {}, settings, forbidden_rows=mid_straight_block)
+    res_full_with_ladder = search(full_with_ladder, {}, settings, forbidden_rows=mid_straight_block)
+    assert res_full_with_ladder.route is not None and res_full_no_ladder.route is not None
+    assert res_full_with_ladder.priced_cost == pytest.approx(res_full_no_ladder.priced_cost, abs=1e-7)
+    assert res_full_with_ladder.expanded <= res_full_no_ladder.expanded
+
+    # 9. Seed ladder regression: shifts > 30 scan all ranked lanes when top-2 lanes are blocked, and
+    # permanent static-wall lanes are excluded from delayed ladder candidates.
+    wide_graph, wide_params = _endpoint_dp_corridor_graph(
+        dest_q=22, max_ground_delay_s=200.0, overrun_hops=6, price_snap=False,
+    )
+    wide_model = cost_model(wide_graph.cfg, wide_params)
+    wide_graph = ZetaGraph(
+        wide_graph.fg,
+        wide_graph.cfg,
+        wide_graph.row_index,
+        replace(wide_graph.options, early_return=False, seed_ladder_steps=50),
+    )
+    wide_seeds = sorted(wide_graph.seed_routes(wide_model), key=lambda c: (c.physical_cost, c.cell_path))
+    assert len(wide_seeds) >= 4
+    wide_base = wide_graph.fg.base_step
+    lane2_open = wide_seeds[2]
+    wide_forbidden: set[RowKey] = set()
+    for shift in range(0, 32):
+        wide_forbidden.update(wide_graph.rows(wide_graph.endpoint(True, (wide_base + shift) * wide_graph.cfg.dt_s)))
+    for blocked_seed in wide_seeds[:2]:
+        for shift in range(32, 51):
+            shifted = wide_graph.canonical_route(replace(blocked_seed, departure_step=wide_base + shift), wide_model)
+            if shifted is None:
+                continue
+            for row in wide_graph.rows(wide_graph.intent(shifted).volumes[1]):
+                if row.kind == "cell" and row not in lane2_open.claims:
+                    wide_forbidden.add(row)
+    wide_res = wide_graph.seed_routes(wide_model, forbidden_rows=wide_forbidden)
+    wide_feasible = [c for c in wide_res if c.claims.isdisjoint(wide_forbidden)]
+    assert wide_feasible and any(c.departure_step - wide_base > 30 for c in wide_feasible)
+
+    # Static-wall exclusion on ranked ladder candidates (with endpoint_validator forcing fallback intent check):
+    wall_graph = ZetaGraph(
+        graph.fg,
+        graph.cfg,
+        graph.row_index,
+        replace(fcfs_opts, endpoint_dp_check=False, seed_ladder_steps=10),
+        endpoint_validator=lambda _intent: True,
+    )
+    _ = wall_graph.seed_routes(model)
+    wall_graph._canonical.clear()
+    wall_shape = wall_graph.intent(seed0).volumes[1].shape
+    orig_wall_check = wall_graph._hits_static_wall
+    wall_graph._hits_static_wall = lambda v: v.shape == wall_shape or orig_wall_check(v)
+    called_deps: list[int] = []
+    orig_canonical = wall_graph.canonical_route
+
+    def _spied_canonical(col: Route, m: CostModel) -> Route | None:
+        called_deps.append(col.departure_step - base_dep)
+        return orig_canonical(col, m)
+
+    wall_graph.canonical_route = _spied_canonical  # type: ignore[method-assign]
+    wall_seeds = wall_graph.seed_routes(model, forbidden_rows=frozenset())
+    assert wall_seeds and all(c.origin_lane_idx != seed0.origin_lane_idx for c in wall_seeds)
+    assert all(shift == 0 for shift in called_deps)
+
+    # 10. early_return=False + price_snap=True stops immediately at Endpoint DP with complete=True,
+    # reason="optimal", and zero uncertainty when exact prices prove optimality despite sub-epsilon duals.
+    sub_eps_prices = {
+        RowKey(("cell", hover_cell[1], hover_cell[2], hover_cell[3], step_idx)): 5e-7
+        for step_idx in range(min_hover_step, min_hover_step + 4)
+    }
+    snap_fcfs_graph = ZetaGraph(
+        graph.fg, graph.cfg, graph.row_index, replace(fcfs_opts, price_snap=True),
+    )
+    for snap_settings in (
+        SearchSettings(model, 1e-6),
+        SearchSettings(model, 1e-6, 100.0, lambda _c, _d: True),
+    ):
+        res_snap = search(snap_fcfs_graph, sub_eps_prices, snap_settings, forbidden_rows=forbidden)
+        assert res_snap.complete and res_snap.reason == "optimal"
+        assert res_snap.expanded == 4 and res_snap.endpoint_dp_checks == 1 and res_snap.endpoint_dp_stops == 1
+        assert res_snap.merge_error_bound == 0.0
+
+    # 11. run_endpoint_dp_check under targeted early_return=False (price_zeta exact pass) still escalates to
+    # 2-end when target_cost >> active_best and keeps the strictly cheaper witness even if in known_routes.
+    link2_prices = {r: 20.0 for r in graph.rows(graph.intent(seed0).volumes[2]) if r.kind == "cell"}
+    targeted_exact = SearchSettings(model, 1e-6, 200.0, lambda _c, _d: True)
+    out_targeted = run_endpoint_dp_check(graph, link2_prices, targeted_exact, incumbent_cost=math.inf)
+    assert out_targeted.two_end_used is True and out_targeted.route is not None
+    out_targeted_known = run_endpoint_dp_check(
+        graph, link2_prices, targeted_exact, known_routes={out_targeted.route}, incumbent_cost=math.inf,
+    )
+    assert out_targeted_known.route == out_targeted.route

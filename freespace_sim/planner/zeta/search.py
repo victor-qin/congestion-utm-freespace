@@ -68,9 +68,13 @@ class ZetaOptions:
       prices only to prune and certify the compact best-first search, preserving its
       distance order. Lazy activates after arrival_pruning_after expansions.
     - arrival_pruning_after (int): expansion threshold for in-place lazy activation.
-    - queue_destination_check (bool): in compact best-first early-return pricing, check
-      a newly queued destination at full prices and return the first acceptable new route.
-    - endpoint_dp_check (bool): in compact best-first early-return pricing, run the reverse
+    - queue_destination_check (bool): in compact best-first search, check a newly queued
+      destination upon insertion (returning the first acceptable new route in early-return
+      pricing, or recording/tightening the incumbent cutoff when target_cost is None).
+    - seed_ladder_steps (int): maximum delayed-departure steps scanned along cached static
+      lane-pair shortest paths during seed setup when base-departure seeds are blocked or
+      suboptimal (0 disables delayed seed scanning).
+    - endpoint_dp_check (bool): in compact best-first search, run the reverse
       integer-clock Endpoint DP check (1-leg with adaptive 2-end escalation) after
       endpoint_dp_after expansions.
     - endpoint_dp_after (int): expansion threshold before running the Endpoint DP check.
@@ -134,6 +138,7 @@ class ZetaOptions:
     arrival_pruning: str = "off"
     arrival_pruning_after: int = 128
     queue_destination_check: bool = False
+    seed_ladder_steps: int = 0
     endpoint_dp_check: bool = False
     endpoint_dp_after: int = 2_000
     endpoint_dp_table_handoff: bool = True
@@ -215,6 +220,8 @@ class ZetaOptions:
                 "arrival_pruning cannot be combined with endpoint_dp_table_handoff; "
                 "use arrival_pruning='off' or completion_bounds=('arrival',)"
             )
+        if isinstance(self.seed_ladder_steps, bool) or operator.index(self.seed_ladder_steps) < 0:
+            raise ValueError("seed_ladder_steps must be a nonnegative integer")
         if isinstance(self.endpoint_dp_after, bool) or operator.index(self.endpoint_dp_after) < 0:
             raise ValueError("endpoint_dp_after must be a nonnegative integer")
         if isinstance(self.endpoint_dp_max_states, bool) or operator.index(self.endpoint_dp_max_states) <= 0:
@@ -760,17 +767,23 @@ class ZetaGraph:
                 heapq.heappush(heap, (new_length + remaining, next(serial), new_length, path + (target,)))
         return None
 
-    def seed_routes(self, model: CostModel, deadline: float | None = None) -> tuple[Route, ...]:
-        """Construct base-departure spatial seeds for the permitted endpoint lane pairs.
+    def seed_routes(
+        self,
+        model: CostModel,
+        deadline: float | None = None,
+        forbidden_rows: AbstractSet[RowKey] = frozenset(),
+    ) -> tuple[Route, ...]:
+        """Construct base-departure (and optional delayed-ladder) spatial seeds for permitted lane pairs.
 
         Parameters
         ------------
         - model (CostModel): physical route objective weights.
         - deadline (float | None): monotonic cutoff; incomplete seeds are not cached.
+        - forbidden_rows (AbstractSet[RowKey]): saturated rows used to guide optional delayed seed scanning.
 
         Return
         --------
-        - output (tuple[Route, ...]): valid base-time seeds sorted by cost and cell path.
+        - output (tuple[Route, ...]): valid seeds sorted by cost and cell path.
         """
         if self._seeds is None:
             distance_bound = None
@@ -797,14 +810,58 @@ class ZetaGraph:
                 self._seeds = tuple(paths)
         else:
             paths = self._seeds
-        result = []
+        fid = self.fg.request.flight_id
+        base_step = self.fg.base_step
+        result: list[Route] = []
+        candidates: list[tuple[float, int | None, int | None, tuple[Cell, ...]]] = []
+        all_base_valid = True
         for oi, di, path in paths:
             if deadline is not None and time.perf_counter() >= deadline:
+                all_base_valid = False
                 break
-            col = self.canonical_route(Route(self.fg.request.flight_id, self.fg.base_step,
-                                               0, oi, di, path, 0.0), model)
+            base_route = Route(fid, base_step, 0, oi, di, path, 0.0)
+            col = self.canonical_route(base_route, model)
             if col is not None:
                 result.append(col)
+                candidates.append((col.physical_cost, oi, di, path))
+            else:
+                all_base_valid = False
+                if self.endpoint_validator is not None:
+                    intent = self.intent(base_route)
+                    if intent.accepted and not any(self._hits_static_wall(v) for v in intent.volumes):
+                        candidates.append((model.intent_cost(intent, self.cfg), oi, di, path))
+        ladder_limit = min(
+            self.options.seed_ladder_steps,
+            max(0, self.fg.latest_departure_step - base_step),
+        )
+        if ladder_limit > 0 and candidates:
+            best_feasible = min(
+                (c.physical_cost for c in result if c.claims.isdisjoint(forbidden_rows)),
+                default=math.inf,
+            )
+            if not (all_base_valid and best_feasible <= min(c[0] for c in candidates)):
+                ranked = sorted(candidates, key=lambda item: (item[0], item[3]))
+                dt_s = self.cfg.dt_s
+                g_weight = max(0.0, float(model.ground_weight))
+                for shift in range(1, ladder_limit + 1):
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        break
+                    g_inc = max(0.0, shift * dt_s * g_weight - 1e-7)
+                    if ranked[0][0] + g_inc >= best_feasible:
+                        break
+                    dep = base_step + shift
+                    if forbidden_rows and not self.rows(self.endpoint(True, dep * dt_s)).isdisjoint(forbidden_rows):
+                        continue
+                    for base_c, oi, di, path in ranked:
+                        if deadline is not None and time.perf_counter() >= deadline:
+                            break
+                        if base_c + g_inc >= best_feasible:
+                            break
+                        col = self.canonical_route(Route(fid, dep, 0, oi, di, path, 0.0), model)
+                        if col is not None and col.claims.isdisjoint(forbidden_rows):
+                            result.append(col)
+                            if col.physical_cost < best_feasible:
+                                best_feasible = col.physical_cost
         return tuple(sorted(set(result), key=lambda c: (c.physical_cost, c.cell_path)))
 
     def fold_length(self, oi: int | None, di: int | None) -> float | None:
@@ -1167,7 +1224,7 @@ def _search(
             return finish(False, "deadline", global_floor)
         accept(column, known=True)
     if incumbent is None:
-        for column in graph.seed_routes(model, deadline):
+        for column in graph.seed_routes(model, deadline, forbidden_rows):
             accept(column)
 
     if early_candidate_ready:

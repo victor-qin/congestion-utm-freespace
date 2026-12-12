@@ -16,9 +16,11 @@ import numpy as np
 from numba import njit
 
 from ...volumes import Volume4D, exit_radius, fold_corners_to_columns
+from ..reservation_windows import terminal_claim_steps
 from ..route_cost import CostModel
 from ..route_domain import RowKey
 from .completion_geometry import distance_error, geometry
+from .geometry import volume_spatial_cells
 from .model import Cell, Route, SearchSettings
 from .timing import edge_end_times
 
@@ -87,8 +89,14 @@ def propagate(
                         best[heading] = value
 
 
+_ENDPOINT_DP_WARMED: bool = False
+
+
 def warm_endpoint_dp() -> None:
     """Trigger Numba compilation or cache load of propagate on a minimal 1-state table."""
+    global _ENDPOINT_DP_WARMED
+    if _ENDPOINT_DP_WARMED:
+        return
     table = np.full((1, 1, 1), INF, dtype=np.int64)
     targets = np.full((1, 1), -1, dtype=np.int32)
     durations = np.zeros((1, 1), dtype=np.int32)
@@ -96,6 +104,7 @@ def warm_endpoint_dp() -> None:
     headings = np.zeros(1, dtype=np.int64)
     allowed = np.ones((1, 1), dtype=np.bool_)
     propagate(table, targets, durations, cost, headings, allowed)
+    _ENDPOINT_DP_WARMED = True
 
 
 @dataclass(slots=True)
@@ -341,14 +350,30 @@ class EndpointDPOutcome:
 def _endpoint_row_union(graph: ZetaGraph, route: Route) -> set[RowKey]:
     """Collect all reservation rows covered by takeoff, first two links, and last two links plus customer hover."""
     intent = graph.intent(route)
-    path = route.cell_path
-    first_two_parts = [graph.parts(a, b, i == 0, False) for i, (a, b) in enumerate(zip(path[:2], path[1:3]))]
-    last_two_parts = [graph.parts(a, b, False, i == 1) for i, (a, b) in enumerate(zip(path[-3:-1], path[-2:]))]
-    if any(parts is None for parts in (*first_two_parts, *last_two_parts)):
+    if not intent.accepted or not intent.volumes:
         return set()
-    first_two = sum(len(parts) for parts in first_two_parts if parts is not None)
-    last_two = sum(len(parts) for parts in last_two_parts if parts is not None)
-    endpoint_volumes = (*intent.volumes[: 1 + first_two], *intent.volumes[-(last_two + 1) :])
+    path = route.cell_path
+    n_links = len(path) - 1
+    if n_links <= 0:
+        return set()
+    first_end = min(2, n_links)
+    last_start = max(first_end, n_links - 2)
+    first_parts = [
+        graph.parts(path[k], path[k + 1], k == 0, k + 1 == n_links)
+        for k in range(first_end)
+    ]
+    last_parts = [
+        graph.parts(path[k], path[k + 1], k == 0, k + 1 == n_links)
+        for k in range(last_start, n_links)
+    ]
+    if any(parts is None for parts in (*first_parts, *last_parts)):
+        return set()
+    if n_links <= 4:
+        endpoint_volumes = tuple(intent.volumes)
+    else:
+        n_first = sum(len(parts) for parts in first_parts if parts is not None)
+        n_last = sum(len(parts) for parts in last_parts if parts is not None)
+        endpoint_volumes = (*intent.volumes[: 1 + n_first], *intent.volumes[-(n_last + 1) :])
     return set().union(*(graph.rows(vol) for vol in endpoint_volumes))
 
 
@@ -373,8 +398,8 @@ def _certificates_with_handoff(
     - graph (ZetaGraph): flight graph and exact reservation/timing authority.
     - prices (Mapping[RowKey, float]): full frozen dual vector.
     - model (CostModel): physical cost weights.
-    - margin (float): target cost threshold (e.g., M - pi_f).
-    - forbidden_rows (AbstractSet[RowKey]): hard-excluded capacity rows (supported only when empty).
+    - margin (float): target or incumbent cost cutoff, or math.inf when unbounded.
+    - forbidden_rows (AbstractSet[RowKey]): hard-excluded capacity rows.
     - suffix_depths (tuple[int, ...]): sequence of suffix link counts, starting with 1.
     - deadline (float | None): monotonic cutoff shared with pricing.
     - max_table_states (int | None): dense table state ceiling per stage.
@@ -389,13 +414,14 @@ def _certificates_with_handoff(
     started = time.perf_counter()
     fg, cfg, options = graph.fg, graph.cfg, graph.options
     flight = fg.request.flight_id
+    forbidden_rows = frozenset(forbidden_rows)
     _check_deadline(deadline)
 
     _require(math.isfinite(model.ground_weight) and model.ground_weight > 0.0, "nonpositive_ground_weight")
     _require(math.isfinite(model.air_weight) and model.air_weight > 0.0, "nonpositive_air_weight")
     _require(math.isfinite(cfg.nominal_speed_mps) and cfg.nominal_speed_mps > 0.0, "invalid_nominal_speed")
     _require(
-        graph.endpoint_validator is None and graph.turns is not None and not options.forward_cruise,
+        graph.turns is not None and not options.forward_cruise,
         "unsupported_graph_mode",
     )
     _require(
@@ -410,10 +436,12 @@ def _certificates_with_handoff(
     _require((options.arrival_snap_s, options.speed_fraction) == (1.0, 0.05), "unsupported_arrival_snap")
     _require(math.isfinite(graph.reference) and graph.reference > 0.0, "nonpositive_reference")
     _require(math.isfinite(graph.max_length) and 0.0 < graph.max_length < 2**16, "max_length_out_of_range")
-    _require(not forbidden_rows, "forbidden_rows_nonempty")
     _require(all(math.isfinite(p) and p >= 0.0 for p in prices.values()), "negative_or_nonfinite_prices")
     _require(all(p == 0.0 or row.kind == "cell" for row, p in prices.items()), "nonzero_terminal_price")
-    _require(math.isfinite(margin) and 0.0 <= margin < 2**16, "margin_out_of_range")
+    _require(
+        margin == math.inf or (math.isfinite(margin) and 0.0 <= margin < 2**16),
+        "margin_out_of_range",
+    )
     _require(
         bool(suffix_depths) and suffix_depths[0] == 1 and all(1 <= d <= 4 for d in suffix_depths),
         "invalid_suffix_depths",
@@ -438,25 +466,6 @@ def _certificates_with_handoff(
     positive_keys = frozenset(row for row, value in units.items() if value)
     _require(sum(units.values()) * quantum + 20_000.0 < (2**52) * quantum, "unit_sum_overflow")
 
-    # Any departure past last_departure incurs a ground-delay cost exceeding margin on its own.
-    ground_step_cost = 4.0 * float(model.ground_weight)
-    last_departure = min(
-        fg.latest_departure_step,
-        fg.base_step + math.floor((margin + 1.0) / ground_step_cost),
-    )
-    while (
-        last_departure < fg.latest_departure_step
-        and ground_step_cost * (last_departure + 1 - fg.base_step) <= margin
-    ):
-        last_departure += 1
-    late_floor = (
-        math.nextafter(ground_step_cost * (last_departure + 1 - fg.base_step), -math.inf)
-        if last_departure < fg.latest_departure_step
-        else math.inf
-    )
-
-    base_tick = (fg.base_step + fg.takeoff_steps[0] + min(steps for _, _, steps in graph.origins)) * 4
-    last_root = (last_departure + fg.takeoff_steps[0] + max(steps for _, _, steps in graph.origins)) * 4
     static = geometry(graph, None, deadline)
     if static is None:
         raise TimeoutError("Endpoint DP topology preparation exceeded the pricing deadline")
@@ -478,11 +487,6 @@ def _certificates_with_handoff(
         < arithmetic_scale / 4.0,
         "air_scale_overflow",
     )
-    max_ground_cost = ground_step_cost * max(0, last_departure - fg.base_step)
-    _require(
-        math.fsum(prices.values()) + margin + max_ground_cost + graph.max_length < arithmetic_scale / 2.0,
-        "total_scale_overflow",
-    )
 
     offsets = {offset: k for k, offset in enumerate(graph._offsets)}
     cell_ids = {cell: k for k, cell in enumerate(cells)}
@@ -497,48 +501,114 @@ def _certificates_with_handoff(
     )
     headings = np.asarray([graph.turns.classes[offset] - 1 for offset in offsets], dtype=np.int64)
     _require(allowed.shape[0] > 0 and bool(np.all(headings >= 0)), "invalid_turn_classes")
-    targets = np.full((len(cells), len(offsets)), -1, dtype=np.int32)
-    durations = np.zeros_like(targets)
-    costs = np.zeros(targets.shape, dtype=np.int64)
-    reverse: defaultdict[int, list[tuple[int, int, object]]] = defaultdict(list)
-    ratio_max = Fraction(0)
-    for source, edges in enumerate(outgoing):
-        _check_deadline(deadline)
-        x, y = cells[source]
-        for edge in edges:
-            end = edge.target
-            offset = (cells[end][0] - x, cells[end][1] - y)
-            j = offsets[offset]
-            _require(1 <= len(edge.durations) <= 2, "unexpected_edge_subparts")
-            nominal = math.fsum(edge.durations)
-            step_ticks = round(nominal)
-            _require(abs(nominal - step_ticks) < 0.1 and step_ticks in (4, 7), "non_integer_edge_ticks")
-            _require(nominal / (1.0 + options.speed_fraction) < step_ticks - 1e-3, "speed_upper_margin")
-            _require(nominal / (1.0 - options.speed_fraction) > step_ticks + 1e-3, "speed_lower_margin")
-            start_pt, end_pt = graph.point(cells[source]), graph.point(cells[end])
-            dx, dy = end_pt[0] - start_pt[0], end_pt[1] - start_pt[1]
-            count = len(edge.lengths)
-            canonical_points = np.asarray([
-                (start_pt[0] + (part / count) * dx, start_pt[1] + (part / count) * dy)
-                for part in range(count + 1)
-            ])
-            _require(
-                tuple(canonical_points[0]) == start_pt[:2] and tuple(canonical_points[-1]) == end_pt[:2],
-                "noncanonical_edge_endpoints",
-            )
-            canonical_parts = np.linalg.norm(np.diff(canonical_points, axis=0), axis=1)
-            _require(tuple(canonical_parts) == edge.lengths, "noncanonical_edge_lengths")
-            metres = sum(map(Fraction, edge.lengths))
-            ratio_max = max(ratio_max, step_ticks / metres)
-            targets[source, j] = end
-            costs[source, j] = int(contribution * metres // scale)
-            durations[source, j] = step_ticks
-            reverse[end].append((source, j, edge))
+
+    static_key = (contribution, scale)
+    cached_tables = getattr(graph, "_endpoint_dp_tables", None)
+    if cached_tables is not None and cached_tables[0] == static_key:
+        _, targets, durations, costs, reverse, ratio_max = cached_tables
+    else:
+        targets = np.full((len(cells), len(offsets)), -1, dtype=np.int32)
+        durations = np.zeros_like(targets)
+        costs = np.zeros(targets.shape, dtype=np.int64)
+        reverse = defaultdict(list)
+        ratio_max = Fraction(0)
+        speed_hi = 1.0 + options.speed_fraction
+        speed_lo = 1.0 - options.speed_fraction
+        metric_cache: dict[tuple[tuple[float, ...], int], tuple[Fraction, int]] = {}
+        points_xy = [graph.point(c)[:2] for c in cells]
+        for source, edges in enumerate(outgoing):
+            _check_deadline(deadline)
+            x, y = cells[source]
+            sx, sy = points_xy[source]
+            for edge in edges:
+                end = edge.target
+                offset = (cells[end][0] - x, cells[end][1] - y)
+                j = offsets[offset]
+                edurs = edge.durations
+                elens = edge.lengths
+                count = len(elens)
+                _require(1 <= len(edurs) <= 2, "unexpected_edge_subparts")
+                nominal = edurs[0] if count == 1 else edurs[0] + edurs[1]
+                step_ticks = round(nominal)
+                _require(abs(nominal - step_ticks) < 0.1 and step_ticks in (4, 7), "non_integer_edge_ticks")
+                _require(nominal / speed_hi < step_ticks - 1e-3, "speed_upper_margin")
+                _require(nominal / speed_lo > step_ticks + 1e-3, "speed_lower_margin")
+                ex, ey = points_xy[end]
+                dx, dy = ex - sx, ey - sy
+                if count == 1:
+                    _require(math.sqrt(dx * dx + dy * dy) == elens[0], "noncanonical_edge_lengths")
+                else:
+                    mx, my = sx + 0.5 * dx, sy + 0.5 * dy
+                    _require(
+                        (sx + 0.0 * dx, sy + 0.0 * dy) == (sx, sy)
+                        and (sx + 1.0 * dx, sy + 1.0 * dy) == (ex, ey),
+                        "noncanonical_edge_endpoints",
+                    )
+                    h0x, h0y = mx - sx, my - sy
+                    h1x, h1y = ex - mx, ey - my
+                    _require(
+                        (math.sqrt(h0x * h0x + h0y * h0y), math.sqrt(h1x * h1x + h1y * h1y)) == elens,
+                        "noncanonical_edge_lengths",
+                    )
+                m_key = (elens, step_ticks)
+                cached_metric = metric_cache.get(m_key)
+                if cached_metric is None:
+                    metres = Fraction(elens[0]) if count == 1 else Fraction(elens[0]) + Fraction(elens[1])
+                    cached_metric = (step_ticks / metres, int(contribution * metres // scale))
+                    metric_cache[m_key] = cached_metric
+                edge_ratio, edge_cost = cached_metric
+                if edge_ratio > ratio_max:
+                    ratio_max = edge_ratio
+                targets[source, j] = end
+                costs[source, j] = edge_cost
+                durations[source, j] = step_ticks
+                reverse[end].append((source, j, edge))
+        graph._endpoint_dp_tables = (static_key, targets, durations, costs, reverse, ratio_max)
 
     _require(ratio_max > 0, "empty_corridor_edges")
     _require(distance_guard > 2 * edge_limit * math.ulp(graph.max_length + 1e-7), "insufficient_distance_guard")
     budget = Fraction(graph.max_length + 1e-7) + Fraction(distance_guard)
-    horizon = last_root + math.ceil(budget * ratio_max)
+    cruise_ticks = math.ceil(budget * ratio_max)
+
+    # Any departure past last_departure incurs a ground-delay cost exceeding margin on its own;
+    # always clamp last_departure so dense table states fit within clock bounds and max_table_states.
+    ground_step_cost = 4.0 * float(model.ground_weight)
+    min_lane_steps = min(steps for _, _, steps in graph.origins)
+    max_lane_steps = max(steps for _, _, steps in graph.origins)
+    base_tick = (fg.base_step + fg.takeoff_steps[0] + min_lane_steps) * 4
+    if math.isfinite(margin):
+        last_departure = min(
+            fg.latest_departure_step,
+            fg.base_step + math.floor((margin + 1.0) / ground_step_cost),
+        )
+        while (
+            last_departure < fg.latest_departure_step
+            and ground_step_cost * (last_departure + 1 - fg.base_step) <= margin
+        ):
+            last_departure += 1
+    else:
+        last_departure = fg.latest_departure_step
+    max_horizon = (2**13) - 1
+    if max_table_states is not None:
+        max_ticks = max_table_states // (len(cells) * int(allowed.shape[0]))
+        max_horizon = min(max_horizon, base_tick + max_ticks - 1)
+    max_dep_from_horizon = (max_horizon - cruise_ticks) // 4 - fg.takeoff_steps[0] - max_lane_steps
+    if max_dep_from_horizon >= fg.base_step:
+        last_departure = min(last_departure, max_dep_from_horizon)
+    late_floor = (
+        math.nextafter(ground_step_cost * (last_departure + 1 - fg.base_step), -math.inf)
+        if last_departure < fg.latest_departure_step
+        else math.inf
+    )
+    max_ground_cost = ground_step_cost * max(0, last_departure - fg.base_step)
+    finite_margin = margin if math.isfinite(margin) else 0.0
+    _require(
+        math.fsum(prices.values()) + finite_margin + max_ground_cost + graph.max_length < arithmetic_scale / 2.0,
+        "total_scale_overflow",
+    )
+
+    last_root = (last_departure + fg.takeoff_steps[0] + max_lane_steps) * 4
+    horizon = last_root + cruise_ticks
     _require(0 < base_tick <= horizon < 2**13, "clock_horizon_out_of_range")
     ticks = horizon - base_tick + 1
     table_states = ticks * len(cells) * int(allowed.shape[0])
@@ -595,31 +665,87 @@ def _certificates_with_handoff(
         fold_f = float(fold_frac)
         lane_fold_m[lane] = math.nextafter(fold_f, -math.inf) if Fraction(fold_f) > fold_frac else fold_f
 
+    if options.leg_cache:
+        from .leg_cache import get_footprint
+
+    custom_rows = "rows" in graph.__dict__
+    forbidden_by_cell: defaultdict[tuple[int, int, int], set[int]] = defaultdict(set)
+    for row in forbidden_rows:
+        if row.kind == "cell":
+            forbidden_by_cell[row[1:4]].add(row.step)
+    positive_by_cell: defaultdict[tuple[int, int, int], dict[int, RowKey]] = defaultdict(dict)
+    for row in positive_keys:
+        if row.kind == "cell":
+            positive_by_cell[row[1:4]][row.step] = row
+
+    @lru_cache(None)
+    def shape_watch(shape: object) -> tuple[tuple[set[int], ...], tuple[dict[int, RowKey], ...]]:
+        """Pre-filter forbidden and positive step tables to the spatial cells covered by shape."""
+        covered = (
+            get_footprint(shape, cfg)  # type: ignore[arg-type]
+            if options.leg_cache
+            else volume_spatial_cells(shape, cfg)  # type: ignore[arg-type]
+        )
+        forb = tuple(forbidden_by_cell[c] for c in covered if c in forbidden_by_cell)
+        pos = tuple(positive_by_cell[c] for c in covered if c in positive_by_cell)
+        return forb, pos
+
     suffix_keys_acc: set[RowKey] = set()
     sink_keys_acc: set[RowKey] = set()
 
-    def timed_edge_rows(parts: Sequence[object], ds: tuple[float, ...], clock: int) -> tuple[frozenset[RowKey], float]:
-        """Collect positive buffered 4D reservation rows across one multi-part link starting at integer clock."""
+    def volume_rows_or_blocked(
+        shape: object, t_start: float, t_end: float, terminal_id: int | None = None,
+    ) -> set[RowKey] | None:
+        """Return positive-priced rows claimed by one buffered volume, or None if forbidden."""
+        if custom_rows:
+            vol_rows = graph.rows(
+                Volume4D(shape, t_start, t_end, terminal_id=terminal_id),  # type: ignore[arg-type]
+            )
+            if forbidden_rows and not vol_rows.isdisjoint(forbidden_rows):
+                return None
+            return set(vol_rows & positive_keys) if positive_keys else set()
+        forb_sets, pos_maps = shape_watch(shape)
+        if not (forb_sets or pos_maps):
+            return set()
+        periods = terminal_claim_steps(t_start, t_end, cfg)
+        if any(step in s_set for s_set in forb_sets for step in periods):
+            return None
+        return {
+            hit
+            for p_map in pos_maps
+            for step in periods
+            if (hit := p_map.get(step)) is not None
+        }
+
+    def timed_edge_rows(
+        parts: Sequence[object], ds: tuple[float, ...], clock: int,
+    ) -> tuple[frozenset[RowKey] | None, float]:
+        """Collect positive buffered 4D reservation rows across one link, or None if forbidden."""
         rows: set[RowKey] = set()
         stamp = float(clock)
+        blocked = False
         for part, arrival in zip(
             parts,
             edge_end_times(stamp, ds, options.arrival_snap_s, options.speed_fraction),
             strict=True,
         ):
-            volume = Volume4D(
-                part.shape,  # type: ignore[attr-defined]
-                stamp - cfg.time_buffer_s,
-                arrival + cfg.time_buffer_s,
-                terminal_id=part.terminal_id,  # type: ignore[attr-defined]
-            )
-            rows.update(graph.rows(volume) & positive_keys)
+            if not blocked:
+                part_rows = volume_rows_or_blocked(
+                    part.shape,  # type: ignore[attr-defined]
+                    stamp - cfg.time_buffer_s,
+                    arrival + cfg.time_buffer_s,
+                    terminal_id=part.terminal_id,  # type: ignore[attr-defined]
+                )
+                if part_rows is None:
+                    blocked = True
+                else:
+                    rows.update(part_rows)
             stamp = arrival
-        return frozenset(rows), stamp
+        return (None if blocked else frozenset(rows)), stamp
 
     @lru_cache(None)
-    def claim_series(source: int, end: int) -> list[frozenset[RowKey]] | None:
-        """Return every exact positive row claimed by one suffix edge at each integer tick."""
+    def claim_series(source: int, end: int) -> list[frozenset[RowKey] | None] | None:
+        """Return positive rows claimed by one suffix edge at each integer tick, or None entries when blocked."""
         parts = graph.parts(cells[source], cells[end], False, end == destination)
         if end == destination:
             _require(parts == graph.parts(cells[source], cells[end], False, False), "terminal_part_mismatch")
@@ -632,23 +758,39 @@ def _certificates_with_handoff(
             "suffix_part_geometry_mismatch",
         )
         step_ticks = round(math.fsum(ds))
-        result = []
+        result: list[frozenset[RowKey] | None] = []
         for clock in range(base_tick, horizon + 1):
             _check_deadline(deadline)
             frozen, end_stamp = timed_edge_rows(parts, ds, clock)
             _require(end_stamp == clock + step_ticks, "suffix_clock_drift")
             result.append(frozen)
-            suffix_keys_acc.update(frozen)
+            if frozen is not None:
+                suffix_keys_acc.update(frozen)
         return result
 
-    sink_rows: list[frozenset[RowKey]] = []
-    for clock in range(base_tick, horizon + 1):
-        _check_deadline(deadline)
-        s_rows = frozenset(graph.rows(graph.endpoint(False, float(clock))) & positive_keys)
-        sink_rows.append(s_rows)
-        sink_keys_acc.update(s_rows)
-        suffix_keys_acc.update(s_rows)
-    sink_units = np.asarray([sum(units[r] for r in rows) for rows in sink_rows], dtype=np.int64)
+    sink_rows: list[frozenset[RowKey] | None] = []
+    sink_proto = graph.endpoint(False, 0.0)
+    sink_forb, sink_pos = ((), ()) if custom_rows else shape_watch(sink_proto.shape)
+    if not custom_rows and not (sink_forb or sink_pos):
+        sink_rows = [frozenset()] * (horizon - base_tick + 1)
+    else:
+        for clock in range(base_tick, horizon + 1):
+            _check_deadline(deadline)
+            sink_vol = graph.endpoint(False, float(clock))
+            hit_rows = volume_rows_or_blocked(
+                sink_vol.shape, sink_vol.t_start, sink_vol.t_end, terminal_id=sink_vol.terminal_id,
+            )
+            if hit_rows is None:
+                sink_rows.append(None)
+                continue
+            s_rows = frozenset(hit_rows)
+            sink_rows.append(s_rows)
+            sink_keys_acc.update(s_rows)
+            suffix_keys_acc.update(s_rows)
+    sink_units = np.asarray(
+        [INF if rows is None else sum(units[r] for r in rows) for rows in sink_rows],
+        dtype=np.int64,
+    )
 
     def sequences(
         length: int, end: int, next_offset: int | None = None,
@@ -669,7 +811,7 @@ def _certificates_with_handoff(
     table: np.ndarray | None = None
     ground_weight_frac = Fraction(model.ground_weight)
 
-    for suffix_links, prefix_links in zip(suffix_depths, prefixes, strict=True):
+    for stage_index, (suffix_links, prefix_links) in enumerate(zip(suffix_depths, prefixes, strict=True)):
         _check_deadline(deadline)
         if suffix_links > 1 or prefix_links > 0:
             _require(
@@ -689,7 +831,7 @@ def _certificates_with_handoff(
             seed_headings = np.flatnonzero(allowed[:, j])
             suffix_catalog[src].append(sequence)
             elapsed = 0
-            arrays: list[tuple[int, list[frozenset[RowKey]]]] = []
+            arrays: list[tuple[int, list[frozenset[RowKey] | None]]] = []
             suffix_cost = 0
             for source, end, edge_j, _edge in sequence:
                 series = claim_series(source, end)
@@ -700,14 +842,21 @@ def _certificates_with_handoff(
                 suffix_cost += int(costs[source, edge_j])
             if elapsed >= ticks:
                 continue
-            values = np.asarray([
-                suffix_cost + sum(
-                    units[r] for r in sink_rows[tick + elapsed].union(
-                        *(series[tick + offset] for offset, series in arrays),
-                    )
-                )
-                for tick in range(ticks - elapsed)
-            ], dtype=np.int64)
+            values = np.empty(ticks - elapsed, dtype=np.int64)
+            for tick in range(ticks - elapsed):
+                s_hover = sink_rows[tick + elapsed]
+                if s_hover is None:
+                    values[tick] = INF
+                    continue
+                row_union: set[RowKey] = set(s_hover)
+                blocked_tick = False
+                for offset, series in arrays:
+                    edge_rows = series[tick + offset]
+                    if edge_rows is None:
+                        blocked_tick = True
+                        break
+                    row_union.update(edge_rows)
+                values[tick] = INF if blocked_tick else suffix_cost + sum(units[r] for r in row_union)
             for heading in seed_headings:
                 current = table[: len(values), src, heading]
                 np.minimum(current, values, out=current)
@@ -721,12 +870,35 @@ def _certificates_with_handoff(
                     continue
                 arr = np.full(ticks, INF, dtype=np.int64)
                 for j_idx, tgt in enumerate(targets[src_idx]):
-                    if tgt < 0 or graph.parts(origin_cell, cells[int(tgt)], True, False) is None:
+                    if tgt < 0:
                         continue
+                    first_parts = graph.parts(origin_cell, cells[int(tgt)], True, False)
+                    if first_parts is None:
+                        continue
+                    first_ds = tuple(p.duration for p in first_parts)
+                    first_ref = next(ref for ref in outgoing[src_idx] if ref.target == int(tgt))
+                    _require(
+                        first_ds == first_ref.durations
+                        and tuple(p.length for p in first_parts) == first_ref.lengths,
+                        "first_step_part_geometry_mismatch",
+                    )
                     dur = int(durations[src_idx, j_idx])
                     if dur >= ticks:
                         continue
-                    cand = int(costs[src_idx, j_idx]) + table[dur:, int(tgt), int(headings[j_idx])]
+                    dest_vals = table[dur:, int(tgt), int(headings[j_idx])]
+                    cand = np.where(dest_vals >= INF, INF, int(costs[src_idx, j_idx]) + dest_vals)
+                    if forbidden_rows and (
+                        custom_rows or any(shape_watch(p.shape)[0] for p in first_parts)
+                    ):
+                        for tick in range(ticks - dur):
+                            if cand[tick] >= INF:
+                                continue
+                            if tick % 256 == 0:
+                                _check_deadline(deadline)
+                            rows_t, end_stamp = timed_edge_rows(first_parts, first_ds, base_tick + tick)
+                            _require(end_stamp == base_tick + tick + dur, "first_step_clock_drift")
+                            if rows_t is None:
+                                cand[tick] = INF
                     np.minimum(arr[: ticks - dur], cand, out=arr[: ticks - dur])
                 first_step_table[src_idx] = arr
             captured_bound = SuffixTableBound(
@@ -756,7 +928,7 @@ def _certificates_with_handoff(
 
         @lru_cache(None)
         def prefix_rows(source: int, edge: int, target: int, tick: int, first: bool) -> frozenset[RowKey] | None:
-            """Price exact source-role volumes outside every row the active stage's suffix could charge."""
+            """Price exact source-role volumes outside every row the active stage's suffix could charge, or None if forbidden."""
             parts = graph.parts(cells[source], cells[target], first, False)
             if parts is None:
                 return None
@@ -769,6 +941,8 @@ def _certificates_with_handoff(
             clock = base_tick + tick
             rows, end_stamp = timed_edge_rows(parts, ds, clock)
             _require(end_stamp == clock + int(durations[source, edge]), "prefix_clock_drift")
+            if rows is None:
+                return None
             return frozenset(rows - stage_suffix_keys)
 
         def best_prefix(
@@ -806,8 +980,11 @@ def _certificates_with_handoff(
                 nt = int(tick + durations[source, j])
                 if nt >= ticks:
                     continue
+                rem_cost = int(table[nt, target, headings[j]])
+                if rem_cost >= INF:
+                    continue
                 spent = int(costs[source, j]) + physical
-                lower = spent + int(table[nt, target, headings[j]])
+                lower = spent + rem_cost
                 if lower >= best:
                     continue
                 parts = graph.parts(cells[source], cells[target], heading is None, False)
@@ -816,8 +993,8 @@ def _certificates_with_handoff(
                 paid = charged
                 if prefix_links:
                     p_rows = prefix_rows(source, j, target, tick, heading is None)
-                    _require(p_rows is not None, "missing_prefix_rows")
-                    assert p_rows is not None
+                    if p_rows is None:
+                        continue
                     paid = charged.union(p_rows)
                 optimistic = lower + sum(units[r] for r in paid)
                 if optimistic >= best:
@@ -847,6 +1024,8 @@ def _certificates_with_handoff(
                 all(row.kind == "term" for row in origin_rows) and origin_rows.isdisjoint(positive_keys),
                 "priced_origin_terminal_row",
             )
+            if not origin_rows.isdisjoint(forbidden_rows):
+                continue
             for lane, cell, lane_steps in graph.origins:
                 start_clock = (departure + fg.takeoff_steps[0] + lane_steps) * 4
                 correction = int(
@@ -879,8 +1058,13 @@ def _certificates_with_handoff(
                     best_total = lattice_floor
 
         total_floor = min(late_floor, root_floor)
-        _require(math.isfinite(total_floor), "nonfinite_total_floor")
-        upper = math.nextafter(margin - total_floor, math.inf)
+        _require(math.isfinite(total_floor) or total_floor == math.inf, "nonfinite_total_floor")
+        if total_floor == math.inf:
+            upper = -math.inf
+        elif math.isfinite(margin):
+            upper = math.nextafter(margin - total_floor, math.inf)
+        else:
+            upper = math.inf
         record: dict[str, object] = dict(
             flight=flight,
             suffix_links=suffix_links,
@@ -911,10 +1095,18 @@ def _certificates_with_handoff(
                 if target < 0 or not allowed[heading, j] or next_tick >= ticks:
                     continue
                 if int(table[next_tick, target, headings[j]]) + int(costs[node, j]) == value:
-                    open_wall = graph.parts(cells[node], cells[int(target)], False, target == destination) is not None
-                    ties.append((not open_wall, int(target), next_tick, int(headings[j])))
+                    tie_parts = graph.parts(cells[node], cells[int(target)], False, target == destination)
+                    open_wall = tie_parts is not None
+                    hits_forbidden = False
+                    if open_wall and forbidden_rows:
+                        assert tie_parts is not None
+                        tie_rows, _ = timed_edge_rows(
+                            tie_parts, tuple(p.duration for p in tie_parts), base_tick + tick,
+                        )
+                        hits_forbidden = tie_rows is None
+                    ties.append((not open_wall, hits_forbidden, int(target), next_tick, int(headings[j])))
             if ties:
-                _blocked, node, tick, heading = min(ties)
+                _blocked, _forb, node, tick, heading = min(ties)
                 path.append(cells[node])
                 continue
             found = False
@@ -924,19 +1116,26 @@ def _certificates_with_handoff(
                 total_ticks = sum(int(durations[source, j]) for source, _, j, _ in sequence)
                 if tick + total_ticks >= ticks:
                     continue
+                s_hover = sink_rows[tick + total_ticks]
+                if s_hover is None:
+                    continue
                 elapsed = 0
-                charged: set[RowKey] = set()
+                charged: set[RowKey] = set(s_hover)
                 air_cost = 0
+                blocked_seq = False
                 for source, end, j, _edge in sequence:
                     series = claim_series(source, end)
                     _require(series is not None, "missing_witness_series")
                     assert series is not None
-                    charged.update(series[tick + elapsed])
+                    edge_rows = series[tick + elapsed]
+                    if edge_rows is None:
+                        blocked_seq = True
+                        break
+                    charged.update(edge_rows)
                     elapsed += int(durations[source, j])
                     air_cost += int(costs[source, j])
-                if tick + elapsed >= ticks:
+                if blocked_seq or tick + elapsed >= ticks:
                     continue
-                charged.update(sink_rows[tick + elapsed])
                 if air_cost + sum(units[r] for r in charged) == value:
                     path.extend(cells[end] for _, end, _, _ in sequence)
                     tick += elapsed
@@ -948,6 +1147,16 @@ def _certificates_with_handoff(
 
         candidate = Route(flight, root[0], 0, root[1], None, tuple(path), 0.0)
         route = graph.canonical_route(candidate, model)
+        need_escalation_probe = bool(forbidden_rows) and stage_index + 1 < len(suffix_depths)
+        endpoint_forbidden_hit = False
+        if route is not None:
+            if not route.claims.isdisjoint(forbidden_rows):
+                if need_escalation_probe:
+                    endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
+                route = None
+        elif need_escalation_probe:
+            endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
+        record["endpoint_forbidden_hit"] = endpoint_forbidden_hit
         if route is not None:
             retained = set(witness_charged)
             _require(retained.isdisjoint(prefix_paid), "prefix_suffix_row_overlap")
@@ -958,11 +1167,15 @@ def _certificates_with_handoff(
                 reverse=True,
             )
             claims_cost = math.fsum(prices.get(row, 0.0) for row in route.claims)
-            gain = margin - (route.physical_cost + claims_cost)
-            _require(gain <= upper + 1e-8, "canonical_gain_exceeds_bound")
+            route_cost = route.physical_cost + claims_cost
+            _require(total_floor <= route_cost + 1e-8, "canonical_cost_below_floor")
+            gain = margin - route_cost if math.isfinite(margin) else math.inf
+            if math.isfinite(margin):
+                _require(gain <= upper + 1e-8, "canonical_gain_exceeds_bound")
             _require(graph.intent(route).volumes[-1].t_start == tick + base_tick, "arrival_clock_mismatch")
             record.update(
                 omitted_rows=omitted,
+                canonical_cost=route_cost,
                 canonical_gain=gain,
                 canonical_physical=route.physical_cost,
                 canonical_claim_cost=claims_cost,
@@ -989,8 +1202,8 @@ def build_suffix_table_bound(
     - graph (ZetaGraph): flight graph and exact reservation/timing authority.
     - prices (Mapping[RowKey, float]): full frozen dual vector.
     - model (CostModel): physical cost weights.
-    - margin (float): target cost threshold (e.g., M - pi_f).
-    - forbidden_rows (AbstractSet[RowKey]): hard-excluded capacity rows (must be empty).
+    - margin (float): target or incumbent cost cutoff, or math.inf when unbounded.
+    - forbidden_rows (AbstractSet[RowKey]): hard-excluded capacity rows.
     - deadline (float | None): optional monotonic cutoff.
     - max_table_states (int): dense table state ceiling.
 
@@ -1025,6 +1238,7 @@ def run_endpoint_dp_check(
     forbidden_rows: AbstractSet[RowKey] = frozenset(),
     known_routes: AbstractSet[Route] = frozenset(),
     *,
+    incumbent_cost: float = math.inf,
     deadline: float | None = None,
 ) -> EndpointDPOutcome:
     """
@@ -1037,6 +1251,7 @@ def run_endpoint_dp_check(
     - settings (SearchSettings): physical cost weights, target_cost, epsilon, and gain_stop.
     - forbidden_rows (AbstractSet[RowKey]): hard-excluded reservations.
     - known_routes (AbstractSet[Route]): canonical routes already in the master pool.
+    - incumbent_cost (float): best full-price feasible route cost found so far, or math.inf.
     - deadline (float | None): monotonic cutoff shared with Zeta*.
 
     Return
@@ -1044,24 +1259,30 @@ def run_endpoint_dp_check(
     - output (EndpointDPOutcome): witness route, exact-price cost floor, and 1-leg SuffixTableBound.
     """
     started = time.perf_counter()
-    if settings.target_cost is None or not graph.options.early_return:
-        return EndpointDPOutcome(
-            None, -math.inf, math.inf, None, 0, time.perf_counter() - started, declined_reason="no_early_return_target",
-        )
     if deadline is not None and (not math.isfinite(deadline) or started >= deadline):
         return EndpointDPOutcome(
             None, -math.inf, math.inf, None, 0, time.perf_counter() - started, declined_reason="deadline",
         )
 
-    margin = float(settings.target_cost)
-    model = settings.model
     opt = graph.options
+    early_return = opt.early_return and settings.target_cost is not None
+    margin = float(settings.target_cost) if early_return else float(incumbent_cost)
+    tol = min(1e-7, settings.epsilon * 0.1)
+    model = settings.model
     total_states = 0
     two_end_used = False
     captured_bound: SuffixTableBound | None = None
     best_route: Route | None = None
     best_floor = -math.inf
     best_upper = math.inf
+
+    def _upper_from_floor(floor_val: float) -> float:
+        """Compute reduced-cost upper bound relative to target_cost when present."""
+        if floor_val == math.inf:
+            return -math.inf
+        if settings.target_cost is not None and math.isfinite(floor_val):
+            return math.nextafter(float(settings.target_cost) - floor_val, math.inf)
+        return math.inf
 
     try:
         edge_radius = opt.connection_radius_m + 1e-7
@@ -1096,40 +1317,62 @@ def run_endpoint_dp_check(
             total_states += stage_states
             best_route = first_route
             best_floor = float(first["priced_cost_floor"])  # type: ignore[arg-type]
-            best_upper = float(first["upper_gain"])  # type: ignore[arg-type]
+            best_upper = _upper_from_floor(best_floor)
 
-            first_gain = float(first.get("canonical_gain", -math.inf))  # type: ignore[arg-type]
+            first_cost = float(first.get("canonical_cost", math.inf))  # type: ignore[arg-type]
+            first_gain = (
+                float(settings.target_cost) - first_cost
+                if settings.target_cost is not None and math.isfinite(first_cost)
+                else -math.inf
+            )
             first_claim_cost = float(first.get("canonical_claim_cost", math.inf))  # type: ignore[arg-type]
             first_improves = (
-                first_route is not None
+                settings.target_cost is not None
+                and first_route is not None
                 and first_route not in known_routes
                 and first_gain > settings.epsilon
                 and settings.accepts(first_route.physical_cost, first_claim_cost)
             )
             effective_stop = max(settings.epsilon, settings.gain_stop)
-            if (
-                deep_supported
-                and first_route is not None
-                and not first_improves
-                and best_upper >= effective_stop
-            ):
-                supporting = _endpoint_row_union(graph, first_route)
-                omitted = first.get("omitted_rows", ())
-                recoverable = math.fsum(
-                    p for p, row in omitted  # type: ignore[misc]
-                    if row in supporting
-                )
-                if recoverable >= best_upper - effective_stop:
-                    try:
-                        second, refined_route, _ = next(series)
-                        two_end_used = True
-                        total_states += stage_states
-                        second_floor = float(second["priced_cost_floor"])  # type: ignore[arg-type]
-                        if second_floor >= best_floor:
-                            best_floor = second_floor
-                            best_upper = float(second["upper_gain"])  # type: ignore[arg-type]
-                        if refined_route is not None:
-                            refined_gain = float(second.get("canonical_gain", -math.inf))  # type: ignore[arg-type]
+            endpoint_forbidden_hit = bool(first.get("endpoint_forbidden_hit", False))
+            should_escalate = False
+            if deep_supported and best_floor < math.inf:
+                gap_needed: float | None = None
+                if early_return:
+                    if not first_improves and best_upper >= effective_stop:
+                        gap_needed = best_upper - effective_stop
+                else:
+                    active_best = min(float(incumbent_cost), first_cost)
+                    if not (math.isfinite(active_best) and best_floor >= active_best - tol):
+                        gap_needed = (active_best - best_floor) - tol
+                if gap_needed is not None:
+                    if endpoint_forbidden_hit:
+                        should_escalate = True
+                    elif math.isfinite(gap_needed) and first_route is not None:
+                        omitted = first.get("omitted_rows", ())
+                        if not omitted:
+                            should_escalate = gap_needed <= 0.0
+                        else:
+                            supporting = _endpoint_row_union(graph, first_route)
+                            recoverable = math.fsum(
+                                p for p, row in omitted  # type: ignore[misc]
+                                if row in supporting
+                            )
+                            should_escalate = recoverable >= gap_needed
+
+            if should_escalate:
+                try:
+                    second, refined_route, _ = next(series)
+                    two_end_used = True
+                    total_states += stage_states
+                    second_floor = float(second["priced_cost_floor"])  # type: ignore[arg-type]
+                    if second_floor >= best_floor:
+                        best_floor = second_floor
+                        best_upper = _upper_from_floor(best_floor)
+                    if refined_route is not None:
+                        refined_cost = float(second.get("canonical_cost", math.inf))  # type: ignore[arg-type]
+                        if early_return:
+                            refined_gain = float(settings.target_cost) - refined_cost
                             refined_claim_cost = float(second.get("canonical_claim_cost", math.inf))  # type: ignore[arg-type]
                             refined_improves = (
                                 refined_route not in known_routes
@@ -1142,8 +1385,10 @@ def run_endpoint_dp_check(
                                 or (refined_improves == first_improves and refined_gain > first_gain)
                             ):
                                 best_route = refined_route
-                    except (_DeclineEndpointDP, TimeoutError):
-                        pass
+                        elif best_route is None or refined_cost < first_cost:
+                            best_route = refined_route
+                except (_DeclineEndpointDP, TimeoutError):
+                    pass
     except (_DeclineEndpointDP, TimeoutError) as exc:
         return EndpointDPOutcome(
             best_route,

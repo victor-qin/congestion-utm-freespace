@@ -287,6 +287,9 @@ class ColGenParams:
     # Early-return Zeta pricing may stop with this much potential reduced-cost gain.
     # The outstanding bound is reported in full; zero requests the original epsilon.
     zeta_pricing_gain_stop: float = 1e-3
+    # Minimum pricing rounds executed before `lp_gap` early stopping takes effect
+    # (exact convergence with zero improving columns still terminates immediately).
+    min_iterations: int = 1
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -621,7 +624,7 @@ class ColGenParams:
             raise ValueError("greedy_budget_s_per_flight must be finite and non-negative")
         object.__setattr__(self, "greedy_budget_s_per_flight", per_flight)
 
-        for name in ("max_iterations", "n_heuristic_tries"):
+        for name in ("min_iterations", "max_iterations", "n_heuristic_tries"):
             value = getattr(self, name)
             if isinstance(value, bool):
                 raise TypeError(f"{name} must be an integer")
@@ -632,6 +635,8 @@ class ColGenParams:
             if normalized < 1:
                 raise ValueError(f"{name} must be positive")
             object.__setattr__(self, name, normalized)
+        if self.min_iterations > self.max_iterations:
+            raise ValueError("min_iterations cannot exceed max_iterations")
 
         for name in ("time_limit_s", "lp_gap", "ip_gap", "M", "epsilon", "zeta_pricing_gain_stop"):
             value = getattr(self, name)

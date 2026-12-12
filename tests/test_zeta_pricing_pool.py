@@ -668,3 +668,154 @@ def test_zeta_startup_dijkstra_guides_seeding_and_keeps_parent_corridors_lazy(mo
     assert parallel.stats["served"] == serial.stats["served"] == 2
     assert parallel.stats["objective_cost"] == pytest.approx(serial.stats["objective_cost"], abs=1e-6)
     assert parallel.stats["collision_pair"] is None
+
+
+@pytest.mark.parametrize(
+    "connection_mode,connection_radius_m",
+    [("hex12", 480.0), ("primitive", 435.0), ("primitive", 525.0)],
+    ids=["forward12", "prim433", "prim520"],
+)
+def test_seed_ladder_shift_bit_exact_and_pool_skips_r1_reship_and_seed_rebalance(
+    connection_mode: str, connection_radius_m: float, monkeypatch,
+) -> None:
+    """Shifted 20-step seed ladders match canonical rebuilds and skip R1 column reshipment/rebalance."""
+    from freespace_sim.planner.colgen.objective import cost_model
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool, build_seed_columns
+    from freespace_sim.types import Terminal
+
+    cfg = _cfg(max_ground_delay_s=96.0, max_detour_factor=2.5)
+    params = _params(
+        n_pricing_workers=2,
+        turn_below_90=True,
+        max_air_overrun_hops=6,
+        seed_ladder_steps=20,
+        seed_ladder_stride=1,
+    )
+    hub = Terminal("seed_hub#0", capacity=40, radius=180.0)
+    req_out = FlightRequest(
+        10, _request(10, (0, 0), (14, 2), cfg).origin,
+        _request(10, (0, 0), (14, 2), cfg).dest,
+        0.0, 0.0, origin_terminal=hub, dest_terminal=None,
+    )
+    req_in = FlightRequest(
+        11, _request(11, (14, 2), (0, 0), cfg).origin,
+        _request(11, (14, 2), (0, 0), cfg).dest,
+        0.0, 0.0, origin_terminal=None, dest_terminal=hub,
+    )
+    row_index = RowIndex()
+    row_index.register_terminal(hub)
+    opts = ZetaOptions(
+        connection_mode=connection_mode,
+        connection_radius_m=connection_radius_m,
+        forward_cruise=True,
+        turn_below_90=True,
+        arrival_snap_s=1.0,
+        lattice_distance_bound=True,
+        hub_distance=True,
+        early_return=True,
+        backend="compiled",
+        compiled_loop=True,
+        leg_cache=True,
+        persistent_timing_cache=True,
+        native_state_index=True,
+    )
+    static_terms = [(req_out.origin, hub)]
+    graphs = {
+        req.flight_id: ZetaGraph(build_flight_graph(req, cfg, static_terms, params), cfg, row_index, opts)
+        for req in (req_out, req_in)
+    }
+    model = cost_model(cfg, params)
+
+    # 1. Serial build_seed_columns matches full graph.canonical_column bit-for-bit across all 20 shifts.
+    serial_seeds = {}
+    for fid, graph in graphs.items():
+        res = build_seed_columns(graph, params)
+        assert res.complete and len(res.columns) >= 21
+        serial_seeds[fid] = res
+        for col in res.columns:
+            rebuilt = graph.canonical_column(
+                Column(col.flight_id, col.departure_step, col.level, col.origin_lane_idx,
+                       col.dest_lane_idx, col.cell_path, -1.0, frozenset()),
+                model,
+            )
+            assert rebuilt == col
+
+    # Guarded fallback preserves bit-exactness with endpoint_validator or non-dyadic dt_s.
+    val_graph = ZetaGraph(
+        graphs[10].fg, cfg, row_index, opts, endpoint_validator=lambda _intent: True,
+    )
+    assert build_seed_columns(val_graph, params).columns == serial_seeds[10].columns
+    cfg_nondyadic = _cfg(
+        dt_s=0.7, max_ground_delay_s=14.0, max_detour_factor=2.5,
+        corridor_width_m=10.0, hover_radius_m=5.0,
+    )
+    req_nd = _request(12, (0, 0), (5, 0), cfg_nondyadic)
+    nd_graph = ZetaGraph(
+        build_flight_graph(req_nd, cfg_nondyadic, [], params),
+        cfg_nondyadic,
+        RowIndex(),
+        replace(opts, connection_mode="hex12", connection_radius_m=60.0, arrival_snap_s=0.0),
+    )
+    nd_res = build_seed_columns(nd_graph, replace(params, seed_ladder_steps=3))
+    assert len(nd_res.columns) == 4
+    for col in nd_res.columns:
+        assert nd_graph.canonical_column(replace(col, delay_s=-1.0, claims=frozenset()), model) == col
+
+    # 2. Pool caches seeds on workers + parent so R1 skips column reshipment and seed-time rebalance.
+    known = {fid: list(res.columns) for fid, res in serial_seeds.items()}
+    duals = {next(iter(known[10][0].claims)): 3.0}
+    flight_duals = {10: 5.0, 11: 6.0}
+    with ZetaPricingPool(graphs, params) as pool:
+        seeded = pool.run_seed_sweep({})
+        assert seeded.complete and seeded.failure is None
+        assert pool._cost == {}
+        owners_after_seed = pool.worker_of
+        assert tuple((fid, seeded_res) for fid, seeded_res in seeded.results) == tuple(
+            (fid, serial_seeds[fid]) for fid in sorted(graphs)
+        )
+        known_from_pool = {fid: list(res.columns) for fid, res in seeded.results}
+        sent_payloads: dict[int, tuple[tuple[Column, ...], bool]] = {}
+        for channel in pool._channels or ():
+            orig_send = channel.conn.send
+
+            def _capture(msg, *, _send=orig_send):
+                """Capture per-flight column deltas dispatched during pricing sweeps."""
+                if msg[0] == "sweep":
+                    for task in msg[3]:
+                        sent_payloads[task[0]] = task[2:]
+                return _send(msg)
+
+            monkeypatch.setattr(channel.conn, "send", _capture)
+
+        r1 = pool.run_sweep(duals, flight_duals, known_from_pool)
+        assert r1.complete and r1.failure is None
+        assert pool.worker_of == owners_after_seed
+        assert all(payload == ((), True) for payload in sent_payloads.values())
+        expected_r1 = tuple(
+            (fid, price_zeta(graphs[fid], duals, flight_duals[fid], params, known_columns=known_from_pool[fid]))
+            for fid in sorted(graphs)
+        )
+        timers = {"wall_s", "bound_build_s", "topology_setup_s", "incumbent_setup_s", "endpoint_dp_s"}
+        def _strip(res_tuple):
+            """Zero non-deterministic timing and cache-traffic fields for exact comparison."""
+            return tuple((fid, replace(res, **{
+                f.name: 0.0 if f.name in timers else 0
+                for f in fields(res)
+                if f.name in timers or f.name.startswith(
+                    ("shared_leg_cache_", "shared_footprint_cache_", "persistent_timing_cache_")
+                )
+            })) for fid, res in res_tuple)
+
+        assert _strip(r1.results) == _strip(expected_r1)
+        assert set(pool._cost) == set(graphs)
+
+        # R2 still rebalances from real R1 pricing sweep costs and keeps serial equivalence.
+        pool._cost = {10: 50.0, 11: 1.0}
+        sent_payloads.clear()
+        r2 = pool.run_sweep({}, flight_duals, known_from_pool)
+        assert r2.complete and r2.failure is None
+        expected_r2 = tuple(
+            (fid, price_zeta(graphs[fid], {}, flight_duals[fid], params, known_columns=known_from_pool[fid]))
+            for fid in sorted(graphs)
+        )
+        assert _strip(r2.results) == _strip(expected_r2)

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Hashable, Iterator, Mapping, Set as AbstractSet
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
-from functools import lru_cache
+import heapq
 import math
 import time
 from typing import TYPE_CHECKING
@@ -15,10 +15,14 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numba import njit
 
-from ...volumes import Volume4D, exit_radius, fold_corners_to_columns
+from ...geometry import BoxSpec, CylinderSpec
+from ...volumes import column_dwell_s, exit_radius, fold_corners_to_columns, terminal_radius
+from ..reservation_windows import terminal_claim_steps
 from ..route_cost import CostModel
 from ..route_domain import RowKey
 from .completion_geometry import distance_error, geometry
+from .geometry import volume_spatial_cells
+from .leg_cache import get_footprint, get_timing
 from .model import Cell, Route, SearchSettings
 from .timing import edge_end_times
 
@@ -26,7 +30,9 @@ if TYPE_CHECKING:
     from .search import ZetaGraph
 
 INF: int = 1 << 60
+_INF_TICKS: int = 1 << 29
 DEFAULT_MAX_TABLE_STATES: int = 64_000_000
+_EMPTY_FROZENSET: frozenset[RowKey] = frozenset()
 
 
 class _DeclineEndpointDP(Exception):
@@ -48,6 +54,8 @@ def _check_deadline(deadline: float | None) -> None:
 @njit(cache=True, nogil=True)
 def propagate(
     table: np.ndarray,
+    active: np.ndarray,
+    min_ticks_to_goal: np.ndarray,
     targets: np.ndarray,
     durations: np.ndarray,
     cost: np.ndarray,
@@ -60,6 +68,8 @@ def propagate(
     Parameters
     ------------
     - table (np.ndarray): mutable int64 DP array of shape (ticks, n_cells, n_headings).
+    - active (np.ndarray): mutable uint8 reachability bitmap of shape (ticks, n_cells).
+    - min_ticks_to_goal (np.ndarray): int32 static reverse tick lower bound per cell.
     - targets (np.ndarray): int32 target cell index per (cell, direction), or -1 if absent.
     - durations (np.ndarray): int32 1-second tick duration per (cell, direction).
     - cost (np.ndarray): int64 quantized physical air cost per (cell, direction).
@@ -68,34 +78,534 @@ def propagate(
 
     Return
     --------
-    - output (None): updates table in place in descending tick order.
+    - output (None): updates table and active in place in descending tick order.
     """
-    for tick in range(table.shape[0] - 1, -1, -1):
-        for node in range(table.shape[1]):
+    n_ticks = table.shape[0]
+    n_nodes = table.shape[1]
+    n_headings = table.shape[2]
+    n_edges = targets.shape[1]
+    for tick in range(n_ticks - 1, -1, -1):
+        rem_budget = n_ticks - 1 - tick
+        for node in range(n_nodes):
+            if min_ticks_to_goal[node] > rem_budget:
+                continue
             best = table[tick, node]
-            for edge in range(targets.shape[1]):
+            reached = active[tick, node] != 0
+            for edge in range(n_edges):
                 neighbor = targets[node, edge]
+                if neighbor < 0:
+                    continue
                 destination_tick = tick + durations[node, edge]
-                if neighbor < 0 or destination_tick >= table.shape[0]:
+                if destination_tick >= n_ticks or active[destination_tick, neighbor] == 0:
                     continue
                 dest_val = table[destination_tick, neighbor, headings[edge]]
                 if dest_val >= INF:
                     continue
                 value = dest_val + cost[node, edge]
-                for heading in range(best.size):
+                for heading in range(n_headings):
                     if allowed[heading, edge] and value < best[heading]:
                         best[heading] = value
+                        reached = True
+            if reached:
+                active[tick, node] = 1
 
 
 def warm_endpoint_dp() -> None:
     """Trigger Numba compilation or cache load of propagate on a minimal 1-state table."""
     table = np.full((1, 1, 1), INF, dtype=np.int64)
+    active = np.zeros((1, 1), dtype=np.uint8)
+    min_ticks = np.zeros(1, dtype=np.int32)
     targets = np.full((1, 1), -1, dtype=np.int32)
     durations = np.zeros((1, 1), dtype=np.int32)
     cost = np.zeros((1, 1), dtype=np.int64)
     headings = np.zeros(1, dtype=np.int64)
     allowed = np.ones((1, 1), dtype=np.bool_)
-    propagate(table, targets, durations, cost, headings, allowed)
+    propagate(table, active, min_ticks, targets, durations, cost, headings, allowed)
+
+
+@dataclass(slots=True)
+class _EndpointSpec:
+    """
+    Static spatial footprint or shared terminal specification for an endpoint cylinder.
+
+    Attributes
+    ------------
+    - term_id (Hashable): shared terminal identifier, or None for a customer hover pad.
+    - spatial_cells (frozenset[tuple[int, int, int]]): hex/level cells for non-terminal endpoints.
+    - hover_s (float): hovering dwell duration in seconds.
+    - dwell_s (float): vertical climb/descent dwell duration in seconds.
+    """
+
+    term_id: Hashable
+    spatial_cells: frozenset[tuple[int, int, int]]
+    hover_s: float
+    dwell_s: float
+
+
+@dataclass(slots=True)
+class _EndpointDPStatic:
+    """
+    Price-independent static topology and cached spatial footprints for Endpoint DP on one ZetaGraph.
+
+    Attributes
+    ------------
+    - cells (tuple[Cell, ...]): ordered corridor cells indexed by DP node id.
+    - outgoing (tuple[tuple[object, ...], ...]): static forward topology links per node.
+    - cell_ids (dict[Cell, int]): mapping from axial cell to DP node index.
+    - dest_entries (tuple[tuple[int | None, Cell, int], ...]): allowed destination lanes and nodes.
+    - target_cell (Cell): primary destination cell used for single-destination metadata.
+    - allowed (np.ndarray): boolean turn-legality matrix of shape (n_headings, n_dirs).
+    - headings (np.ndarray): incoming turn-class index produced per direction.
+    - targets (np.ndarray): target DP node index per (node, dir), or -1.
+    - durations (np.ndarray): integer 1s step ticks per (node, dir).
+    - edge_metres (tuple[tuple[int, int, Fraction], ...]): exact subpart sum length per (node, dir).
+    - reverse (dict[int, list[tuple[int, int, object]]]): incoming edges keyed by destination node.
+    - min_ticks_to_goal (np.ndarray): reverse-Dijkstra minimum ticks to any destination node.
+    - distance_guard (float): whole-route geometric arithmetic guard from distance_error.
+    - edge_limit (int): maximum link count bound from distance_error.
+    - subpart_limit (int): upper bound on corridor subpart count per route.
+    - ratio_max (Fraction): maximum ticks-per-metre ratio across all corridor links.
+    - minimum_root_dist (float): smallest Euclidean origin-to-destination endpoint distance.
+    - base_tick (int): earliest discrete cruise start clock index across origin lanes.
+    - single_dest_outbound (bool): whether endpoint fold follows single-dest outbound ordering.
+    - endpoint_lengths_1dest (dict[int | None, Fraction]): exact combined fold per origin lane when single-dest.
+    - orig_fold_frac (dict[int | None, Fraction]): exact origin fold distance per origin lane.
+    - dest_fold_frac (tuple[Fraction, ...]): exact dest fold distance per destination entry.
+    - origin_endpoint (_EndpointSpec): static spatial footprint/terminal spec at origin.
+    - sink_endpoint (_EndpointSpec): static spatial footprint/terminal spec at destination.
+    - costs_by_contrib (dict[Fraction, np.ndarray]): quantized air cost matrix keyed by cost contribution.
+    - fold_by_contrib (dict[Fraction, tuple[dict, dict, dict, list[int]]]): folded endpoint cache per contrib.
+    - edge_footprints (dict[tuple[int, int, bool, bool], tuple | None]): lazy cached spatial subpart footprints.
+    """
+
+    cells: tuple[Cell, ...]
+    outgoing: tuple[tuple[object, ...], ...]
+    cell_ids: dict[Cell, int]
+    dest_entries: tuple[tuple[int | None, Cell, int], ...]
+    target_cell: Cell
+    allowed: np.ndarray
+    headings: np.ndarray
+    targets: np.ndarray
+    durations: np.ndarray
+    edge_metres: tuple[tuple[int, int, Fraction], ...]
+    reverse: dict[int, list[tuple[int, int, object]]]
+    min_ticks_to_goal: np.ndarray
+    distance_guard: float
+    edge_limit: int
+    subpart_limit: int
+    ratio_max: Fraction
+    minimum_root_dist: float
+    base_tick: int
+    single_dest_outbound: bool
+    endpoint_lengths_1dest: dict[int | None, Fraction]
+    orig_fold_frac: dict[int | None, Fraction]
+    dest_fold_frac: tuple[Fraction, ...]
+    origin_endpoint: _EndpointSpec
+    sink_endpoint: _EndpointSpec
+    costs_by_contrib: dict[Fraction, np.ndarray] = field(default_factory=dict)
+    fold_by_contrib: dict[Fraction, tuple[dict[int | None, Fraction], dict[int | None, float], dict[tuple[int | None, int | None, Cell], float], list[int]]] = field(default_factory=dict)
+    edge_footprints: dict[
+        tuple[int, int, bool, bool],
+        tuple[tuple[float, ...], int, tuple[frozenset[tuple[int, int, int]], ...]] | None,
+    ] = field(default_factory=dict)
+
+
+def _endpoint_spec(graph: ZetaGraph, origin: bool) -> _EndpointSpec:
+    """
+    Validate and extract static spatial footprint or terminal metadata for one endpoint.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): flight graph owning endpoint geometry and protected terminals.
+    - origin (bool): True to extract the origin endpoint, False for the destination endpoint.
+
+    Return
+    --------
+    - output (_EndpointSpec): static spatial footprint and dwell durations for the endpoint.
+    """
+    fg, cfg = graph.fg, graph.cfg
+    point, term = (
+        (fg.request.origin, fg.origin_terminal)
+        if origin
+        else (fg.request.dest, fg.dest_terminal)
+    )
+    dwell_s = float(column_dwell_s(point, term, cfg, fg.levels[0]))
+    hover_s = float(cfg.hover_time_s)
+    if term is not None:
+        if term.id not in graph.protected:
+            raise ValueError("terminal cylinder claims require matching permanent-wall protection")
+        graph.row_index.cap(RowKey.term(term.id, 0))
+        return _EndpointSpec(term.id, frozenset(), hover_s, dwell_s)
+    radius = terminal_radius(term, cfg) if term is not None else cfg.effective_hover_radius_m
+    shape = CylinderSpec(
+        cx=float(point[0]),
+        cy=float(point[1]),
+        radius=radius,
+        z_lo=cfg.ground_level_m,
+        z_hi=cfg.airspace_ceiling_m,
+    )
+    spatial = (
+        get_footprint(shape, cfg)
+        if graph.options.leg_cache
+        else volume_spatial_cells(shape, cfg)
+    )
+    return _EndpointSpec(None, spatial, hover_s, dwell_s)
+
+
+def _dp_options_key(graph: ZetaGraph) -> tuple[object, ...]:
+    """
+    Build a cache key covering every ZetaOptions and validator knob affecting DP topology.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): flight graph whose search options and validator determine DP structure.
+
+    Return
+    --------
+    - output (tuple[object, ...]): hashable key invalidating ``_EndpointDPStatic`` on option changes.
+    """
+    opt = graph.options
+    return (
+        graph.endpoint_validator is None,
+        opt.connection_mode,
+        opt.connection_radius_m,
+        opt.forward_cruise,
+        opt.turn_below_90,
+        opt.arrival_snap_s,
+        opt.speed_fraction,
+        opt.leg_cache,
+    )
+
+
+def _get_static_dp(graph: ZetaGraph, deadline: float | None) -> _EndpointDPStatic:
+    """
+    Validate graph eligibility and reuse price-independent DP topology across LP rounds.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): flight graph and exact reservation/timing authority.
+    - deadline (float | None): monotonic cutoff shared with pricing.
+
+    Return
+    --------
+    - output (_EndpointDPStatic): validated static DP topology, edge durations/lengths, and caches.
+    """
+    key = _dp_options_key(graph)
+    cached_entry = getattr(graph, "_endpoint_dp_static", None)
+    if (
+        isinstance(cached_entry, tuple)
+        and len(cached_entry) == 2
+        and cached_entry[0] == key
+        and isinstance(cached_entry[1], _EndpointDPStatic)
+    ):
+        return cached_entry[1]
+
+    fg, cfg, options = graph.fg, graph.cfg, graph.options
+    _require(
+        graph.endpoint_validator is None and graph.turns is not None,
+        "unsupported_graph_mode",
+    )
+    _require(len(fg.levels) == 1, "unsupported_levels")
+    _require(
+        (fg.origin_terminal is not None) or (fg.dest_terminal is not None),
+        "unsupported_terminals",
+    )
+    _require(
+        not (
+            fg.origin_terminal is not None
+            and fg.dest_terminal is not None
+            and fg.origin_terminal.id == fg.dest_terminal.id
+        ),
+        "shared_origin_dest_terminal",
+    )
+    _require(bool(graph.origins) and bool(graph.destinations), "unsupported_endpoints")
+    if fg.origin_terminal is None:
+        _require(len(graph.origins) == 1 and graph.origins[0][0] is None, "unsupported_endpoints")
+    if fg.dest_terminal is None:
+        _require(len(graph.destinations) == 1 and graph.destinations[0][0] is None, "unsupported_endpoints")
+    _require((cfg.dt_s, cfg.time_buffer_s) == (4, 4), "unsupported_dt_or_buffer")
+    _require((options.arrival_snap_s, options.speed_fraction) == (1.0, 0.05), "unsupported_arrival_snap")
+    _require(math.isfinite(graph.reference) and graph.reference > 0.0, "nonpositive_reference")
+    _require(math.isfinite(graph.max_length) and 0.0 < graph.max_length < 2**16, "max_length_out_of_range")
+
+    if fg.origin_terminal is not None:
+        roots = [graph.point(cell) for _, cell, _ in graph.origins]
+        min_exit = exit_radius(fg.origin_terminal, cfg)
+        _require(
+            all(math.dist(root[:2], fg.request.origin[:2]) >= min_exit for root in roots),
+            "origin_inside_exit_radius",
+        )
+    if fg.dest_terminal is not None:
+        dest_pts = [graph.point(cell) for _, cell in graph.destinations]
+        min_dest_exit = exit_radius(fg.dest_terminal, cfg)
+        _require(
+            all(math.dist(pt[:2], fg.request.dest[:2]) >= min_dest_exit for pt in dest_pts),
+            "dest_inside_exit_radius",
+        )
+    _require(
+        all(graph.fold_length(oi, di) is not None for oi, _, _ in graph.origins for di, _ in graph.destinations),
+        "fold_not_retained",
+    )
+
+    static = geometry(graph, None, deadline)
+    if static is None:
+        raise TimeoutError("Endpoint DP topology preparation exceeded the pricing deadline")
+    cells, outgoing = static
+    dist_err_info = distance_error(graph, cells, outgoing)
+    _require(dist_err_info is not None, "unsupported_distance_guard")
+    assert dist_err_info is not None
+    distance_guard, edge_limit, _ = dist_err_info
+    _require(edge_limit < 256, "edge_limit_exceeded")
+
+    min_subpart = min(
+        (length for group in outgoing for edge in group for length in edge.lengths),
+        default=0.0,
+    )
+    _require(math.isfinite(min_subpart) and min_subpart > 0.0, "empty_corridor_edges")
+    subpart_limit = max(2 * edge_limit, math.ceil((graph.max_length + 1e-7) / min_subpart))
+
+    offsets = {offset: k for k, offset in enumerate(graph._offsets)}
+    cell_ids = {cell: k for k, cell in enumerate(cells)}
+    dest_entries_list: list[tuple[int | None, Cell, int]] = []
+    for di, d_cell in graph.destinations:
+        _require(d_cell in cell_ids, "unreachable_target_cell")
+        dest_entries_list.append((di, d_cell, cell_ids[d_cell]))
+    dest_entries = tuple(dest_entries_list)
+    target_cell = graph.destinations[0][1]
+    assert graph.turns is not None
+    # Class 0 is unconstrained (roots/sinks); every cruise link produces a positive TurnClasses index 1..count-1.
+    allowed = np.asarray(
+        [[offset in choices for offset in offsets] for choices in graph.turns.allowed[1:]],
+        dtype=np.bool_,
+    )
+    headings = np.asarray([graph.turns.classes[offset] - 1 for offset in offsets], dtype=np.int64)
+    _require(allowed.shape[0] > 0 and bool(np.all(headings >= 0)), "invalid_turn_classes")
+    targets = np.full((len(cells), len(offsets)), -1, dtype=np.int32)
+    durations = np.zeros_like(targets)
+    reverse: defaultdict[int, list[tuple[int, int, object]]] = defaultdict(list)
+    edge_metres: list[tuple[int, int, Fraction]] = []
+    ratio_max = Fraction(0)
+    for source, edges in enumerate(outgoing):
+        _check_deadline(deadline)
+        x, y = cells[source]
+        for edge in edges:
+            end = edge.target
+            offset = (cells[end][0] - x, cells[end][1] - y)
+            j = offsets[offset]
+            _require(len(edge.durations) >= 1, "unexpected_edge_subparts")
+            nominal = math.fsum(edge.durations)
+            step_ticks = round(nominal)
+            _require(
+                step_ticks >= 1 and abs(nominal - step_ticks) < 0.5 - 1e-3,
+                "non_integer_edge_ticks",
+            )
+            _require(nominal / (1.0 + options.speed_fraction) < step_ticks - 1e-3, "speed_upper_margin")
+            _require(nominal / (1.0 - options.speed_fraction) > step_ticks + 1e-3, "speed_lower_margin")
+            start_pt, end_pt = graph.point(cells[source]), graph.point(cells[end])
+            dx, dy = end_pt[0] - start_pt[0], end_pt[1] - start_pt[1]
+            count = len(edge.lengths)
+            canonical_points = np.asarray([
+                (start_pt[0] + (part / count) * dx, start_pt[1] + (part / count) * dy)
+                for part in range(count + 1)
+            ])
+            _require(
+                tuple(canonical_points[0]) == start_pt[:2] and tuple(canonical_points[-1]) == end_pt[:2],
+                "noncanonical_edge_endpoints",
+            )
+            canonical_parts = np.linalg.norm(np.diff(canonical_points, axis=0), axis=1)
+            _require(tuple(canonical_parts) == edge.lengths, "noncanonical_edge_lengths")
+            metres = sum(map(Fraction, edge.lengths))
+            ratio_max = max(ratio_max, step_ticks / metres)
+            targets[source, j] = end
+            durations[source, j] = step_ticks
+            edge_metres.append((source, j, metres))
+            reverse[end].append((source, j, edge))
+
+    _require(ratio_max > 0, "empty_corridor_edges")
+    _require(distance_guard > 2 * edge_limit * math.ulp(graph.max_length + 1e-7), "insufficient_distance_guard")
+
+    # Compute exact static reverse minimum ticks to any destination node for goal-cone skipping.
+    min_ticks_to_goal = np.full(len(cells), _INF_TICKS, dtype=np.int32)
+    pq: list[tuple[int, int]] = []
+    for _, _, dest_node in dest_entries:
+        if min_ticks_to_goal[dest_node] > 0:
+            min_ticks_to_goal[dest_node] = 0
+            heapq.heappush(pq, (0, dest_node))
+    while pq:
+        d_cur, node = heapq.heappop(pq)
+        if d_cur > int(min_ticks_to_goal[node]):
+            continue
+        for source, j, _ in reverse.get(node, ()):
+            cand_t = d_cur + int(durations[source, j])
+            if cand_t < int(min_ticks_to_goal[source]):
+                min_ticks_to_goal[source] = cand_t
+                heapq.heappush(pq, (cand_t, source))
+
+    base_tick = (fg.base_step + fg.takeoff_steps[0] + min(steps for _, _, steps in graph.origins)) * 4
+    minimum_root_dist = min(
+        math.dist(graph.point(o_cell), graph.point(d_cell))
+        for _, o_cell, _ in graph.origins
+        for _, d_cell in graph.destinations
+    )
+
+    single_dest_outbound = len(dest_entries) == 1 and fg.dest_terminal is None
+    endpoint_lengths_1dest: dict[int | None, Fraction] = {}
+    orig_fold_frac: dict[int | None, Fraction] = {}
+    dest_fold_frac_list: list[Fraction] = []
+    if single_dest_outbound:
+        only_cell = dest_entries[0][1]
+        target_point = np.asarray(graph.point(only_cell))
+        for lane, start, _ in graph.origins:
+            start_point = np.asarray(graph.point(start))
+            folded = fold_corners_to_columns(
+                [start_point, target_point],
+                fg.request.origin,
+                fg.request.dest,
+                fg.origin_terminal,
+                fg.dest_terminal,
+                cfg,
+            )
+            _require(len(folded) == 3 and np.array_equal(folded[1], start_point), "unexpected_endpoint_fold")
+            endpoint_segments = np.asarray([folded[0][:2] - start_point[:2], fg.request.dest[:2] - target_point[:2]])
+            parts = np.linalg.norm(endpoint_segments, axis=1)
+            endpoint_lengths_1dest[lane] = sum(Fraction(float(value)) for value in parts)
+    else:
+        orig_xy = np.asarray(fg.request.origin, float)[:2]
+        dest_xy = np.asarray(fg.request.dest, float)[:2]
+        ref_dest_pt = np.asarray(graph.point(dest_entries[0][1]))
+        ref_start_pt = np.asarray(graph.point(graph.origins[0][1]))
+        for oi, start, _ in graph.origins:
+            start_pt = np.asarray(graph.point(start))
+            if fg.origin_terminal is None:
+                o_dist = float(np.linalg.norm(np.asarray([start_pt[:2] - orig_xy]), axis=1)[0])
+            else:
+                folded_o = fold_corners_to_columns(
+                    [start_pt, ref_dest_pt], fg.request.origin, fg.request.dest,
+                    fg.origin_terminal, None, cfg,
+                )
+                _require(
+                    len(folded_o) == 3 and np.array_equal(folded_o[1], start_pt),
+                    "unexpected_endpoint_fold",
+                )
+                o_dist = float(np.linalg.norm(np.asarray([folded_o[0][:2] - start_pt[:2]]), axis=1)[0])
+            orig_fold_frac[oi] = Fraction(o_dist)
+        for _d_idx, (_di, goal_cell, _) in enumerate(dest_entries):
+            goal_pt = np.asarray(graph.point(goal_cell))
+            if fg.dest_terminal is None:
+                d_dist = float(np.linalg.norm(np.asarray([dest_xy - goal_pt[:2]]), axis=1)[0])
+            else:
+                folded_d = fold_corners_to_columns(
+                    [ref_start_pt, goal_pt], fg.request.origin, fg.request.dest,
+                    None, fg.dest_terminal, cfg,
+                )
+                _require(
+                    len(folded_d) == 3 and np.array_equal(folded_d[1], goal_pt),
+                    "unexpected_endpoint_fold",
+                )
+                d_dist = float(np.linalg.norm(np.asarray([folded_d[2][:2] - goal_pt[:2]]), axis=1)[0])
+            dest_fold_frac_list.append(Fraction(d_dist))
+        for _oi, start, _ in graph.origins:
+            start_pt = np.asarray(graph.point(start))
+            for _di, goal_cell, _ in dest_entries:
+                goal_pt = np.asarray(graph.point(goal_cell))
+                folded_both = fold_corners_to_columns(
+                    [start_pt, goal_pt], fg.request.origin, fg.request.dest,
+                    fg.origin_terminal, fg.dest_terminal, cfg,
+                )
+                expected_len = 2 + (1 if fg.origin_terminal is not None else 0) + (
+                    1 if fg.dest_terminal is not None else 0
+                )
+                s_idx = 1 if fg.origin_terminal is not None else 0
+                _require(
+                    len(folded_both) == expected_len
+                    and np.array_equal(folded_both[s_idx], start_pt)
+                    and np.array_equal(folded_both[s_idx + 1], goal_pt),
+                    "unexpected_endpoint_fold",
+                )
+
+    origin_endpoint = _endpoint_spec(graph, origin=True)
+    sink_endpoint = _endpoint_spec(graph, origin=False)
+    _check_deadline(deadline)
+
+    result = _EndpointDPStatic(
+        cells=cells,
+        outgoing=outgoing,
+        cell_ids=cell_ids,
+        dest_entries=dest_entries,
+        target_cell=target_cell,
+        allowed=allowed,
+        headings=headings,
+        targets=targets,
+        durations=durations,
+        edge_metres=tuple(edge_metres),
+        reverse=dict(reverse),
+        min_ticks_to_goal=min_ticks_to_goal,
+        distance_guard=distance_guard,
+        edge_limit=edge_limit,
+        subpart_limit=subpart_limit,
+        ratio_max=ratio_max,
+        minimum_root_dist=minimum_root_dist,
+        base_tick=base_tick,
+        single_dest_outbound=single_dest_outbound,
+        endpoint_lengths_1dest=endpoint_lengths_1dest,
+        orig_fold_frac=orig_fold_frac,
+        dest_fold_frac=tuple(dest_fold_frac_list),
+        origin_endpoint=origin_endpoint,
+        sink_endpoint=sink_endpoint,
+    )
+    graph._endpoint_dp_static = (key, result)  # type: ignore[attr-defined]
+    return result
+
+
+def _static_edge_footprints(
+    graph: ZetaGraph,
+    dp_static: _EndpointDPStatic,
+    source: int,
+    end: int,
+    is_first: bool,
+    is_last: bool,
+) -> tuple[tuple[float, ...], int, tuple[frozenset[tuple[int, int, int]], ...]] | None:
+    """
+    Return cached durations, step ticks, and subpart spatial footprints for one DP directed link.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): flight graph owning corridor geometry and wall checks.
+    - dp_static (_EndpointDPStatic): static topology and persistent edge-footprint cache.
+    - source (int): source DP node index.
+    - end (int): target DP node index.
+    - is_first (bool): whether this link starts a route at an origin lane.
+    - is_last (bool): whether this link terminates a route at a destination lane.
+
+    Return
+    --------
+    - output (tuple | None): ``(durations, step_ticks, footprints)`` or None if edge is forbidden.
+    """
+    key = (source, end, is_first, is_last)
+    if key in dp_static.edge_footprints:
+        return dp_static.edge_footprints[key]
+    parts = graph.parts(dp_static.cells[source], dp_static.cells[end], is_first, is_last)
+    if parts is None:
+        dp_static.edge_footprints[key] = None
+        return None
+    ds = tuple(part.duration for part in parts)
+    theoretical = next(edge for edge in dp_static.outgoing[source] if edge.target == end)
+    _require(
+        ds == theoretical.durations and tuple(part.length for part in parts) == theoretical.lengths,  # type: ignore[attr-defined]
+        "suffix_part_geometry_mismatch",
+    )
+    use_leg_cache = graph.options.leg_cache
+    cfg = graph.cfg
+    footprints = []
+    for part in parts:
+        _require(isinstance(part.shape, BoxSpec), "unexpected_corridor_shape")
+        footprints.append(
+            get_footprint(part.shape, cfg) if use_leg_cache else volume_spatial_cells(part.shape, cfg)
+        )
+    step_ticks = round(math.fsum(ds))
+    entry = (ds, step_ticks, tuple(footprints))
+    dp_static.edge_footprints[key] = entry
+    return entry
 
 
 @dataclass(slots=True)
@@ -115,9 +625,9 @@ class SuffixTableBound:
     - suffix_keys (frozenset[RowKey]): positive rows charged anywhere in a final link or customer hover.
     - sink_keys (frozenset[RowKey]): positive rows charged anywhere in customer hover alone.
     - units (dict[RowKey, int]): exact-price downward-quantized integer weights at scale 2**-34.
-    - lane_fold_m (dict[int | None, float]): downward-rounded folded endpoint distances per origin lane.
+    - lane_fold_m (dict[int | None, float]): downward-rounded folded base endpoint distances per origin lane.
     - cell_ids (dict[Cell, int]): mapping from waypoint cell (q, r) to DP node index.
-    - target_cell (Cell): destination attachment cell for this single-destination graph.
+    - target_cell (Cell): primary destination attachment cell for single-destination graphs.
     - base_tick (int): earliest 1-second integer clock index represented at tick 0.
     - ticks (int): number of 1-second ticks covered by table and sink_units.
     - last_departure (int): latest departure step covered by the DP horizon.
@@ -129,6 +639,8 @@ class SuffixTableBound:
     - max_length (float): maximum admissible horizontal air path length for this flight.
     - rounding_guard (float): outward whole-route floating-point rounding allowance.
     - table_states (int): total entries in table (ticks * n_cells * n_headings).
+    - pair_fold_m (dict[tuple[int | None, int | None, Cell], float]): exact downward-rounded
+      endpoint fold distance per (origin_lane, dest_lane, goal_cell) context.
     """
 
     table: np.ndarray
@@ -151,6 +663,7 @@ class SuffixTableBound:
     max_length: float
     rounding_guard: float
     table_states: int
+    pair_fold_m: dict[tuple[int | None, int | None, Cell], float] = field(default_factory=dict)
     _bound_ready: bool = False
     _suffix_row_prices: np.ndarray | None = None
     _sink_row_prices: np.ndarray | None = None
@@ -241,9 +754,14 @@ class SuffixTableBound:
         """
         if not self._bound_ready:
             raise RuntimeError("SuffixTableBound.bind() must be called before floor_ids()")
-        dep, oi, _di, goal, ground, fold_m = context_tuple
+        dep, oi, di, goal, ground, fold_m = context_tuple
         lane_fold = self.lane_fold_m.get(oi)
-        if goal != self.target_cell or fold_m is None or lane_fold is None or dep > self.last_departure:
+        exact_fold = (
+            self.pair_fold_m.get((oi, di, goal))
+            if self.pair_fold_m
+            else (lane_fold if goal == self.target_cell else None)
+        )
+        if exact_fold is None or lane_fold is None or fold_m is None or dep > self.last_departure:
             return -math.inf
         if not (math.isfinite(stamp) and math.isfinite(length) and math.isfinite(positive_paid)):
             return -math.inf
@@ -255,11 +773,12 @@ class SuffixTableBound:
             return -math.inf
 
         if terminal:
-            if cell != self.target_cell:
+            if cell != goal:
                 return -math.inf
             raw_units = int(self.sink_units[tick])
             withheld = self._withheld_sink_units
             row_prices = self._sink_row_prices
+            active_fold = exact_fold
         else:
             dp_node = self.cell_ids.get(cell)
             if dp_node is None:
@@ -274,6 +793,7 @@ class SuffixTableBound:
                 raw_units = int(self.table[tick, dp_node, dp_heading])
             withheld = self._withheld_suffix_units
             row_prices = self._suffix_row_prices
+            active_fold = lane_fold
 
         if raw_units >= INF:
             return math.inf if length <= self.max_length + 1e-7 else -math.inf
@@ -297,7 +817,7 @@ class SuffixTableBound:
                     else 0.0
                 )
 
-        s1 = math.nextafter(length + lane_fold, -math.inf)
+        s1 = math.nextafter(length + active_fold, -math.inf)
         delta_m = math.nextafter(s1 - self.reference, -math.inf)
         coeff = self.coeff_pos if delta_m >= 0.0 else self.coeff_neg
         air_offset = math.nextafter(coeff * delta_m, -math.inf)
@@ -343,7 +863,8 @@ def _endpoint_row_union(graph: ZetaGraph, route: Route) -> set[RowKey]:
     intent = graph.intent(route)
     path = route.cell_path
     first_two_parts = [graph.parts(a, b, i == 0, False) for i, (a, b) in enumerate(zip(path[:2], path[1:3]))]
-    last_two_parts = [graph.parts(a, b, False, i == 1) for i, (a, b) in enumerate(zip(path[-3:-1], path[-2:]))]
+    last_pairs = list(zip(path[-3:-1], path[-2:]))
+    last_two_parts = [graph.parts(a, b, False, i + 1 == len(last_pairs)) for i, (a, b) in enumerate(last_pairs)]
     if any(parts is None for parts in (*first_two_parts, *last_two_parts)):
         return set()
     first_two = sum(len(parts) for parts in first_two_parts if parts is not None)
@@ -394,38 +915,16 @@ def _certificates_with_handoff(
     _require(math.isfinite(model.ground_weight) and model.ground_weight > 0.0, "nonpositive_ground_weight")
     _require(math.isfinite(model.air_weight) and model.air_weight > 0.0, "nonpositive_air_weight")
     _require(math.isfinite(cfg.nominal_speed_mps) and cfg.nominal_speed_mps > 0.0, "invalid_nominal_speed")
-    _require(
-        graph.endpoint_validator is None and graph.turns is not None and not options.forward_cruise,
-        "unsupported_graph_mode",
-    )
-    _require(
-        len(fg.levels) == 1 and fg.origin_terminal is not None and fg.dest_terminal is None,
-        "unsupported_terminals",
-    )
-    _require(
-        len(graph.destinations) == 1 and graph.destinations[0][0] is None and bool(graph.origins),
-        "unsupported_endpoints",
-    )
-    _require((cfg.dt_s, cfg.time_buffer_s) == (4, 4), "unsupported_dt_or_buffer")
-    _require((options.arrival_snap_s, options.speed_fraction) == (1.0, 0.05), "unsupported_arrival_snap")
-    _require(math.isfinite(graph.reference) and graph.reference > 0.0, "nonpositive_reference")
-    _require(math.isfinite(graph.max_length) and 0.0 < graph.max_length < 2**16, "max_length_out_of_range")
     _require(not forbidden_rows, "forbidden_rows_nonempty")
     _require(all(math.isfinite(p) and p >= 0.0 for p in prices.values()), "negative_or_nonfinite_prices")
-    _require(all(p == 0.0 or row.kind == "cell" for row, p in prices.items()), "nonzero_terminal_price")
+    _require(all(p == 0.0 or row.kind in ("cell", "term") for row, p in prices.items()), "unsupported_row_kind")
     _require(math.isfinite(margin) and 0.0 <= margin < 2**16, "margin_out_of_range")
     _require(
         bool(suffix_depths) and suffix_depths[0] == 1 and all(1 <= d <= 4 for d in suffix_depths),
         "invalid_suffix_depths",
     )
 
-    roots = [graph.point(cell) for _, cell, _ in graph.origins]
-    min_exit = exit_radius(fg.origin_terminal, cfg)
-    _require(
-        all(math.dist(root[:2], fg.request.origin[:2]) >= min_exit for root in roots)
-        and all(graph.fold_length(lane, None) is not None for lane, _, _ in graph.origins),
-        "origin_inside_exit_radius",
-    )
+    dp_static = _get_static_dp(graph, deadline)
 
     contribution = Fraction(model.air_weight) / Fraction(cfg.nominal_speed_mps)
     coeff_f = float(contribution)
@@ -437,6 +936,15 @@ def _certificates_with_handoff(
     units = {row: int(Fraction(price) // scale) for row, price in prices.items() if price > 0.0}
     positive_keys = frozenset(row for row, value in units.items() if value)
     _require(sum(units.values()) * quantum + 20_000.0 < (2**52) * quantum, "unit_sum_overflow")
+
+    # Index active positive rows once by spatial cell or terminal id for fast slice filtering.
+    priced_by_space: dict[tuple[int, int, int], dict[int, RowKey]] = defaultdict(dict)
+    priced_by_term: dict[Hashable, dict[int, RowKey]] = defaultdict(dict)
+    for row in positive_keys:
+        if row[0] == "cell":
+            priced_by_space[(row[1], row[2], row[3])][row[4]] = row
+        else:
+            priced_by_term[row[1]][row[2]] = row
 
     # Any departure past last_departure incurs a ground-delay cost exceeding margin on its own.
     ground_step_cost = 4.0 * float(model.ground_weight)
@@ -455,21 +963,27 @@ def _certificates_with_handoff(
         else math.inf
     )
 
-    base_tick = (fg.base_step + fg.takeoff_steps[0] + min(steps for _, _, steps in graph.origins)) * 4
+    base_tick = dp_static.base_tick
     last_root = (last_departure + fg.takeoff_steps[0] + max(steps for _, _, steps in graph.origins)) * 4
-    static = geometry(graph, None, deadline)
-    if static is None:
-        raise TimeoutError("Endpoint DP topology preparation exceeded the pricing deadline")
-    cells, outgoing = static
-    dist_err_info = distance_error(graph, cells, outgoing)
-    _require(dist_err_info is not None, "unsupported_distance_guard")
-    assert dist_err_info is not None
-    distance_guard, edge_limit, _ = dist_err_info
-    _require(edge_limit < 256, "edge_limit_exceeded")
+    cells = dp_static.cells
+    cell_ids = dp_static.cell_ids
+    dest_entries = dp_static.dest_entries
+    target_cell = dp_static.target_cell
+    allowed = dp_static.allowed
+    headings = dp_static.headings
+    targets = dp_static.targets
+    durations = dp_static.durations
+    reverse = dp_static.reverse
+    min_ticks_to_goal = dp_static.min_ticks_to_goal
+    distance_guard = dp_static.distance_guard
+    edge_limit = dp_static.edge_limit
+    subpart_limit = dp_static.subpart_limit
+    ratio_max = dp_static.ratio_max
+    minimum_root_dist = dp_static.minimum_root_dist
 
     arithmetic_scale = 2.0**18
     rounding_guard = math.nextafter(
-        float(contribution) * (2 * edge_limit + 2) * math.ulp(arithmetic_scale)
+        float(contribution) * (subpart_limit + 2) * math.ulp(arithmetic_scale)
         + 64 * math.ulp(arithmetic_scale),
         math.inf,
     )
@@ -484,59 +998,13 @@ def _certificates_with_handoff(
         "total_scale_overflow",
     )
 
-    offsets = {offset: k for k, offset in enumerate(graph._offsets)}
-    cell_ids = {cell: k for k, cell in enumerate(cells)}
-    target_cell = graph.destinations[0][1]
-    _require(target_cell in cell_ids, "unreachable_target_cell")
-    destination = cell_ids[target_cell]
-    assert graph.turns is not None
-    # Class 0 is unconstrained (roots/sinks); every cruise link produces a positive TurnClasses index 1..count-1.
-    allowed = np.asarray(
-        [[offset in choices for offset in offsets] for choices in graph.turns.allowed[1:]],
-        dtype=np.bool_,
-    )
-    headings = np.asarray([graph.turns.classes[offset] - 1 for offset in offsets], dtype=np.int64)
-    _require(allowed.shape[0] > 0 and bool(np.all(headings >= 0)), "invalid_turn_classes")
-    targets = np.full((len(cells), len(offsets)), -1, dtype=np.int32)
-    durations = np.zeros_like(targets)
-    costs = np.zeros(targets.shape, dtype=np.int64)
-    reverse: defaultdict[int, list[tuple[int, int, object]]] = defaultdict(list)
-    ratio_max = Fraction(0)
-    for source, edges in enumerate(outgoing):
-        _check_deadline(deadline)
-        x, y = cells[source]
-        for edge in edges:
-            end = edge.target
-            offset = (cells[end][0] - x, cells[end][1] - y)
-            j = offsets[offset]
-            _require(1 <= len(edge.durations) <= 2, "unexpected_edge_subparts")
-            nominal = math.fsum(edge.durations)
-            step_ticks = round(nominal)
-            _require(abs(nominal - step_ticks) < 0.1 and step_ticks in (4, 7), "non_integer_edge_ticks")
-            _require(nominal / (1.0 + options.speed_fraction) < step_ticks - 1e-3, "speed_upper_margin")
-            _require(nominal / (1.0 - options.speed_fraction) > step_ticks + 1e-3, "speed_lower_margin")
-            start_pt, end_pt = graph.point(cells[source]), graph.point(cells[end])
-            dx, dy = end_pt[0] - start_pt[0], end_pt[1] - start_pt[1]
-            count = len(edge.lengths)
-            canonical_points = np.asarray([
-                (start_pt[0] + (part / count) * dx, start_pt[1] + (part / count) * dy)
-                for part in range(count + 1)
-            ])
-            _require(
-                tuple(canonical_points[0]) == start_pt[:2] and tuple(canonical_points[-1]) == end_pt[:2],
-                "noncanonical_edge_endpoints",
-            )
-            canonical_parts = np.linalg.norm(np.diff(canonical_points, axis=0), axis=1)
-            _require(tuple(canonical_parts) == edge.lengths, "noncanonical_edge_lengths")
-            metres = sum(map(Fraction, edge.lengths))
-            ratio_max = max(ratio_max, step_ticks / metres)
-            targets[source, j] = end
+    costs = dp_static.costs_by_contrib.get(contribution)
+    if costs is None:
+        costs = np.zeros(targets.shape, dtype=np.int64)
+        for source, j, metres in dp_static.edge_metres:
             costs[source, j] = int(contribution * metres // scale)
-            durations[source, j] = step_ticks
-            reverse[end].append((source, j, edge))
+        dp_static.costs_by_contrib[contribution] = costs
 
-    _require(ratio_max > 0, "empty_corridor_edges")
-    _require(distance_guard > 2 * edge_limit * math.ulp(graph.max_length + 1e-7), "insufficient_distance_guard")
     budget = Fraction(graph.max_length + 1e-7) + Fraction(distance_guard)
     horizon = last_root + math.ceil(budget * ratio_max)
     _require(0 < base_tick <= horizon < 2**13, "clock_horizon_out_of_range")
@@ -564,7 +1032,6 @@ def _certificates_with_handoff(
         None,
     )
 
-    minimum_root_dist = min(math.dist(graph.point(cell), graph.point(target_cell)) for _, cell, _ in graph.origins)
     prefixes = (0,) * len(suffix_depths) if prefix_schedule is None else prefix_schedule
     _require(
         len(prefixes) == len(suffix_depths) and all(p in (0, 1, 2, 3) for p in prefixes),
@@ -574,100 +1041,194 @@ def _certificates_with_handoff(
     edge_radius = options.connection_radius_m + 1e-7
     _require(minimum_root_dist > suffix_depths[0] * edge_radius, "route_too_short")
 
-    endpoint_lengths: dict[int | None, Fraction] = {}
-    lane_fold_m: dict[int | None, float] = {}
-    target_point = np.asarray(graph.point(target_cell))
-    for lane, start, _ in graph.origins:
-        start_point = np.asarray(graph.point(start))
-        folded = fold_corners_to_columns(
-            [start_point, target_point],
-            fg.request.origin,
-            fg.request.dest,
-            fg.origin_terminal,
-            fg.dest_terminal,
-            cfg,
-        )
-        _require(len(folded) == 3 and np.array_equal(folded[1], start_point), "unexpected_endpoint_fold")
-        endpoint_segments = np.asarray([folded[0][:2] - start_point[:2], fg.request.dest[:2] - target_point[:2]])
-        parts = np.linalg.norm(endpoint_segments, axis=1)
-        fold_frac = sum(Fraction(float(value)) for value in parts)
-        endpoint_lengths[lane] = fold_frac
-        fold_f = float(fold_frac)
-        lane_fold_m[lane] = math.nextafter(fold_f, -math.inf) if Fraction(fold_f) > fold_frac else fold_f
+    cached_fold = dp_static.fold_by_contrib.get(contribution)
+    if cached_fold is None:
+        endpoint_lengths: dict[int | None, Fraction] = {}
+        lane_fold_m: dict[int | None, float] = {}
+        pair_fold_m: dict[tuple[int | None, int | None, Cell], float] = {}
+        dest_fold_delta_units: list[int] = []
+        if dp_static.single_dest_outbound:
+            only_di, only_cell, _ = dest_entries[0]
+            for lane, fold_frac in dp_static.endpoint_lengths_1dest.items():
+                endpoint_lengths[lane] = fold_frac
+                fold_f = float(fold_frac)
+                rounded_f = math.nextafter(fold_f, -math.inf) if Fraction(fold_f) > fold_frac else fold_f
+                lane_fold_m[lane] = rounded_f
+                pair_fold_m[(lane, only_di, only_cell)] = rounded_f
+            dest_fold_delta_units = [0]
+        else:
+            min_dest_fold_frac = min(dp_static.dest_fold_frac)
+            for oi, _, _ in graph.origins:
+                base_frac = dp_static.orig_fold_frac[oi] + min_dest_fold_frac
+                endpoint_lengths[oi] = base_frac
+                base_f = float(base_frac)
+                lane_fold_m[oi] = math.nextafter(base_f, -math.inf) if Fraction(base_f) > base_frac else base_f
+            for d_idx, (di, goal_cell, _) in enumerate(dest_entries):
+                dest_frac = dp_static.dest_fold_frac[d_idx]
+                dest_fold_delta_units.append(
+                    int((contribution * (dest_frac - min_dest_fold_frac)) // scale)
+                )
+                for oi, _, _ in graph.origins:
+                    pair_frac = dp_static.orig_fold_frac[oi] + dest_frac
+                    pf = float(pair_frac)
+                    pair_fold_m[(oi, di, goal_cell)] = (
+                        math.nextafter(pf, -math.inf) if Fraction(pf) > pair_frac else pf
+                    )
+        cached_fold = (endpoint_lengths, lane_fold_m, pair_fold_m, dest_fold_delta_units)
+        dp_static.fold_by_contrib[contribution] = cached_fold
+    endpoint_lengths, lane_fold_m, pair_fold_m, dest_fold_delta_units = cached_fold
 
     suffix_keys_acc: set[RowKey] = set()
     sink_keys_acc: set[RowKey] = set()
+    empty_series: list[frozenset[RowKey]] = [_EMPTY_FROZENSET] * ticks
+    ds_windows_cache: dict[tuple[float, ...], list[tuple[tuple[int, int], ...]]] = {}
+    claim_series_cache: dict[tuple[int, int, bool], list[frozenset[RowKey]] | None] = {}
 
-    def timed_edge_rows(parts: Sequence[object], ds: tuple[float, ...], clock: int) -> tuple[frozenset[RowKey], float]:
-        """Collect positive buffered 4D reservation rows across one multi-part link starting at integer clock."""
-        rows: set[RowKey] = set()
-        stamp = float(clock)
-        for part, arrival in zip(
-            parts,
-            edge_end_times(stamp, ds, options.arrival_snap_s, options.speed_fraction),
-            strict=True,
-        ):
-            volume = Volume4D(
-                part.shape,  # type: ignore[attr-defined]
-                stamp - cfg.time_buffer_s,
-                arrival + cfg.time_buffer_s,
-                terminal_id=part.terminal_id,  # type: ignore[attr-defined]
-            )
-            rows.update(graph.rows(volume) & positive_keys)
-            stamp = arrival
-        return frozenset(rows), stamp
-
-    @lru_cache(None)
-    def claim_series(source: int, end: int) -> list[frozenset[RowKey]] | None:
-        """Return every exact positive row claimed by one suffix edge at each integer tick."""
-        parts = graph.parts(cells[source], cells[end], False, end == destination)
-        if end == destination:
-            _require(parts == graph.parts(cells[source], cells[end], False, False), "terminal_part_mismatch")
-        if parts is None:
-            return None
-        ds = tuple(part.duration for part in parts)
-        theoretical = next(edge for edge in outgoing[source] if edge.target == end)
-        _require(
-            ds == theoretical.durations and tuple(part.length for part in parts) == theoretical.lengths,
-            "suffix_part_geometry_mismatch",
-        )
-        step_ticks = round(math.fsum(ds))
-        result = []
+    def ds_windows(ds: tuple[float, ...], step_ticks: int) -> list[tuple[tuple[int, int], ...]]:
+        """Compute and validate subpart reservation period windows per integer clock once per ds."""
+        cached_w = ds_windows_cache.get(ds)
+        if cached_w is not None:
+            return cached_w
+        persistent_timing = options.persistent_timing_cache
+        snap_s = options.arrival_snap_s
+        speed_frac = options.speed_fraction
+        dt_f = float(cfg.dt_s)
+        buf_f = float(cfg.time_buffer_s)
+        windows: list[tuple[tuple[int, int], ...]] = []
         for clock in range(base_tick, horizon + 1):
             _check_deadline(deadline)
-            frozen, end_stamp = timed_edge_rows(parts, ds, clock)
-            _require(end_stamp == clock + step_ticks, "suffix_clock_drift")
+            if persistent_timing:
+                ends, firsts, stops = get_timing(float(clock), ds, snap_s, speed_frac, dt_f, buf_f)
+                _require(float(ends[-1]) == clock + step_ticks, "suffix_clock_drift")
+                windows.append(tuple((int(a), int(b)) for a, b in zip(firsts, stops, strict=True)))
+            else:
+                stamp = float(clock)
+                part_wins = []
+                for arrival in edge_end_times(stamp, ds, snap_s, speed_frac):
+                    periods = terminal_claim_steps(stamp - buf_f, arrival + buf_f, cfg)
+                    part_wins.append((periods.start, periods.stop))
+                    stamp = arrival
+                _require(stamp == clock + step_ticks, "suffix_clock_drift")
+                windows.append(tuple(part_wins))
+        ds_windows_cache[ds] = windows
+        return windows
+
+    def claim_series(source: int, end: int, is_last: bool) -> list[frozenset[RowKey]] | None:
+        """Return every exact positive row claimed by one suffix edge at each integer tick."""
+        key = (source, end, is_last)
+        if key in claim_series_cache:
+            return claim_series_cache[key]
+        _check_deadline(deadline)
+        static_edge = _static_edge_footprints(graph, dp_static, source, end, False, is_last)
+        if static_edge is None:
+            claim_series_cache[key] = None
+            return None
+        ds, step_ticks, footprints = static_edge
+        windows = ds_windows(ds, step_ticks)
+        part_maps = tuple(
+            tuple(priced_by_space[sp] for sp in fp if sp in priced_by_space)
+            for fp in footprints
+        )
+        if not any(part_maps):
+            claim_series_cache[key] = empty_series
+            return empty_series
+        active_parts = tuple((idx, maps) for idx, maps in enumerate(part_maps) if maps)
+        result: list[frozenset[RowKey]] = []
+        for win_row in windows:
+            rows: set[RowKey] = set()
+            for part_idx, maps in active_parts:
+                first_step, stop_step = win_row[part_idx]
+                for step_idx in range(first_step, stop_step):
+                    for step_map in maps:
+                        hit = step_map.get(step_idx)
+                        if hit is not None:
+                            rows.add(hit)
+            frozen = frozenset(rows) if rows else _EMPTY_FROZENSET
             result.append(frozen)
-            suffix_keys_acc.update(frozen)
+            if frozen:
+                suffix_keys_acc.update(frozen)
+        claim_series_cache[key] = result
         return result
 
-    sink_rows: list[frozenset[RowKey]] = []
-    for clock in range(base_tick, horizon + 1):
-        _check_deadline(deadline)
-        s_rows = frozenset(graph.rows(graph.endpoint(False, float(clock))) & positive_keys)
-        sink_rows.append(s_rows)
-        sink_keys_acc.update(s_rows)
-        suffix_keys_acc.update(s_rows)
-    sink_units = np.asarray([sum(units[r] for r in rows) for rows in sink_rows], dtype=np.int64)
+    sink_spec = dp_static.sink_endpoint
+    if sink_spec.term_id is not None:
+        sink_term_map = priced_by_term.get(sink_spec.term_id)
+        sink_cell_maps: tuple[dict[int, RowKey], ...] = ()
+    else:
+        sink_term_map = None
+        sink_cell_maps = tuple(
+            priced_by_space[sp] for sp in sink_spec.spatial_cells if sp in priced_by_space
+        )
+    if (sink_spec.term_id is not None and not sink_term_map) or (
+        sink_spec.term_id is None and not sink_cell_maps
+    ):
+        sink_rows = empty_series
+        sink_units = np.zeros(ticks, dtype=np.int64)
+    else:
+        sink_rows = []
+        sink_hover_s = sink_spec.hover_s
+        sink_dwell_s = sink_spec.dwell_s
+        for clock in range(base_tick, horizon + 1):
+            _check_deadline(deadline)
+            t0 = float(clock)
+            t1 = t0 + sink_hover_s + sink_dwell_s
+            periods = terminal_claim_steps(t0, t1, cfg)
+            if sink_term_map is not None:
+                s_rows = frozenset(
+                    hit for s in periods if (hit := sink_term_map.get(s)) is not None
+                )
+            else:
+                rows_set: set[RowKey] = set()
+                for s in periods:
+                    for step_map in sink_cell_maps:
+                        hit = step_map.get(s)
+                        if hit is not None:
+                            rows_set.add(hit)
+                s_rows = frozenset(rows_set) if rows_set else _EMPTY_FROZENSET
+            sink_rows.append(s_rows)
+            if s_rows:
+                sink_keys_acc.update(s_rows)
+                suffix_keys_acc.update(s_rows)
+        sink_units = np.asarray(
+            [sum(units[r] for r in rows) if rows else 0 for rows in sink_rows],
+            dtype=np.int64,
+        )
 
     def sequences(
         length: int, end: int, next_offset: int | None = None,
-    ) -> Iterator[tuple[tuple[int, int, int, object], ...]]:
+    ) -> Iterator[tuple[tuple[int, int, int, object, bool], ...]]:
         """Enumerate legal final edge sequences backward, enforcing interior turn classes."""
         if length == 0:
             yield ()
             return
-        for source, j, edge in reverse[end]:
+        is_last = next_offset is None
+        for source, j, edge in reverse.get(end, ()):
             if next_offset is not None and not allowed[headings[j], next_offset]:
                 continue
-            if claim_series(source, end) is None:
+            if claim_series(source, end, is_last) is None:
                 continue
             for tail in sequences(length - 1, source, j):
-                yield (*tail, (source, end, j, edge))
+                yield (*tail, (source, end, j, edge, is_last))
 
     captured_bound: SuffixTableBound | None = None
     table: np.ndarray | None = None
+    active: np.ndarray | None = None
     ground_weight_frac = Fraction(model.ground_weight)
+
+    orig_spec = dp_static.origin_endpoint
+    if orig_spec.term_id is not None:
+        orig_term_map = priced_by_term.get(orig_spec.term_id)
+        orig_cell_maps: tuple[dict[int, RowKey], ...] = ()
+    else:
+        orig_term_map = None
+        orig_cell_maps = tuple(
+            priced_by_space[sp] for sp in orig_spec.spatial_cells if sp in priced_by_space
+        )
+    orig_has_prices = (
+        bool(orig_term_map) if orig_spec.term_id is not None else bool(orig_cell_maps)
+    )
+    orig_hover_s = orig_spec.hover_s
+    orig_dwell_s = orig_spec.dwell_s
 
     for suffix_links, prefix_links in zip(suffix_depths, prefixes, strict=True):
         _check_deadline(deadline)
@@ -679,39 +1240,50 @@ def _certificates_with_handoff(
         begin = time.perf_counter()
         if table is None or captured_bound is not None:
             table = np.full((ticks, len(cells), allowed.shape[0]), INF, dtype=np.int64)
+            active = np.zeros((ticks, len(cells)), dtype=np.uint8)
         else:
             table.fill(INF)
+            assert active is not None
+            active.fill(0)
         count = 0
-        suffix_catalog: defaultdict[int, list[tuple[tuple[int, int, int, object], ...]]] = defaultdict(list)
-        for sequence in sequences(suffix_links, destination):
-            count += 1
-            src, _, j, _ = sequence[0]
-            seed_headings = np.flatnonzero(allowed[:, j])
-            suffix_catalog[src].append(sequence)
-            elapsed = 0
-            arrays: list[tuple[int, list[frozenset[RowKey]]]] = []
-            suffix_cost = 0
-            for source, end, edge_j, _edge in sequence:
-                series = claim_series(source, end)
-                _require(series is not None, "missing_suffix_series")
-                assert series is not None
-                arrays.append((elapsed, series))
-                elapsed += int(durations[source, edge_j])
-                suffix_cost += int(costs[source, edge_j])
-            if elapsed >= ticks:
-                continue
-            values = np.asarray([
-                suffix_cost + sum(
-                    units[r] for r in sink_rows[tick + elapsed].union(
-                        *(series[tick + offset] for offset, series in arrays),
-                    )
-                )
-                for tick in range(ticks - elapsed)
-            ], dtype=np.int64)
-            for heading in seed_headings:
-                current = table[: len(values), src, heading]
-                np.minimum(current, values, out=current)
-        propagate(table, targets, durations, costs, headings, allowed)
+        suffix_catalog: defaultdict[
+            int, list[tuple[int, tuple[tuple[int, int, int, object, bool], ...]]]
+        ] = defaultdict(list)
+        for d_idx, (_di, _goal_cell, dest_node) in enumerate(dest_entries):
+            dest_delta = dest_fold_delta_units[d_idx]
+            for sequence in sequences(suffix_links, dest_node):
+                count += 1
+                src, _, j, _, _ = sequence[0]
+                seed_headings = np.flatnonzero(allowed[:, j])
+                suffix_catalog[src].append((d_idx, sequence))
+                elapsed = 0
+                arrays: list[tuple[int, list[frozenset[RowKey]]]] = []
+                suffix_cost = dest_delta
+                for source, end, edge_j, _edge, is_last in sequence:
+                    series = claim_series(source, end, is_last)
+                    _require(series is not None, "missing_suffix_series")
+                    assert series is not None
+                    arrays.append((elapsed, series))
+                    elapsed += int(durations[source, edge_j])
+                    suffix_cost += int(costs[source, edge_j])
+                if elapsed >= ticks:
+                    continue
+                if all(series is empty_series for _, series in arrays) and sink_rows is empty_series:
+                    values = np.full(ticks - elapsed, suffix_cost, dtype=np.int64)
+                else:
+                    values = np.asarray([
+                        suffix_cost + sum(
+                            units[r] for r in sink_rows[tick + elapsed].union(
+                                *(series[tick + offset] for offset, series in arrays),
+                            )
+                        )
+                        for tick in range(ticks - elapsed)
+                    ], dtype=np.int64)
+                for heading in seed_headings:
+                    current = table[: len(values), src, heading]
+                    np.minimum(current, values, out=current)
+                active[: len(values), src] = 1
+        propagate(table, active, min_ticks_to_goal, targets, durations, costs, headings, allowed)
 
         if retain_bound and suffix_links == 1 and captured_bound is None:
             first_step_table: dict[int, np.ndarray] = {}
@@ -721,7 +1293,7 @@ def _certificates_with_handoff(
                     continue
                 arr = np.full(ticks, INF, dtype=np.int64)
                 for j_idx, tgt in enumerate(targets[src_idx]):
-                    if tgt < 0 or graph.parts(origin_cell, cells[int(tgt)], True, False) is None:
+                    if tgt < 0 or _static_edge_footprints(graph, dp_static, src_idx, int(tgt), True, False) is None:
                         continue
                     dur = int(durations[src_idx, j_idx])
                     if dur >= ticks:
@@ -750,26 +1322,38 @@ def _certificates_with_handoff(
                 max_length=float(graph.max_length),
                 rounding_guard=rounding_guard,
                 table_states=table_states,
+                pair_fold_m=pair_fold_m,
             )
 
         stage_suffix_keys = frozenset(suffix_keys_acc)
+        prefix_rows_cache: dict[tuple[int, int, int, int, bool], frozenset[RowKey] | None] = {}
 
-        @lru_cache(None)
         def prefix_rows(source: int, edge: int, target: int, tick: int, first: bool) -> frozenset[RowKey] | None:
             """Price exact source-role volumes outside every row the active stage's suffix could charge."""
-            parts = graph.parts(cells[source], cells[target], first, False)
-            if parts is None:
+            p_key = (source, edge, target, tick, first)
+            if p_key in prefix_rows_cache:
+                return prefix_rows_cache[p_key]
+            static_edge = _static_edge_footprints(graph, dp_static, source, target, first, False)
+            if static_edge is None:
+                prefix_rows_cache[p_key] = None
                 return None
-            ds = tuple(p.duration for p in parts)
-            reference = next(ref for ref in outgoing[source] if ref.target == target)
-            _require(
-                ds == reference.durations and tuple(p.length for p in parts) == reference.lengths,
-                "prefix_part_geometry_mismatch",
-            )
-            clock = base_tick + tick
-            rows, end_stamp = timed_edge_rows(parts, ds, clock)
-            _require(end_stamp == clock + int(durations[source, edge]), "prefix_clock_drift")
-            return frozenset(rows - stage_suffix_keys)
+            ds, step_ticks, footprints = static_edge
+            _require(step_ticks == int(durations[source, edge]), "prefix_clock_drift")
+            win_row = ds_windows(ds, step_ticks)[tick]
+            rows: set[RowKey] = set()
+            for part_idx, fp in enumerate(footprints):
+                first_step, stop_step = win_row[part_idx]
+                for sp in fp:
+                    step_map = priced_by_space.get(sp)
+                    if step_map is None:
+                        continue
+                    for step_idx in range(first_step, stop_step):
+                        hit = step_map.get(step_idx)
+                        if hit is not None and hit not in stage_suffix_keys:
+                            rows.add(hit)
+            res = frozenset(rows) if rows else _EMPTY_FROZENSET
+            prefix_rows_cache[p_key] = res
+            return res
 
         def best_prefix(
             source: int,
@@ -810,15 +1394,15 @@ def _certificates_with_handoff(
                 lower = spent + int(table[nt, target, headings[j]])
                 if lower >= best:
                     continue
-                parts = graph.parts(cells[source], cells[target], heading is None, False)
-                if parts is None:
+                if _static_edge_footprints(graph, dp_static, source, int(target), heading is None, False) is None:
                     continue
                 paid = charged
                 if prefix_links:
                     p_rows = prefix_rows(source, j, target, tick, heading is None)
                     _require(p_rows is not None, "missing_prefix_rows")
                     assert p_rows is not None
-                    paid = charged.union(p_rows)
+                    if p_rows:
+                        paid = charged.union(p_rows)
                 optimistic = lower + sum(units[r] for r in paid)
                 if optimistic >= best:
                     continue
@@ -842,11 +1426,25 @@ def _certificates_with_handoff(
         for departure in range(fg.base_step, last_departure + 1):
             _check_deadline(deadline)
             ground_steps = (departure - fg.base_step) * 4
-            origin_rows = graph.rows(graph.endpoint(True, departure * 4.0))
-            _require(
-                all(row.kind == "term" for row in origin_rows) and origin_rows.isdisjoint(positive_keys),
-                "priced_origin_terminal_row",
-            )
+            if not orig_has_prices:
+                origin_pos = _EMPTY_FROZENSET
+            else:
+                t0_orig = departure * 4.0
+                periods = terminal_claim_steps(t0_orig, t0_orig + orig_hover_s + orig_dwell_s, cfg)
+                o_set: set[RowKey] = set()
+                if orig_term_map is not None:
+                    for s in periods:
+                        hit = orig_term_map.get(s)
+                        if hit is not None and hit not in stage_suffix_keys:
+                            o_set.add(hit)
+                else:
+                    for s in periods:
+                        for step_map in orig_cell_maps:
+                            hit = step_map.get(s)
+                            if hit is not None and hit not in stage_suffix_keys:
+                                o_set.add(hit)
+                origin_pos = frozenset(o_set) if o_set else _EMPTY_FROZENSET
+            origin_phys = 0
             for lane, cell, lane_steps in graph.origins:
                 start_clock = (departure + fg.takeoff_steps[0] + lane_steps) * 4
                 correction = int(
@@ -862,8 +1460,8 @@ def _certificates_with_handoff(
                     start_clock - base_tick,
                     None,
                     max(1, prefix_links),
-                    frozenset(),
-                    0,
+                    origin_pos,
+                    origin_phys,
                     best_total - correction,
                     (source,),
                 )
@@ -902,6 +1500,7 @@ def _certificates_with_handoff(
         node = prefix_nodes[-1]
         path = [cells[i] for i in prefix_nodes]
         witness_charged: set[RowKey] = set()
+        winning_di: int | None = None
         while True:
             _check_deadline(deadline)
             value = int(table[tick, node, heading])
@@ -911,24 +1510,24 @@ def _certificates_with_handoff(
                 if target < 0 or not allowed[heading, j] or next_tick >= ticks:
                     continue
                 if int(table[next_tick, target, headings[j]]) + int(costs[node, j]) == value:
-                    open_wall = graph.parts(cells[node], cells[int(target)], False, target == destination) is not None
+                    open_wall = _static_edge_footprints(graph, dp_static, node, int(target), False, False) is not None
                     ties.append((not open_wall, int(target), next_tick, int(headings[j])))
             if ties:
                 _blocked, node, tick, heading = min(ties)
                 path.append(cells[node])
                 continue
             found = False
-            for sequence in suffix_catalog[node]:
+            for d_idx, sequence in suffix_catalog[node]:
                 if not allowed[heading, sequence[0][2]]:
                     continue
-                total_ticks = sum(int(durations[source, j]) for source, _, j, _ in sequence)
+                total_ticks = sum(int(durations[source, j]) for source, _, j, _, _ in sequence)
                 if tick + total_ticks >= ticks:
                     continue
                 elapsed = 0
                 charged: set[RowKey] = set()
-                air_cost = 0
-                for source, end, j, _edge in sequence:
-                    series = claim_series(source, end)
+                air_cost = dest_fold_delta_units[d_idx]
+                for source, end, j, _edge, is_last in sequence:
+                    series = claim_series(source, end, is_last)
                     _require(series is not None, "missing_witness_series")
                     assert series is not None
                     charged.update(series[tick + elapsed])
@@ -938,15 +1537,16 @@ def _certificates_with_handoff(
                     continue
                 charged.update(sink_rows[tick + elapsed])
                 if air_cost + sum(units[r] for r in charged) == value:
-                    path.extend(cells[end] for _, end, _, _ in sequence)
+                    path.extend(cells[end] for _, end, _, _, _ in sequence)
                     tick += elapsed
                     witness_charged = charged
+                    winning_di = dest_entries[d_idx][0]
                     found = True
                     break
             _require(found, "witness_reconstruction_failed")
             break
 
-        candidate = Route(flight, root[0], 0, root[1], None, tuple(path), 0.0)
+        candidate = Route(flight, root[0], 0, root[1], winning_di, tuple(path), 0.0)
         route = graph.canonical_route(candidate, model)
         if route is not None:
             retained = set(witness_charged)
@@ -1067,10 +1667,11 @@ def run_endpoint_dp_check(
         edge_radius = opt.connection_radius_m + 1e-7
         deep_supported = (
             bool(graph.origins)
-            and len(graph.destinations) == 1
+            and bool(graph.destinations)
             and min(
-                math.dist(graph.point(cell), graph.point(graph.destinations[0][1]))
-                for _, cell, _ in graph.origins
+                math.dist(graph.point(o_cell), graph.point(d_cell))
+                for _, o_cell, _ in graph.origins
+                for _, d_cell in graph.destinations
             )
             > 4.0 * edge_radius
         )

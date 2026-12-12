@@ -41,7 +41,8 @@ def tuned_options(*, native: bool = True) -> ZetaOptions:
     Parameters
     ------------
     - native (bool): use the Cython whole-loop build (``zeta-native`` extra plus a C
-      compiler); False keeps the same pruning on the pure-Python reference backend.
+      compiler), including compiled-only queued-destination and Endpoint DP pruning;
+      False keeps the backend-portable pruning options on the pure-Python reference backend.
 
     Return
     --------

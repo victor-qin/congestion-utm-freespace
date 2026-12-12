@@ -357,12 +357,13 @@ def search_compact(
             upper = -math.inf
             complete = True
             reason = "no_improvement" if early_return else "infeasible"
-        elif math.isfinite(endpoint_dp_floor) and endpoint_dp_floor <= cost:
-            if endpoint_dp_floor > lower:
-                raw = endpoint_dp_floor
-                lower = endpoint_dp_floor
+        elif math.isfinite(endpoint_dp_floor) and endpoint_dp_floor <= cost + 1e-8:
+            dp_floor = min(endpoint_dp_floor, cost)
+            if dp_floor > lower:
+                raw = dp_floor
+                lower = dp_floor
                 uncertainty = 0.0
-                upper = pricing_margin - endpoint_dp_floor
+                upper = pricing_margin - dp_floor
                 if early_return and upper <= improvement_tolerance and reason in (
                     "no_improvement", "gain_bound", "merge_uncertainty", "snap_uncertainty", "search_cap",
                 ):
@@ -370,12 +371,11 @@ def search_compact(
                     reason = "no_improvement"
             if (
                 not early_return
-                and snap is None
                 and route is not None
-                and endpoint_dp_floor >= cost - tol
-                and reason in ("optimal", "merge_uncertainty", "search_cap")
+                and dp_floor >= cost - tol
+                and reason in ("optimal", "merge_uncertainty", "snap_uncertainty", "search_cap")
             ):
-                raw = max(lower, endpoint_dp_floor)
+                raw = min(cost, max(lower, dp_floor))
                 lower = raw
                 uncertainty = 0.0
                 upper = pricing_margin - lower
@@ -1056,7 +1056,7 @@ def search_compact(
                     return finish(False, "deadline", floor)
                 if dp_outcome.route is not None:
                     accept(dp_outcome.route, already_canonical=True)
-                active_cost = best if snap is None else reported_cost
+                active_route, active_cost = (incumbent, best) if snap is None else (reported, reported_cost)
                 if math.isfinite(dp_outcome.cost_floor):
                     if dp_outcome.cost_floor > active_cost + 1e-8:
                         raise AssertionError(
@@ -1087,10 +1087,10 @@ def search_compact(
                         endpoint_dp_stops += 1
                         return finish(False, "improving_column", floor)
                 else:
-                    if incumbent is not None and snap is None and endpoint_dp_floor >= best - tol:
+                    if active_route is not None and endpoint_dp_floor >= active_cost - tol:
                         endpoint_dp_stops += 1
-                        return finish(True, "optimal", min(best, endpoint_dp_floor))
-                    if incumbent is None and endpoint_dp_floor == math.inf:
+                        return finish(True, "optimal", floor)
+                    if active_route is None and endpoint_dp_floor == math.inf:
                         endpoint_dp_stops += 1
                         return finish(True, "infeasible", math.inf)
                 if handoff_bound is not None:

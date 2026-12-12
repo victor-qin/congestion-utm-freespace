@@ -353,13 +353,27 @@ def _endpoint_row_union(graph: ZetaGraph, route: Route) -> set[RowKey]:
     if not intent.accepted or not intent.volumes:
         return set()
     path = route.cell_path
-    first_two_parts = [graph.parts(a, b, i == 0, False) for i, (a, b) in enumerate(zip(path[:2], path[1:3]))]
-    last_two_parts = [graph.parts(a, b, False, i == 1) for i, (a, b) in enumerate(zip(path[-3:-1], path[-2:]))]
-    if any(parts is None for parts in (*first_two_parts, *last_two_parts)):
+    n_links = len(path) - 1
+    if n_links <= 0:
         return set()
-    first_two = sum(len(parts) for parts in first_two_parts if parts is not None)
-    last_two = sum(len(parts) for parts in last_two_parts if parts is not None)
-    endpoint_volumes = (*intent.volumes[: 1 + first_two], *intent.volumes[-(last_two + 1) :])
+    first_end = min(2, n_links)
+    last_start = max(first_end, n_links - 2)
+    first_parts = [
+        graph.parts(path[k], path[k + 1], k == 0, k + 1 == n_links)
+        for k in range(first_end)
+    ]
+    last_parts = [
+        graph.parts(path[k], path[k + 1], k == 0, k + 1 == n_links)
+        for k in range(last_start, n_links)
+    ]
+    if any(parts is None for parts in (*first_parts, *last_parts)):
+        return set()
+    if n_links <= 4:
+        endpoint_volumes = tuple(intent.volumes)
+    else:
+        n_first = sum(len(parts) for parts in first_parts if parts is not None)
+        n_last = sum(len(parts) for parts in last_parts if parts is not None)
+        endpoint_volumes = (*intent.volumes[: 1 + n_first], *intent.volumes[-(n_last + 1) :])
     return set().union(*(graph.rows(vol) for vol in endpoint_volumes))
 
 
@@ -557,7 +571,7 @@ def _certificates_with_handoff(
     cruise_ticks = math.ceil(budget * ratio_max)
 
     # Any departure past last_departure incurs a ground-delay cost exceeding margin on its own;
-    # when margin is infinite, cap last_departure so dense table states fit within max_table_states.
+    # always clamp last_departure so dense table states fit within clock bounds and max_table_states.
     ground_step_cost = 4.0 * float(model.ground_weight)
     min_lane_steps = min(steps for _, _, steps in graph.origins)
     max_lane_steps = max(steps for _, _, steps in graph.origins)
@@ -574,13 +588,13 @@ def _certificates_with_handoff(
             last_departure += 1
     else:
         last_departure = fg.latest_departure_step
-        max_horizon = (2**13) - 1
-        if max_table_states is not None:
-            max_ticks = max_table_states // (len(cells) * int(allowed.shape[0]))
-            max_horizon = min(max_horizon, base_tick + max_ticks - 1)
-        max_dep_from_horizon = (max_horizon - cruise_ticks) // 4 - fg.takeoff_steps[0] - max_lane_steps
-        if max_dep_from_horizon >= fg.base_step:
-            last_departure = min(last_departure, max_dep_from_horizon)
+    max_horizon = (2**13) - 1
+    if max_table_states is not None:
+        max_ticks = max_table_states // (len(cells) * int(allowed.shape[0]))
+        max_horizon = min(max_horizon, base_tick + max_ticks - 1)
+    max_dep_from_horizon = (max_horizon - cruise_ticks) // 4 - fg.takeoff_steps[0] - max_lane_steps
+    if max_dep_from_horizon >= fg.base_step:
+        last_departure = min(last_departure, max_dep_from_horizon)
     late_floor = (
         math.nextafter(ground_step_cost * (last_departure + 1 - fg.base_step), -math.inf)
         if last_departure < fg.latest_departure_step
@@ -679,6 +693,30 @@ def _certificates_with_handoff(
     suffix_keys_acc: set[RowKey] = set()
     sink_keys_acc: set[RowKey] = set()
 
+    def volume_rows_or_blocked(
+        shape: object, t_start: float, t_end: float, terminal_id: int | None = None,
+    ) -> set[RowKey] | None:
+        """Return positive-priced rows claimed by one buffered volume, or None if forbidden."""
+        if custom_rows:
+            vol_rows = graph.rows(
+                Volume4D(shape, t_start, t_end, terminal_id=terminal_id),  # type: ignore[arg-type]
+            )
+            if forbidden_rows and not vol_rows.isdisjoint(forbidden_rows):
+                return None
+            return set(vol_rows & positive_keys) if positive_keys else set()
+        forb_sets, pos_maps = shape_watch(shape)
+        if not (forb_sets or pos_maps):
+            return set()
+        periods = terminal_claim_steps(t_start, t_end, cfg)
+        if any(step in s_set for s_set in forb_sets for step in periods):
+            return None
+        return {
+            hit
+            for p_map in pos_maps
+            for step in periods
+            if (hit := p_map.get(step)) is not None
+        }
+
     def timed_edge_rows(
         parts: Sequence[object], ds: tuple[float, ...], clock: int,
     ) -> tuple[frozenset[RowKey] | None, float]:
@@ -692,32 +730,16 @@ def _certificates_with_handoff(
             strict=True,
         ):
             if not blocked:
-                if custom_rows:
-                    volume = Volume4D(
-                        part.shape,  # type: ignore[attr-defined]
-                        stamp - cfg.time_buffer_s,
-                        arrival + cfg.time_buffer_s,
-                        terminal_id=part.terminal_id,  # type: ignore[attr-defined]
-                    )
-                    vol_rows = graph.rows(volume)
-                    if forbidden_rows and not vol_rows.isdisjoint(forbidden_rows):
-                        blocked = True
-                    elif positive_keys:
-                        rows.update(vol_rows & positive_keys)
+                part_rows = volume_rows_or_blocked(
+                    part.shape,  # type: ignore[attr-defined]
+                    stamp - cfg.time_buffer_s,
+                    arrival + cfg.time_buffer_s,
+                    terminal_id=part.terminal_id,  # type: ignore[attr-defined]
+                )
+                if part_rows is None:
+                    blocked = True
                 else:
-                    forb_sets, pos_maps = shape_watch(part.shape)  # type: ignore[attr-defined]
-                    if forb_sets or pos_maps:
-                        periods = terminal_claim_steps(
-                            stamp - cfg.time_buffer_s, arrival + cfg.time_buffer_s, cfg,
-                        )
-                        if any(step in s_set for s_set in forb_sets for step in periods):
-                            blocked = True
-                        elif pos_maps:
-                            for p_map in pos_maps:
-                                for step in periods:
-                                    hit = p_map.get(step)
-                                    if hit is not None:
-                                        rows.add(hit)
+                    rows.update(part_rows)
             stamp = arrival
         return (None if blocked else frozenset(rows)), stamp
 
@@ -749,31 +771,22 @@ def _certificates_with_handoff(
     sink_rows: list[frozenset[RowKey] | None] = []
     sink_proto = graph.endpoint(False, 0.0)
     sink_forb, sink_pos = ((), ()) if custom_rows else shape_watch(sink_proto.shape)
-    for clock in range(base_tick, horizon + 1):
-        _check_deadline(deadline)
-        if custom_rows:
-            raw_sink = graph.rows(graph.endpoint(False, float(clock)))
-            if forbidden_rows and not raw_sink.isdisjoint(forbidden_rows):
-                sink_rows.append(None)
-                continue
-            s_rows = frozenset(raw_sink & positive_keys)
-        elif not (sink_forb or sink_pos):
-            s_rows = frozenset()
-        else:
+    if not custom_rows and not (sink_forb or sink_pos):
+        sink_rows = [frozenset()] * (horizon - base_tick + 1)
+    else:
+        for clock in range(base_tick, horizon + 1):
+            _check_deadline(deadline)
             sink_vol = graph.endpoint(False, float(clock))
-            periods = terminal_claim_steps(sink_vol.t_start, sink_vol.t_end, cfg)
-            if any(step in s_set for s_set in sink_forb for step in periods):
+            hit_rows = volume_rows_or_blocked(
+                sink_vol.shape, sink_vol.t_start, sink_vol.t_end, terminal_id=sink_vol.terminal_id,
+            )
+            if hit_rows is None:
                 sink_rows.append(None)
                 continue
-            s_rows = frozenset(
-                hit
-                for p_map in sink_pos
-                for step in periods
-                if (hit := p_map.get(step)) is not None
-            )
-        sink_rows.append(s_rows)
-        sink_keys_acc.update(s_rows)
-        suffix_keys_acc.update(s_rows)
+            s_rows = frozenset(hit_rows)
+            sink_rows.append(s_rows)
+            sink_keys_acc.update(s_rows)
+            suffix_keys_acc.update(s_rows)
     sink_units = np.asarray(
         [INF if rows is None else sum(units[r] for r in rows) for rows in sink_rows],
         dtype=np.int64,
@@ -798,7 +811,7 @@ def _certificates_with_handoff(
     table: np.ndarray | None = None
     ground_weight_frac = Fraction(model.ground_weight)
 
-    for suffix_links, prefix_links in zip(suffix_depths, prefixes, strict=True):
+    for stage_index, (suffix_links, prefix_links) in enumerate(zip(suffix_depths, prefixes, strict=True)):
         _check_deadline(deadline)
         if suffix_links > 1 or prefix_links > 0:
             _require(
@@ -1134,12 +1147,14 @@ def _certificates_with_handoff(
 
         candidate = Route(flight, root[0], 0, root[1], None, tuple(path), 0.0)
         route = graph.canonical_route(candidate, model)
+        need_escalation_probe = bool(forbidden_rows) and stage_index + 1 < len(suffix_depths)
         endpoint_forbidden_hit = False
         if route is not None:
             if not route.claims.isdisjoint(forbidden_rows):
-                endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
+                if need_escalation_probe:
+                    endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
                 route = None
-        elif forbidden_rows:
+        elif need_escalation_probe:
             endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
         record["endpoint_forbidden_hit"] = endpoint_forbidden_hit
         if route is not None:
@@ -1322,31 +1337,28 @@ def run_endpoint_dp_check(
             endpoint_forbidden_hit = bool(first.get("endpoint_forbidden_hit", False))
             should_escalate = False
             if deep_supported and best_floor < math.inf:
-                if early_return or settings.target_cost is not None:
+                gap_needed: float | None = None
+                if early_return:
                     if not first_improves and best_upper >= effective_stop:
-                        if endpoint_forbidden_hit:
-                            should_escalate = True
-                        elif first_route is not None:
-                            supporting = _endpoint_row_union(graph, first_route)
-                            omitted = first.get("omitted_rows", ())
-                            recoverable = math.fsum(
-                                p for p, row in omitted  # type: ignore[misc]
-                                if row in supporting
-                            )
-                            should_escalate = recoverable >= best_upper - effective_stop
+                        gap_needed = best_upper - effective_stop
                 else:
                     active_best = min(float(incumbent_cost), first_cost)
                     if not (math.isfinite(active_best) and best_floor >= active_best - tol):
-                        if endpoint_forbidden_hit:
-                            should_escalate = True
-                        elif first_route is not None and exact_prices:
+                        gap_needed = (active_best - best_floor) - tol
+                if gap_needed is not None:
+                    if endpoint_forbidden_hit:
+                        should_escalate = True
+                    elif math.isfinite(gap_needed) and first_route is not None:
+                        omitted = first.get("omitted_rows", ())
+                        if not omitted:
+                            should_escalate = gap_needed <= 0.0
+                        else:
                             supporting = _endpoint_row_union(graph, first_route)
-                            omitted = first.get("omitted_rows", ())
                             recoverable = math.fsum(
                                 p for p, row in omitted  # type: ignore[misc]
                                 if row in supporting
                             )
-                            should_escalate = recoverable >= (active_best - best_floor) - tol
+                            should_escalate = recoverable >= gap_needed
 
             if should_escalate:
                 try:
@@ -1359,7 +1371,7 @@ def run_endpoint_dp_check(
                         best_upper = _upper_from_floor(best_floor)
                     if refined_route is not None:
                         refined_cost = float(second.get("canonical_cost", math.inf))  # type: ignore[arg-type]
-                        if settings.target_cost is not None:
+                        if early_return:
                             refined_gain = float(settings.target_cost) - refined_cost
                             refined_claim_cost = float(second.get("canonical_claim_cost", math.inf))  # type: ignore[arg-type]
                             refined_improves = (

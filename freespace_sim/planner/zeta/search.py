@@ -812,31 +812,35 @@ class ZetaGraph:
             paths = self._seeds
         fid = self.fg.request.flight_id
         base_step = self.fg.base_step
-        result = []
+        result: list[Route] = []
+        candidates: list[tuple[float, int | None, int | None, tuple[Cell, ...]]] = []
+        all_base_valid = True
         for oi, di, path in paths:
             if deadline is not None and time.perf_counter() >= deadline:
+                all_base_valid = False
                 break
-            col = self.canonical_route(Route(fid, base_step, 0, oi, di, path, 0.0), model)
+            base_route = Route(fid, base_step, 0, oi, di, path, 0.0)
+            col = self.canonical_route(base_route, model)
             if col is not None:
                 result.append(col)
+                candidates.append((col.physical_cost, oi, di, path))
+            else:
+                all_base_valid = False
+                if self.endpoint_validator is not None:
+                    intent = self.intent(base_route)
+                    if intent.accepted and not any(self._hits_static_wall(v) for v in intent.volumes):
+                        candidates.append((model.intent_cost(intent, self.cfg), oi, di, path))
         ladder_limit = min(
             self.options.seed_ladder_steps,
             max(0, self.fg.latest_departure_step - base_step),
         )
-        if ladder_limit > 0 and paths:
+        if ladder_limit > 0 and candidates:
             best_feasible = min(
                 (c.physical_cost for c in result if c.claims.isdisjoint(forbidden_rows)),
                 default=math.inf,
             )
-            ranked = sorted(
-                (
-                    (model.intent_cost(intent, self.cfg), oi, di, path)
-                    for oi, di, path in paths
-                    if (intent := self.intent(Route(fid, base_step, 0, oi, di, path, 0.0))).accepted
-                ),
-                key=lambda item: (item[0], item[3]),
-            )
-            if ranked:
+            if not (all_base_valid and best_feasible <= min(c[0] for c in candidates)):
+                ranked = sorted(candidates, key=lambda item: (item[0], item[3]))
                 dt_s = self.cfg.dt_s
                 g_weight = max(0.0, float(model.ground_weight))
                 for shift in range(1, ladder_limit + 1):
@@ -848,8 +852,7 @@ class ZetaGraph:
                     dep = base_step + shift
                     if forbidden_rows and not self.rows(self.endpoint(True, dep * dt_s)).isdisjoint(forbidden_rows):
                         continue
-                    lane_cap = 4 if shift <= 30 else 2
-                    for base_c, oi, di, path in ranked[:lane_cap]:
+                    for base_c, oi, di, path in ranked:
                         if deadline is not None and time.perf_counter() >= deadline:
                             break
                         if base_c + g_inc >= best_feasible:

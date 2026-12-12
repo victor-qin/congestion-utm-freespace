@@ -658,6 +658,7 @@ def _worker_main(
     conn: Connection, worker: int, params: ColGenParams,
     native_artifact: tuple[str, str] | None = None,
     warm_ep_dp: bool = False,
+    warm_hub: bool = True,
 ) -> None:
     """Keep owned graphs alive and stream each flight result to the parent.
 
@@ -668,6 +669,7 @@ def _worker_main(
     - params (ColGenParams): immutable objective and search controls.
     - native_artifact (tuple | None): parent-prepared compiled loop; workers never build it.
     - warm_ep_dp (bool): pre-load Endpoint DP Numba cache during worker startup.
+    - warm_hub (bool): pre-load reverse-Dijkstra Numba cache during worker startup.
 
     Return
     --------
@@ -682,6 +684,9 @@ def _worker_main(
         if native_artifact is not None:
             from ..zeta.native import install_compiled_loop
             install_compiled_loop(native_artifact)
+        if warm_hub:
+            from ..zeta.hub_distance import warm_hub_distance
+            warm_hub_distance()
         if warm_ep_dp:
             from ..zeta.endpoint_dp import warm_endpoint_dp
             warm_endpoint_dp()
@@ -943,16 +948,30 @@ class ZetaPricingPool:
                     native_artifact = prepare_compiled_loop(deadline)
                 except TimeoutError as error:
                     raise _PoolFailure("deadline", str(error)) from error
+            warm_hub = any(
+                getattr(definition[3], "hub_distance", False)
+                for definition in self._definitions.values()
+            )
+            if warm_hub:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    raise _PoolFailure("deadline", "deadline expired during worker startup")
+                from ..zeta.hub_distance import warm_hub_distance
+                warm_hub_distance()
             warm_ep_dp = any(
                 getattr(definition[3], "endpoint_dp_check", False)
                 for definition in self._definitions.values()
             )
+            if warm_ep_dp:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    raise _PoolFailure("deadline", "deadline expired during worker startup")
+                from ..zeta.endpoint_dp import warm_endpoint_dp
+                warm_endpoint_dp()
             for worker in range(self._n_workers):
                 if deadline is not None and time.perf_counter() >= deadline:
                     raise _PoolFailure("deadline", "deadline expired during worker startup")
                 parent_conn, child_conn = ctx.Pipe()
                 worker_args: tuple[Any, ...] = (
-                    child_conn, worker, self._params, native_artifact, warm_ep_dp
+                    child_conn, worker, self._params, native_artifact, warm_ep_dp, warm_hub
                 )
                 proc = ctx.Process(
                     target=_worker_main, args=worker_args,

@@ -1198,33 +1198,59 @@ class RestrictedMaster:
 
         if column.flight_id not in self.flight_ids:
             raise KeyError(f"column belongs to unknown flight {column.flight_id}")
-        normalized_claims = frozenset(
-            row if isinstance(row, RowKey) else RowKey(row) for row in column.claims
+        claims = column.claims
+        term_caps = (
+            self.row_index._terminal_capacities
+            if (type(self.row_index) is RowIndex and "cap" not in self.row_index.__dict__)
+            else None
         )
-        # The COO/CSC builders sum duplicate entries.  Canonical set ownership
-        # and this assertion prevent an accidental coefficient two.
-        coefficients = Counter(normalized_claims)
-        if any(value not in {0, 1} for value in coefficients.values()):
-            raise AssertionError("column coefficients must be in {0, 1}")
+        capacities: set[int] = set()
+        normalized_claims: frozenset[RowKey] | None = None
+        if type(claims) is frozenset and term_caps is not None:
+            has_cell_cap = False
+            for row in claims:
+                if type(row) is not RowKey:
+                    break
+                if row[0] == "cell":
+                    has_cell_cap = True
+                else:
+                    cap = term_caps.get(row[1])
+                    if cap is None:
+                        cap = self.row_index.cap(row)
+                    capacities.add(cap)
+            else:
+                normalized_claims = claims
+                if has_cell_cap:
+                    capacities.add(1)
+        if normalized_claims is None:
+            normalized_claims = frozenset(
+                row if isinstance(row, RowKey) else RowKey(row) for row in claims
+            )
+            capacities = {self.row_index.cap(row) for row in normalized_claims}
         # Validate terminal metadata before committing any variable.
-        capacities = {self.row_index.cap(row) for row in normalized_claims}
         try:
             delay_s = float(column.delay_s)
         except (TypeError, ValueError) as exc:
             raise TypeError("column delay must be a real number") from exc
         if not math.isfinite(delay_s) or delay_s < 0.0:
             raise ValueError("column delay must be finite and non-negative")
-        column = replace(column, delay_s=delay_s, claims=normalized_claims)
+        if (
+            type(column.delay_s) is not float
+            or column.delay_s != delay_s
+            or normalized_claims is not column.claims
+        ):
+            column = replace(column, delay_s=delay_s, claims=normalized_claims)
         existing = self._column_indices.get(column)
         if existing is not None:
             return existing
         objective = float(self.params.M - delay_s)
         if not math.isfinite(objective):
             raise ValueError("column objective must be finite")
-        materialized_claims = tuple(
-            sorted(
-                (row for row in normalized_claims if row in self._materialized), key=_row_sort_key
-            )
+        materialized = self._materialized
+        materialized_claims = (
+            tuple(sorted((row for row in normalized_claims if row in materialized), key=_row_sort_key))
+            if materialized
+            else ()
         )
         index = len(self._columns)
         self._backend.add_column(objective, column.flight_id, materialized_claims)
@@ -1242,35 +1268,47 @@ class RestrictedMaster:
         # `get`/`is None` rather than `setdefault([])`: the default is evaluated eagerly on
         # every call, and ~77% of these are hits on an existing row, so `setdefault` would
         # allocate and discard millions of empty lists.
+        columns_by_row = self._columns_by_row
+        bindable = self._bindable
+        fixed_loads = self.fixed_loads
+        has_fixed = bool(fixed_loads)
+        row_first_flight = self._row_first_flight
+        row_flight_sets = self._row_flight_sets
+        fid = column.flight_id
         for row in normalized_claims:
-            bucket = self._columns_by_row.get(row)
+            bucket = columns_by_row.get(row)
             if bucket is None:
-                self._columns_by_row[row] = [index]
+                columns_by_row[row] = [index]
             else:
                 bucket.append(index)
             # Bindability, maintained here for the same reason `_columns_by_row` is: this is
             # the one place a column is committed, and the checks above have already run.
-            if row in self._bindable:
+            if row in bindable:
                 continue
-            headroom = self.row_index.cap(row) - self.fixed_loads.get(row, 0)
+            row_cap = (
+                (1 if row[0] == "cell" else term_caps[row[1]])
+                if term_caps is not None
+                else self.row_index.cap(row)
+            )
+            headroom = row_cap - (fixed_loads.get(row, 0) if has_fixed else 0)
             if headroom <= 0:
-                self._bindable.add(row)
+                bindable.add(row)
             elif headroom == 1:
-                first = self._row_first_flight.get(row)
+                first = row_first_flight.get(row)
                 if first is None:
-                    self._row_first_flight[row] = column.flight_id
-                elif first != column.flight_id:
-                    self._bindable.add(row)
-                    del self._row_first_flight[row]
+                    row_first_flight[row] = fid
+                elif first != fid:
+                    bindable.add(row)
+                    del row_first_flight[row]
             else:
-                seen = self._row_flight_sets.get(row)
+                seen = row_flight_sets.get(row)
                 if seen is None:
-                    self._row_flight_sets[row] = {column.flight_id}
+                    row_flight_sets[row] = {fid}
                 else:
-                    seen.add(column.flight_id)
+                    seen.add(fid)
                     if len(seen) > headroom:
-                        self._bindable.add(row)
-                        del self._row_flight_sets[row]
+                        bindable.add(row)
+                        del row_flight_sets[row]
         self._column_indices[column] = index
         self._columns_by_flight.setdefault(column.flight_id, []).append(index)
         self._objectives.append(objective)

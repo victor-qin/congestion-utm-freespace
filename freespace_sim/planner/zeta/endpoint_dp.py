@@ -157,7 +157,10 @@ class _EndpointDPStatic:
     - headings (np.ndarray): incoming turn-class index produced per direction.
     - targets (np.ndarray): target DP node index per (node, dir), or -1.
     - durations (np.ndarray): integer 1s step ticks per (node, dir).
-    - edge_metres (tuple[tuple[int, int, Fraction], ...]): exact subpart sum length per (node, dir).
+    - unique_metres (tuple[Fraction, ...]): deduplicated exact edge lengths across corridor directions.
+    - edge_sources (np.ndarray): int32 source node indices per active corridor edge.
+    - edge_js (np.ndarray): int32 offset direction indices per active corridor edge.
+    - edge_metre_ids (np.ndarray): int32 indices into ``unique_metres`` per active corridor edge.
     - reverse (dict[int, list[tuple[int, int, object]]]): incoming edges keyed by destination node.
     - min_ticks_to_goal (np.ndarray): reverse-Dijkstra minimum ticks to any destination node.
     - distance_guard (float): whole-route geometric arithmetic guard from distance_error.
@@ -183,7 +186,10 @@ class _EndpointDPStatic:
     headings: np.ndarray
     targets: np.ndarray
     durations: np.ndarray
-    edge_metres: tuple[tuple[int, int, Fraction], ...]
+    unique_metres: tuple[Fraction, ...]
+    edge_sources: np.ndarray
+    edge_js: np.ndarray
+    edge_metre_ids: np.ndarray
     reverse: dict[int, list[tuple[int, int, object]]]
     min_ticks_to_goal: np.ndarray
     distance_guard: float
@@ -293,35 +299,18 @@ def _cached_static_dp(graph: ZetaGraph) -> _EndpointDPStatic | None:
     return None
 
 
-def _get_static_dp(graph: ZetaGraph, deadline: float | None) -> _EndpointDPStatic:
+def _validate_static_dp_header(graph: ZetaGraph) -> None:
     """
-    Validate graph eligibility and reuse price-independent DP topology across LP rounds.
+    Validate graph-level Endpoint DP eligibility checks prior to building corridor topology.
 
     Parameters
     ------------
-    - graph (ZetaGraph): flight graph and exact reservation/timing authority.
-    - deadline (float | None): monotonic cutoff shared with pricing.
+    - graph (ZetaGraph): flight graph owning endpoints, options, and turn classes.
 
     Return
     --------
-    - output (_EndpointDPStatic): validated static DP topology, edge durations/lengths, and caches.
+    - output (None): raises ``_DeclineEndpointDP`` if any static prerequisite fails.
     """
-    cached = _cached_static_dp(graph)
-    if cached is not None:
-        return cached
-    key = _dp_options_key(graph)
-    try:
-        return _build_static_dp(graph, key, deadline)
-    except _DeclineEndpointDP as exc:
-        graph._endpoint_dp_static = (key, str(exc))  # type: ignore[attr-defined]
-        raise
-
-
-def _build_static_dp(
-    graph: ZetaGraph, key: tuple[object, ...], deadline: float | None,
-) -> _EndpointDPStatic:
-    """Build and cache validated price-independent Endpoint DP topology for ``graph``."""
-
     fg, cfg, options = graph.fg, graph.cfg, graph.options
     _require(
         graph.endpoint_validator is None and graph.turns is not None,
@@ -369,6 +358,46 @@ def _build_static_dp(
         "fold_not_retained",
     )
 
+
+def _get_static_dp(
+    graph: ZetaGraph, deadline: float | None, *, header_validated: bool = False,
+) -> _EndpointDPStatic:
+    """
+    Validate graph eligibility and reuse price-independent DP topology across LP rounds.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): flight graph and exact reservation/timing authority.
+    - deadline (float | None): monotonic cutoff shared with pricing.
+    - header_validated (bool): True when caller already ran ``_validate_static_dp_header``.
+
+    Return
+    --------
+    - output (_EndpointDPStatic): validated static DP topology, edge durations/lengths, and caches.
+    """
+    cached = _cached_static_dp(graph)
+    if cached is not None:
+        return cached
+    key = _dp_options_key(graph)
+    try:
+        return _build_static_dp(graph, key, deadline, header_validated=header_validated)
+    except _DeclineEndpointDP as exc:
+        graph._endpoint_dp_static = (key, str(exc))  # type: ignore[attr-defined]
+        raise
+
+
+def _build_static_dp(
+    graph: ZetaGraph,
+    key: tuple[object, ...],
+    deadline: float | None,
+    *,
+    header_validated: bool = False,
+) -> _EndpointDPStatic:
+    """Build and cache validated price-independent Endpoint DP topology for ``graph``."""
+    fg, cfg, options = graph.fg, graph.cfg, graph.options
+    if not header_validated:
+        _validate_static_dp_header(graph)
+
     static = geometry(graph, None, deadline)
     if static is None:
         raise TimeoutError("Endpoint DP topology preparation exceeded the pricing deadline")
@@ -378,13 +407,6 @@ def _build_static_dp(
     assert dist_err_info is not None
     distance_guard, edge_limit, _ = dist_err_info
     _require(edge_limit < 256, "edge_limit_exceeded")
-
-    min_subpart = min(
-        (length for group in outgoing for edge in group for length in edge.lengths),
-        default=0.0,
-    )
-    _require(math.isfinite(min_subpart) and min_subpart > 0.0, "empty_corridor_edges")
-    subpart_limit = max(2 * edge_limit, math.ceil((graph.max_length + 1e-7) / min_subpart))
 
     offsets = {offset: k for k, offset in enumerate(graph._offsets)}
     cell_ids = {cell: k for k, cell in enumerate(cells)}
@@ -404,43 +426,105 @@ def _build_static_dp(
     targets = np.full((len(cells), len(offsets)), -1, dtype=np.int32)
     durations = np.zeros_like(targets)
     reverse: defaultdict[int, list[tuple[int, int, object]]] = defaultdict(list)
-    edge_metres: list[tuple[int, int, Fraction]] = []
+    # Deduplicate duration/length Fraction checks over the <= 30 unique lattice vectors instead
+    # of repeating Fraction construction and scalar norms across ~90k–170k edges.
+    step_ticks_by_durs: dict[tuple[float, ...], int] = {}
+    metre_id_by_lengths: dict[tuple[float, ...], int] = {}
+    unique_metres: list[Fraction] = []
+    ratio_by_pair: dict[tuple[int, int], Fraction] = {}
+    edge_sources_list: list[int] = []
+    edge_js_list: list[int] = []
+    edge_metre_id_list: list[int] = []
+    edges_by_subcount: dict[int, tuple[list[int], list[int], list[tuple[float, ...]]]] = {}
     ratio_max = Fraction(0)
+    min_subpart = math.inf
+    saw_edge = False
     for source, edges in enumerate(outgoing):
         _check_deadline(deadline)
         x, y = cells[source]
         for edge in edges:
+            saw_edge = True
             end = edge.target
             offset = (cells[end][0] - x, cells[end][1] - y)
             j = offsets[offset]
-            _require(len(edge.durations) >= 1, "unexpected_edge_subparts")
-            nominal = math.fsum(edge.durations)
-            step_ticks = round(nominal)
-            _require(
-                step_ticks >= 1 and abs(nominal - step_ticks) < 0.5 - 1e-3,
-                "non_integer_edge_ticks",
-            )
-            _require(nominal / (1.0 + options.speed_fraction) < step_ticks - 1e-3, "speed_upper_margin")
-            _require(nominal / (1.0 - options.speed_fraction) > step_ticks + 1e-3, "speed_lower_margin")
-            start_pt, end_pt = graph.point(cells[source]), graph.point(cells[end])
-            dx, dy = end_pt[0] - start_pt[0], end_pt[1] - start_pt[1]
-            count = len(edge.lengths)
-            canonical_points = np.asarray([
-                (start_pt[0] + (part / count) * dx, start_pt[1] + (part / count) * dy)
-                for part in range(count + 1)
-            ])
-            _require(
-                tuple(canonical_points[0]) == start_pt[:2] and tuple(canonical_points[-1]) == end_pt[:2],
-                "noncanonical_edge_endpoints",
-            )
-            canonical_parts = np.linalg.norm(np.diff(canonical_points, axis=0), axis=1)
-            _require(tuple(canonical_parts) == edge.lengths, "noncanonical_edge_lengths")
-            metres = sum(map(Fraction, edge.lengths))
-            ratio_max = max(ratio_max, step_ticks / metres)
+            durs = edge.durations
+            step_ticks = step_ticks_by_durs.get(durs)
+            if step_ticks is None:
+                _require(len(durs) >= 1, "unexpected_edge_subparts")
+                nominal = math.fsum(durs)
+                step_ticks = round(nominal)
+                _require(
+                    step_ticks >= 1 and abs(nominal - step_ticks) < 0.5 - 1e-3,
+                    "non_integer_edge_ticks",
+                )
+                _require(
+                    nominal / (1.0 + options.speed_fraction) < step_ticks - 1e-3,
+                    "speed_upper_margin",
+                )
+                _require(
+                    nominal / (1.0 - options.speed_fraction) > step_ticks + 1e-3,
+                    "speed_lower_margin",
+                )
+                step_ticks_by_durs[durs] = step_ticks
+            lens = edge.lengths
+            count = len(lens)
+            m_id = metre_id_by_lengths.get(lens)
+            if m_id is None:
+                _require(count >= 1, "unexpected_edge_subparts")
+                for l_val in lens:
+                    if l_val < min_subpart:
+                        min_subpart = l_val
+                metres = sum(map(Fraction, lens))
+                _require(metres > 0, "empty_corridor_edges")
+                m_id = len(unique_metres)
+                unique_metres.append(metres)
+                metre_id_by_lengths[lens] = m_id
+            pair_key = (step_ticks, m_id)
+            ratio = ratio_by_pair.get(pair_key)
+            if ratio is None:
+                ratio = step_ticks / unique_metres[m_id]
+                ratio_by_pair[pair_key] = ratio
+            if ratio > ratio_max:
+                ratio_max = ratio
             targets[source, j] = end
             durations[source, j] = step_ticks
-            edge_metres.append((source, j, metres))
+            edge_sources_list.append(source)
+            edge_js_list.append(j)
+            edge_metre_id_list.append(m_id)
             reverse[end].append((source, j, edge))
+            bucket = edges_by_subcount.get(count)
+            if bucket is None:
+                bucket = ([], [], [])
+                edges_by_subcount[count] = bucket
+            bucket[0].append(source)
+            bucket[1].append(end)
+            bucket[2].append(lens)
+
+    if not saw_edge:
+        min_subpart = 0.0
+    _require(math.isfinite(min_subpart) and min_subpart > 0.0, "empty_corridor_edges")
+    subpart_limit = max(2 * edge_limit, math.ceil((graph.max_length + 1e-7) / min_subpart))
+    if edges_by_subcount:
+        cell_xy = np.asarray([graph.point(c)[:2] for c in cells], dtype=np.float64)
+        for count, (src_list, dst_list, len_list) in edges_by_subcount.items():
+            _check_deadline(deadline)
+            src_arr = np.asarray(src_list, dtype=np.int32)
+            dst_arr = np.asarray(dst_list, dtype=np.int32)
+            starts = cell_xy[src_arr]
+            ends = cell_xy[dst_arr]
+            deltas = ends - starts
+            fracs = (np.arange(count + 1, dtype=np.float64) / float(count))[None, :, None]
+            canonical_pts = starts[:, None, :] + fracs * deltas[:, None, :]
+            _require(
+                bool(
+                    np.array_equal(canonical_pts[:, 0, :], starts)
+                    and np.array_equal(canonical_pts[:, -1, :], ends)
+                ),
+                "noncanonical_edge_endpoints",
+            )
+            canonical_parts = np.linalg.norm(np.diff(canonical_pts, axis=1), axis=2)
+            expected_lens = np.asarray(len_list, dtype=np.float64)
+            _require(bool(np.array_equal(canonical_parts, expected_lens)), "noncanonical_edge_lengths")
 
     _require(ratio_max > 0, "empty_corridor_edges")
     _require(distance_guard > 2 * edge_limit * math.ulp(graph.max_length + 1e-7), "insufficient_distance_guard")
@@ -505,24 +589,23 @@ def _build_static_dp(
             )
             d_dist = float(np.linalg.norm(np.asarray([folded_d[2][:2] - goal_pt[:2]]), axis=1)[0])
         dest_fold_frac_list.append(Fraction(d_dist))
-    for _oi, start, _ in graph.origins:
-        start_pt = np.asarray(graph.point(start))
-        for _di, goal_cell, _ in dest_entries:
-            goal_pt = np.asarray(graph.point(goal_cell))
-            folded_both = fold_corners_to_columns(
-                [start_pt, goal_pt], fg.request.origin, fg.request.dest,
-                fg.origin_terminal, fg.dest_terminal, cfg,
-            )
-            expected_len = 2 + (1 if fg.origin_terminal is not None else 0) + (
-                1 if fg.dest_terminal is not None else 0
-            )
-            s_idx = 1 if fg.origin_terminal is not None else 0
-            _require(
-                len(folded_both) == expected_len
-                and np.array_equal(folded_both[s_idx], start_pt)
-                and np.array_equal(folded_both[s_idx + 1], goal_pt),
-                "unexpected_endpoint_fold",
-            )
+    if fg.origin_terminal is not None and fg.dest_terminal is not None:
+        for _oi, start, _ in graph.origins:
+            start_pt = np.asarray(graph.point(start))
+            for _di, goal_cell, _ in dest_entries:
+                goal_pt = np.asarray(graph.point(goal_cell))
+                folded_both = fold_corners_to_columns(
+                    [start_pt, goal_pt], fg.request.origin, fg.request.dest,
+                    fg.origin_terminal, fg.dest_terminal, cfg,
+                )
+                expected_len = 4
+                s_idx = 1
+                _require(
+                    len(folded_both) == expected_len
+                    and np.array_equal(folded_both[s_idx], start_pt)
+                    and np.array_equal(folded_both[s_idx + 1], goal_pt),
+                    "unexpected_endpoint_fold",
+                )
 
     origin_endpoint = _endpoint_spec(graph, origin=True)
     sink_endpoint = _endpoint_spec(graph, origin=False)
@@ -537,7 +620,10 @@ def _build_static_dp(
         headings=headings,
         targets=targets,
         durations=durations,
-        edge_metres=tuple(edge_metres),
+        unique_metres=tuple(unique_metres),
+        edge_sources=np.asarray(edge_sources_list, dtype=np.int32),
+        edge_js=np.asarray(edge_js_list, dtype=np.int32),
+        edge_metre_ids=np.asarray(edge_metre_id_list, dtype=np.int32),
         reverse=dict(reverse),
         min_ticks_to_goal=min_ticks_to_goal,
         distance_guard=distance_guard,
@@ -915,6 +1001,43 @@ def _certificates_with_handoff(
         "invalid_suffix_depths",
     )
 
+    # Any departure past last_departure incurs a ground-delay cost exceeding margin on its own.
+    ground_step_cost = 4.0 * float(model.ground_weight)
+    last_departure = min(
+        fg.latest_departure_step,
+        fg.base_step + math.floor((margin + 1.0) / ground_step_cost),
+    )
+    while (
+        last_departure < fg.latest_departure_step
+        and ground_step_cost * (last_departure + 1 - fg.base_step) <= margin
+    ):
+        last_departure += 1
+    late_floor = (
+        math.nextafter(ground_step_cost * (last_departure + 1 - fg.base_step), -math.inf)
+        if last_departure < fg.latest_departure_step
+        else math.inf
+    )
+
+    if max_table_states is not None and graph._cells is not None:
+        cached_entry = getattr(graph, "_endpoint_dp_static", None)
+        if not (
+            isinstance(cached_entry, tuple)
+            and len(cached_entry) == 2
+            and cached_entry[0] == _dp_options_key(graph)
+            and isinstance(cached_entry[1], _EndpointDPStatic)
+        ):
+            _validate_static_dp_header(graph)
+            assert graph.turns is not None
+            min_orig_steps = min(steps for _, _, steps in graph.origins)
+            max_orig_steps = max(steps for _, _, steps in graph.origins)
+            min_root_span = (last_departure - fg.base_step + max_orig_steps - min_orig_steps) * 4
+            min_cruise_ticks = math.ceil(
+                (graph.max_length + 1e-7) / ((1.0 + options.speed_fraction) * cfg.nominal_speed_mps)
+            )
+            min_ticks_est = min_root_span + min_cruise_ticks + 1
+            if min_ticks_est * len(graph._cells) * (len(graph.turns.allowed) - 1) > max_table_states:
+                _require(False, "table_states_exceeded")
+
     dp_static = _get_static_dp(graph, deadline)
 
     contribution = Fraction(model.air_weight) / Fraction(cfg.nominal_speed_mps)
@@ -938,23 +1061,6 @@ def _certificates_with_handoff(
             priced_by_term[row[1]][row[2]] = row
         else:
             _require(False, "unsupported_row_kind")
-
-    # Any departure past last_departure incurs a ground-delay cost exceeding margin on its own.
-    ground_step_cost = 4.0 * float(model.ground_weight)
-    last_departure = min(
-        fg.latest_departure_step,
-        fg.base_step + math.floor((margin + 1.0) / ground_step_cost),
-    )
-    while (
-        last_departure < fg.latest_departure_step
-        and ground_step_cost * (last_departure + 1 - fg.base_step) <= margin
-    ):
-        last_departure += 1
-    late_floor = (
-        math.nextafter(ground_step_cost * (last_departure + 1 - fg.base_step), -math.inf)
-        if last_departure < fg.latest_departure_step
-        else math.inf
-    )
 
     base_tick = dp_static.base_tick
     last_root = (last_departure + fg.takeoff_steps[0] + max(steps for _, _, steps in graph.origins)) * 4
@@ -993,8 +1099,13 @@ def _certificates_with_handoff(
     costs = dp_static.costs_by_contrib.get(contribution)
     if costs is None:
         costs = np.zeros(targets.shape, dtype=np.int64)
-        for source, j, metres in dp_static.edge_metres:
-            costs[source, j] = int(contribution * metres // scale)
+        if dp_static.edge_sources.size:
+            unit_vals = np.fromiter(
+                (int(contribution * m // scale) for m in dp_static.unique_metres),
+                dtype=np.int64,
+                count=len(dp_static.unique_metres),
+            )
+            costs[dp_static.edge_sources, dp_static.edge_js] = unit_vals[dp_static.edge_metre_ids]
         dp_static.costs_by_contrib[contribution] = costs
 
     budget = Fraction(graph.max_length + 1e-7) + Fraction(distance_guard)

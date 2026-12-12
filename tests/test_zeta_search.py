@@ -3857,3 +3857,133 @@ def test_endpoint_dp_p2_static_cache_and_active_propagate_bit_exact(
     with pytest.raises(TimeoutError):
         ep_mod._get_static_dp(timed_out_graph, time.perf_counter() - 1.0)
     assert getattr(timed_out_graph, "_endpoint_dp_static", None) is None
+
+
+@pytest.mark.parametrize(
+    "connection_mode,connection_radius_m,forward_cruise",
+    [
+        ("hex12", 480.0, False),
+        ("hex12", 480.0, True),
+        ("hex12_long", 320.0, True),
+        ("primitive", 435.0, True),
+        ("primitive", 525.0, True),
+    ],
+    ids=["hex12", "forward12", "forward_long", "prim433", "prim520"],
+)
+def test_stage3_compiled_reverse_dijkstra_and_wall_fast_parts_bit_exact(
+    connection_mode: str, connection_radius_m: float, forward_cruise: bool,
+) -> None:
+    """Compiled Numba reverse_distances, flat_aabb wall checks, and parent-chain A* match reference."""
+    import heapq
+    import math
+    from freespace_sim.planner.zeta.hub_distance import reverse_distances
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(20_000.0, 20_000.0),
+        terminal_airspace_always_active=True,
+        max_ground_delay_s=8.0,
+        max_detour_factor=2.5,
+    )
+
+    def pt(cell: tuple[int, int]):
+        """Map axial cell into the center of the test region."""
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x + 6_000.0, y + 6_000.0, cfg.ground_level_m)
+
+    dest_hub = Terminal("s3_dest_hub", capacity=20, radius=180.0)
+    foreign_hub = Terminal("s3_blocker", capacity=10, radius=180.0)
+    req = FlightRequest(401, pt((16, 1)), pt((0, 0)), 100.0, 100.0, origin_terminal=None, dest_terminal=dest_hub)
+    blocker_pt = pt((8, 0))
+    terms = [(req.dest, dest_hub), (blocker_pt, foreign_hub)]
+    params = ColGenParams(solver="highs", turn_below_90=True, max_air_overrun_hops=6)
+    fg = build_flight_graph(req, cfg, terms, params)
+    # Remove one isolated cell's bridge so an unreachable pocket exists inside corridor_cells.
+    corridor = set(fg.corridor_cells)
+    corridor.add((10_000, 0))
+    fg_pocket = replace(fg, corridor_cells=frozenset(corridor))
+    row_index = network_mod.RowIndex()
+    row_index.register_terminal(dest_hub)
+    row_index.register_terminal(foreign_hub)
+
+    opts_cached = ZetaOptions(
+        connection_mode=connection_mode,
+        connection_radius_m=connection_radius_m,
+        forward_cruise=forward_cruise,
+        turn_below_90=True,
+        hub_distance=True,
+        leg_cache=True,
+        persistent_timing_cache=True,
+    )
+    opts_uncached = replace(opts_cached, leg_cache=False, persistent_timing_cache=False)
+    g_cached = ZetaGraph(fg_pocket, cfg, row_index, opts_cached)
+    g_uncached = ZetaGraph(fg_pocket, cfg, row_index, opts_uncached)
+
+    # Verify compiled reverse_distances matches pure-Python reference (including >1M span fallback).
+    num, den = g_cached.pitch.as_integer_ratio()
+    sq = (num * 1_000_000) ** 2
+    step_offsets = [(q, r, math.isqrt((q * q + q * r + r * r) * sq) // den) for q, r in g_cached._offsets]
+    for _di, goal in g_cached.destinations[:4]:
+        got = reverse_distances(g_cached, goal, None)
+        assert got is not None
+        assert (10_000, 0) not in got
+        ref = {goal: 0}
+        pq = [(0, goal)]
+        while pq:
+            d, c = heapq.heappop(pq)
+            if d != ref[c]:
+                continue
+            for dq, dr, st in step_offsets:
+                prev_c = (c[0] - dq, c[1] - dr)
+                if prev_c in g_cached.cells:
+                    cand = d + st
+                    if cand < ref.get(prev_c, math.inf):
+                        ref[prev_c] = cand
+                        heapq.heappush(pq, (cand, prev_c))
+        assert got == ref
+
+    # Verify wall-filtered parts and parent-chain seed_routes match leg_cache=False bit-for-bit.
+    model = cost_model(cfg, params)
+    seeds_cached = g_cached.seed_routes(model)
+    seeds_uncached = g_uncached.seed_routes(model)
+    assert seeds_cached and seeds_cached == seeds_uncached
+    for cell in list(g_cached.neighbors(g_cached.origins[0][1]))[:6]:
+        assert g_cached.parts(g_cached.origins[0][1], cell, True, False) == g_uncached.parts(
+            g_uncached.origins[0][1], cell, True, False
+        )
+
+
+def test_stage3_master_add_column_fast_path_preserves_validation_and_bindability() -> None:
+    """Fast-path RowKey claim registration matches normalized lists, error guards, and materialized rows."""
+    from freespace_sim.planner.colgen.master import RestrictedMaster
+
+    params = ColGenParams(solver="highs", M=10_000.0)
+    row_index = network_mod.RowIndex()
+    hub = Terminal("m_hub#0", capacity=2, radius=180.0)
+    row_index.register_terminal(hub)
+
+    master_fast = RestrictedMaster((1, 2), row_index, params)
+    master_slow = RestrictedMaster((1, 2), row_index, params)
+    c1 = RowKey.cell(0, 0, 0, 5)
+    t1 = RowKey.term("m_hub#0", 5)
+
+    idx_f1 = master_fast.add_column(Column(1, 0, 0, 0, None, ((0, 0), (1, 0)), 1.5, frozenset({c1, t1})))
+    idx_s1 = master_slow.add_column(Column(1, 0, 0, 0, None, ((0, 0), (1, 0)), 1.5, [tuple(c1), tuple(t1)]))
+    assert idx_f1 == idx_s1 == 0
+    # Idempotency on duplicate frozenset column and numeric delay conversion.
+    assert master_fast.add_column(Column(1, 0, 0, 0, None, ((0, 0), (1, 0)), 1.5, frozenset({c1, t1}))) == 0
+
+    master_fast.materialize_rows([c1, t1])
+    master_slow.materialize_rows([c1, t1])
+    idx_f2 = master_fast.add_column(Column(2, 0, 0, 0, None, ((0, 0), (1, 0)), 2, frozenset({c1, t1})))
+    idx_s2 = master_slow.add_column(Column(2, 0, 0, 0, None, ((0, 0), (1, 0)), 2, [tuple(c1), tuple(t1)]))
+    assert idx_f2 == idx_s2 == 1
+    assert master_fast.bindable_rows == master_slow.bindable_rows == frozenset({c1})
+    assert master_fast._claim_capacities == master_slow._claim_capacities == {1, 2}
+
+    # Unknown terminal still raises KeyError even via frozenset[RowKey] fast path.
+    bad_term = RowKey.term("missing_hub", 1)
+    with pytest.raises(KeyError, match="missing_hub"):
+        master_fast.add_column(Column(1, 1, 0, 0, None, ((0, 0), (1, 0)), 0.0, frozenset({bad_term})))

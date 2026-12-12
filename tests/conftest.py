@@ -63,7 +63,7 @@ def _warm_zeta_numba_kernels() -> None:
     )
     from freespace_sim.planner.colgen.params import ColGenParams
     from freespace_sim.planner.colgen.zeta import ZetaGraph, ZetaOptions, price_zeta
-    from freespace_sim.planner.zeta import arrival_bound, bound, endpoint_dp
+    from freespace_sim.planner.zeta import arrival_bound, bound, endpoint_dp, hub_distance
     from freespace_sim.types import FlightRequest, vec
 
     cfg = SimConfig(
@@ -114,6 +114,7 @@ def _warm_zeta_numba_kernels() -> None:
         0.0,
     )
     endpoint_dp.warm_endpoint_dp()
+    hub_distance.warm_hub_distance()
 
 
 def _prewarm_compiled_caches() -> None:

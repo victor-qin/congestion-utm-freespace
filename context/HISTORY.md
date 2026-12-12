@@ -2,6 +2,14 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
+- 2026-12-12T20:16Z [CODE/TOOL] `@njit(cache=True)` kernels invoked inside `ZetaPricingPool`
+  workers (`endpoint_dp.warm_endpoint_dp`, `hub_distance.warm_hub_distance`) must be compiled once
+  in the parent `ZetaPricingPool.start` (and `tests/conftest.py:_warm_zeta_numba_kernels`) before
+  spawning workers. Otherwise fresh checkouts or SuperCloud snapshots spawn 44 processes that
+  concurrently LLVM-compile and race on `__pycache__/*.nbc` inside the solve clock. Files:
+  `freespace_sim/planner/colgen/zeta_pool.py`,
+  `freespace_sim/planner/zeta/{endpoint_dp,hub_distance}.py`, `tests/conftest.py`.
+
 - 2026-12-12T16:35Z [CODE/TOOL] Extending Endpoint DP and `SuffixTableBound` to multi-destination
   inbound terminal hubs (`dest_terminal is not None`) requires three invariants or bounds silently
   corrupt and legal hub arrivals are dropped: (1) apply arrival-role `is_last=True` edge geometry

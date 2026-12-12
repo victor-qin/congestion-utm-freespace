@@ -52,7 +52,9 @@ class ZetaOptions:
     Attributes
     ------------
     - connection_mode (str): ``full`` radius graph, ``hex12`` nearest twelve links,
-      or ``hex12_long`` with twelve additional links of length sqrt(7) pitches.
+      ``hex12_long`` with twelve additional links of length sqrt(7) pitches, or
+      ``primitive`` retaining only coprime axial offsets ``gcd(|q|, |r|) == 1`` within
+      ``connection_radius_m`` (unique angles without collinear multiples).
     - connection_radius_m (float): Euclidean limit applied to every connection mode.
     - seed_validation_radius_m (float | None): optional full-graph radius used only
       to validate explicitly supplied initial columns; does not widen search or its certificate.
@@ -153,8 +155,8 @@ class ZetaOptions:
             or self.seed_validation_radius_m < self.connection_radius_m
         ):
             raise ValueError("seed_validation_radius_m must be finite and at least connection_radius_m")
-        if self.connection_mode not in ("full", "hex12", "hex12_long"):
-            raise ValueError("connection_mode must be 'full', 'hex12' or 'hex12_long'")
+        if self.connection_mode not in ("full", "hex12", "hex12_long", "primitive"):
+            raise ValueError("connection_mode must be 'full', 'hex12', 'hex12_long' or 'primitive'")
         for name in ("max_expansions", "max_labels"):
             value = getattr(self, name)
             if value is not None and operator.index(value) <= 0:
@@ -413,19 +415,23 @@ class ZetaGraph:
         self._hub_distance_tables: dict[Cell, dict[Cell, int]] = {}
         self._seeds: tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...] | None = None
         self._canonical: dict[tuple[object, ...], Route | None] = {}
+        self._endpoint_dp_static: object | None = None
         from .route_cache import RouteCoverageCache
         self.route_coverage = RouteCoverageCache()
         radius = hg.circumradius(cfg)
         extent = math.ceil(2 * options.connection_radius_m / self.pitch) + 1
         allowed_norms = ({1, 3} if options.connection_mode == "hex12"
                          else {1, 3, 7} if options.connection_mode == "hex12_long" else None)
+        primitive_only = options.connection_mode == "primitive"
         dx = float(fg.request.dest[0] - fg.request.origin[0])
         dy = float(fg.request.dest[1] - fg.request.origin[1])
         magnitude = math.hypot(dx, dy)
         forward = (dx / magnitude, dy / magnitude) if magnitude else (0.0, 0.0)
         self._offsets = tuple((q, r) for q in range(-extent, extent + 1)
                               for r in range(-extent, extent + 1)
-                              if (q or r) and (allowed_norms is None or q*q + q*r + r*r in allowed_norms)
+                              if (q or r)
+                              and (allowed_norms is None or q*q + q*r + r*r in allowed_norms)
+                              and (not primitive_only or math.gcd(abs(q), abs(r)) == 1)
                               and math.hypot(*hg.hex_center(q, r, radius)) <= options.connection_radius_m + 1e-8)
         if options.forward_cruise:
             self._offsets = tuple((q, r) for q, r in self._offsets

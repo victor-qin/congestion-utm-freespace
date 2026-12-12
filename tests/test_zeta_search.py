@@ -1978,8 +1978,8 @@ def test_anyangle_strong_history_guard_preserves_ruler_and_budget_boundaries(
     assert abs(distance - exit_radius(terminal, cfg)) < 1e-9
     assert HistoryGuard(terminal_graph, cost_model(cfg, params), {}).margin(None, lane_index) is None
     assert LatticeDistanceBound.build(terminal_graph, cost_model(cfg, params), {}) is None
-    for unsupported in (replace(options, connection_radius_m=480.0),
-                        replace(options, connection_mode="hex12_long")):
+    for unsupported in (replace(options, connection_radius_m=480.0, hub_distance=False),
+                        replace(options, connection_mode="hex12_long", hub_distance=False)):
         control = price_zeta(ZetaGraph(fg, cfg, row_index, unsupported), prices, 0.0, params)
         candidate = price_zeta(ZetaGraph(fg, cfg, row_index,
                                        replace(unsupported, lattice_distance_bound=True)),
@@ -2589,15 +2589,30 @@ def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
     assert first - later.remaining((0, 0), (3, 0)) == pytest.approx(0.002)
     assert live.remaining((7, 0), (3, 0)) == math.inf
 
-    for unsupported_opts in (
+    wider_cells = cells | {(12, 0)}
+    for wider_opts in (
         replace(options, connection_mode="hex12_long"),
         replace(options, connection_mode="full", connection_radius_m=480.0),
     ):
-        unsupported = ZetaGraph(
-            replace(fg, corridor_cells=cells), cfg, network_mod.RowIndex(), unsupported_opts
+        wider = ZetaGraph(
+            replace(fg, corridor_cells=wider_cells), cfg, network_mod.RowIndex(), wider_opts
         )
-        assert unsupported.prepare()
-        assert unsupported._cells == cells and not unsupported._hub_distance_tables
+        assert wider.prepare()
+        assert wider._cells == wider_cells and wider._hub_distance_tables
+        _check_forward_distances(wider, wider._hub_distance_tables)
+        wider_bound = HubDistanceBound(wider, 0.001, None)
+        assert wider_bound.remaining((12, 0), (3, 0)) == math.inf
+        if not forward and wider_opts.connection_mode == "full":
+            assert wider_bound.remaining((7, 0), (3, 0)) == pytest.approx(480.0)
+        else:
+            assert wider_bound.remaining((7, 0), (3, 0)) == math.inf
+        assert wider_bound.remaining((0, 0), (3, 0)) >= math.dist(wider.point((0, 0)), wider.point((3, 0)))
+
+    disabled = ZetaGraph(
+        replace(fg, corridor_cells=cells), cfg, network_mod.RowIndex(), replace(options, hub_distance=False),
+    )
+    assert disabled.prepare()
+    assert disabled._cells == cells and not disabled._hub_distance_tables
 
     fg_isolated, params_isolated = _graph(cfg, dest=(7, 0))
     isolated_fg = replace(fg_isolated, corridor_cells=cells)
@@ -2676,8 +2691,11 @@ def _endpoint_dp_corridor_graph(
     price_snap: bool = True,
     endpoint_dp_after: int = 6,
     table_handoff: bool = True,
+    connection_mode: str = "hex12",
+    connection_radius_m: float = 480.0,
+    forward_cruise: bool = False,
 ) -> tuple[ZetaGraph, ColGenParams]:
-    """Build an origin-hub-to-customer hex12 ZetaGraph exercising Endpoint DP and SuffixTableBound."""
+    """Build an origin-hub-to-customer ZetaGraph exercising Endpoint DP and SuffixTableBound."""
     pytest.importorskip("numba")
     pytest.importorskip("Cython")
     cfg = SimConfig(
@@ -2707,8 +2725,9 @@ def _endpoint_dp_corridor_graph(
     row_index = network_mod.RowIndex()
     row_index.register_terminal(hub)
     opts = ZetaOptions(
-        connection_mode="hex12",
-        forward_cruise=False,
+        connection_mode=connection_mode,
+        connection_radius_m=connection_radius_m,
+        forward_cruise=forward_cruise,
         traversal="best_first",
         lattice_distance_bound=True,
         hub_distance=True,
@@ -3075,6 +3094,128 @@ def test_endpoint_dp_table_handoff_reorders_queue_and_matches_worker_pool() -> N
     assert sweep.flight_records[0]["endpoint_dp_s"] == worker.endpoint_dp_s > 0.0
 
 
+@pytest.mark.parametrize(
+    "connection_mode,connection_radius_m,forward_cruise",
+    [
+        ("hex12", 480.0, True),
+        ("full", 240.0, True),
+        ("hex12_long", 320.0, True),
+        ("primitive", 435.0, True),
+        ("full", 480.0, True),
+    ],
+    ids=["forward12", "forward240", "forward_long", "prim433", "forward480"],
+)
+def test_endpoint_dp_and_hub_distance_support_forward_wider_walks(
+    connection_mode: str, connection_radius_m: float, forward_cruise: bool,
+) -> None:
+    """Endpoint DP, SuffixTableBound, and hub_distance remain sound and active on forward240/480."""
+    from freespace_sim.planner.zeta.compact import _RowTable
+    from freespace_sim.planner.zeta.endpoint_dp import build_suffix_table_bound, run_endpoint_dp_check
+    from freespace_sim.planner.zeta.model import SearchSettings
+    from freespace_sim.planner.zeta.price_floor import prepare_price_floor
+
+    graph, params = _endpoint_dp_corridor_graph(
+        dest_q=24,
+        max_ground_delay_s=16.0,
+        overrun_hops=4,
+        price_snap=False,
+        endpoint_dp_after=4,
+        connection_mode=connection_mode,
+        connection_radius_m=connection_radius_m,
+        forward_cruise=forward_cruise,
+    )
+    assert graph.prepare() and graph._hub_distance_tables
+    if connection_mode == "primitive":
+        assert all(math.gcd(abs(q), abs(r)) == 1 for q, r in graph._offsets)
+        assert {q * q + q * r + r * r for q, r in graph._offsets} <= {1, 3, 7, 13}
+    model = cost_model(graph.cfg, params)
+    seeds = graph.seed_columns(params)
+    seed0 = seeds[0]
+    base_dep = seed0.departure_step
+    departures = [
+        c for d in range(base_dep, base_dep + 5)
+        if (c := graph.canonical_column(replace(seed0, departure_step=d), model)) is not None
+    ]
+    assert len(departures) == 5
+
+    hover_last = graph.intent(departures[-1]).volumes[-1]
+    h_cell = next(r for r in sorted(graph.rows(hover_last)) if r.kind == "cell")
+    min_last_step = min(r.step for r in departures[-1].claims if r.kind == "cell" and r[1:4] == h_cell[1:4])
+    landing_duals = {
+        RowKey(("cell", h_cell[1], h_cell[2], h_cell[3], step_idx)): 50.0
+        for step_idx in range(max(0, min_last_step - 25), min_last_step)
+    }
+
+    # 1. SuffixTableBound is admissible along every prefix state of the seed column.
+    margin = departures[-1].delay_s + 5.0
+    bound = build_suffix_table_bound(graph, landing_duals, model, margin=margin)
+    assert bound is not None
+    row_table = _RowTable(landing_duals, frozenset())
+    neg, err = prepare_price_floor(landing_duals.values())
+    bound.bind(row_table.rows, landing_duals, neg, err, tol=1e-7)
+    exact_cost = departures[-1].delay_s + math.fsum(landing_duals.get(r, 0.0) for r in departures[-1].claims)
+    for st in _replay_prefix_states(graph, departures[-1], landing_duals, row_table):
+        fl = bound.floor_ids(
+            st["cell"], st["context"], st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type]
+            st["paid"], st["terminal"], st["first"], st["heading"],  # type: ignore[arg-type]
+        )
+        assert fl <= exact_cost + 1e-9
+
+    # 2. Endpoint DP settles a 1-leg improving column and matches an exact control solve.
+    outcome = run_endpoint_dp_check(
+        graph,
+        landing_duals,
+        SearchSettings(model, params.epsilon, margin, gain_stop=params.zeta_pricing_gain_stop),
+    )
+    assert outcome.declined_reason is None and outcome.route is not None
+    pi_improve = params.M - margin
+    res_dp = price_zeta(graph, landing_duals, pi_improve, params, known_columns=(departures[0],))
+    assert res_dp.reason == "improving_column" and res_dp.column is not None
+    assert res_dp.endpoint_dp_checks == 1 and res_dp.endpoint_dp_stops == 1
+    assert res_dp.reduced_cost >= 5.0 - 1e-6
+
+    # 3. 2-end escalation certifies no_improvement when both endpoints are congested.
+    two_end_duals = dict(landing_duals)
+    for s in seeds:
+        s_late = graph.canonical_column(replace(s, departure_step=base_dep + 4), model)
+        if s_late is None:
+            continue
+        for vol in graph.intent(s_late).volumes[1:3]:
+            for row in sorted(graph.rows(vol)):
+                if row.kind == "cell" and row not in landing_duals:
+                    for dt_step in range(-4, 6):
+                        two_end_duals[RowKey(("cell", row[1], row[2], row[3], max(0, row.step + dt_step)))] = 40.0
+    margin_tight = departures[-1].delay_s + 1.2
+    out_2end = run_endpoint_dp_check(
+        graph,
+        two_end_duals,
+        SearchSettings(model, params.epsilon, margin_tight, gain_stop=params.zeta_pricing_gain_stop),
+    )
+    assert out_2end.declined_reason is None and out_2end.two_end_used is True
+    assert out_2end.upper_gain <= params.epsilon
+    res_tight = price_zeta(graph, two_end_duals, params.M - margin_tight, params, known_columns=tuple(departures))
+    assert res_tight.complete and res_tight.reason == "no_improvement"
+    assert res_tight.endpoint_dp_stops == 1
+
+
+def test_min_iterations_validation_and_enforcement() -> None:
+    """ColGenParams.min_iterations validates bounds and defers lp_gap early exit until reached."""
+    with pytest.raises(ValueError, match="min_iterations"):
+        ColGenParams(min_iterations=0)
+    with pytest.raises(ValueError, match="min_iterations"):
+        ColGenParams(min_iterations=5, max_iterations=4)
+    p = ColGenParams(min_iterations=2, max_iterations=4)
+    assert p.min_iterations == 2 and p.max_iterations == 4
+
+    # Backward-compatible unpickling of older ColGenParams state lacking min_iterations.
+    from dataclasses import fields
+    legacy = ColGenParams()
+    state = [getattr(legacy, f.name) for f in fields(ColGenParams)[:-1]]
+    restored = object.__new__(ColGenParams)
+    restored.__setstate__(state)
+    assert restored.min_iterations == 1
+
+
 def test_endpoint_dp_p1_soundness_bugs(monkeypatch) -> None:
     """Guard 1-link float slack, tight max_detour_factor/downward fold rounding, and inadmissible DP floors."""
     from freespace_sim.planner.zeta import endpoint_dp as ep_mod
@@ -3355,3 +3496,365 @@ def test_endpoint_dp_p2_and_terminal_label_fixes(queued_landing_case, monkeypatc
             cap_override_graph, ov_duals, base_params.M - s0_cost, replace(base_params, zeta_pricing_gain_stop=0.0), known_columns=(s0,),
         )
         assert ov_res.reason == "search_cap" and ov_res.upper_bound == pytest.approx(5e-4, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    "connection_mode,connection_radius_m",
+    [
+        ("hex12", 480.0),
+        ("hex12_long", 320.0),
+        ("primitive", 435.0),
+        ("primitive", 525.0),
+    ],
+    ids=["forward12", "forward_long", "prim433", "prim520"],
+)
+def test_endpoint_dp_supports_inbound_customer_to_hub_across_walks(
+    connection_mode: str, connection_radius_m: float,
+) -> None:
+    """Inbound customer-to-hub multi-destination flights get exact Endpoint DP certificates and SuffixTableBound."""
+    pytest.importorskip("numba")
+    pytest.importorskip("Cython")
+    from freespace_sim.planner.zeta.compact import _RowTable
+    from freespace_sim.planner.zeta.endpoint_dp import build_suffix_table_bound, run_endpoint_dp_check
+    from freespace_sim.planner.zeta.model import SearchSettings
+    from freespace_sim.planner.zeta.price_floor import prepare_price_floor, snap_prices
+    from freespace_sim.planner.zeta.timing import edge_end_times
+    from freespace_sim.volumes import Volume4D
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(30_000.0, 30_000.0),
+        terminal_airspace_always_active=True,
+        max_ground_delay_s=16.0,
+        max_detour_factor=4.0,
+    )
+
+    def pt(cell: tuple[int, int]):
+        """Map axial hex coordinates into the test region."""
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x + 6_000.0, y + 6_000.0, cfg.ground_level_m)
+
+    hub = Terminal("inbound_dp_hub#0", capacity=40, radius=180.0)
+    # Offset customer start slightly off hex center to test nonzero customer origin fold.
+    origin_pt = pt((24, 2)) + vec(15.0, -10.0, 0.0)
+    dest_pt = pt((0, 0))
+    req = FlightRequest(202, origin_pt, dest_pt, 200.0, 200.0, origin_terminal=None, dest_terminal=hub)
+    params = ColGenParams(
+        solver="highs",
+        turn_below_90=True,
+        zeta_pricing_gain_stop=0.001,
+        max_air_overrun_hops=6,
+    )
+    fg = build_flight_graph(req, cfg, [(req.dest, hub)], params)
+    assert fg.origin_terminal is None and fg.dest_terminal is not None
+    row_index = network_mod.RowIndex()
+    row_index.register_terminal(hub)
+    opts = ZetaOptions(
+        connection_mode=connection_mode,
+        connection_radius_m=connection_radius_m,
+        forward_cruise=True,
+        traversal="best_first",
+        lattice_distance_bound=True,
+        hub_distance=True,
+        lazy_successors=True,
+        expire_history=True,
+        history_dominance=True,
+        strong_history_dominance=True,
+        history_group_skips=True,
+        merge_equivalent_histories=True,
+        merge_shorter_histories=True,
+        backend="compiled",
+        compiled_loop=True,
+        compiled_history=True,
+        route_coverage_cache=True,
+        compiled_route_coverage=True,
+        native_state_index=True,
+        leg_cache=True,
+        persistent_timing_cache=True,
+        arrival_snap_s=1.0,
+        speed_fraction=0.05,
+        early_return=True,
+        turn_below_90=True,
+        price_snap=True,
+        queue_destination_check=True,
+        endpoint_dp_check=True,
+        endpoint_dp_after=4,
+        endpoint_dp_table_handoff=True,
+    )
+    graph = ZetaGraph(fg, cfg, row_index, opts)
+    assert len(graph.origins) == 1 and len(graph.destinations) >= 10
+    model = cost_model(cfg, params)
+    seeds = graph.seed_columns(params)
+    assert len(seeds) >= 2
+    base_dep = seeds[0].departure_step
+    departures = [
+        c for s in seeds for d in range(base_dep, base_dep + 5)
+        if (c := graph.canonical_column(replace(s, departure_step=d), model)) is not None
+    ]
+    assert len(departures) >= 4
+
+    # Congest last approach segment across seed landing lanes + customer origin hover + terminal pad.
+    duals: dict[RowKey, float] = {}
+    for col in departures:
+        for vol in graph.intent(col).volumes[-3:-1]:
+            for r in graph.rows(vol):
+                if r.kind == "cell":
+                    duals[r] = 12.5
+    origin_hover = next(r for r in sorted(graph.rows(graph.intent(seeds[0]).volumes[0])) if r.kind == "cell")
+    duals[origin_hover] = 1.25
+    term_rows = sorted(r for r in seeds[0].claims if r.kind == "term")
+    assert term_rows
+    duals[term_rows[0]] = 2.5
+    # Add sub-epsilon price_snap dust.
+    duals[RowKey.cell(origin_hover[1] + 1, origin_hover[2], 0, origin_hover.step)] = 5e-8
+
+    best_seed_cost = min(c.delay_s + math.fsum(duals.get(r, 0.0) for r in c.claims) for c in departures)
+    margin = best_seed_cost + 2.0
+
+    # 1. SuffixTableBound is built for multi-destination inbound and stays admissible across all lanes.
+    bound = build_suffix_table_bound(graph, duals, model, margin=margin)
+    assert bound is not None and len(bound.pair_fold_m) == len(graph.destinations)
+    search_prices, snap = snap_prices(duals, params.epsilon)
+    if not snap.rows:
+        search_prices = duals
+    rt = _RowTable(search_prices, frozenset())
+    neg, err = prepare_price_floor(search_prices.values())
+    bound.bind(rt.rows, search_prices, neg, err, tol=1e-7)
+
+    row_ends = np.asarray([(r.step + 1) * cfg.dt_s for r in rt.rows], dtype=np.float64)
+    for col in seeds[:3]:
+        goal = col.cell_path[-1]
+        ground = float((col.departure_step - fg.base_step) * cfg.dt_s)
+        fold_m = graph.fold_length(col.origin_lane_idx, col.dest_lane_idx)
+        ctx = (col.departure_step, col.origin_lane_idx, col.dest_lane_idx, goal, ground, fold_m)
+        col_search_cost = col.delay_s + math.fsum(search_prices.get(r, 0.0) for r in col.claims)
+        origin_rows = graph.rows(graph.endpoint(True, col.departure_step * cfg.dt_s))
+        live_ids = sorted(rt.ids[r] for r in origin_rows if r in search_prices)
+        pos = math.fsum(search_prices[r] for r in origin_rows if search_prices.get(r, 0.0) > 0.0)
+        stamp = float((col.departure_step + fg.takeoff_steps[0]) * cfg.dt_s)
+        length = 0.0
+        # Root state (first=True)
+        fl0 = bound.floor_ids(
+            col.cell_path[0], ctx, stamp, length, pos,
+            np.asarray(live_ids, dtype=np.int64), False, True, 0,
+        )
+        assert fl0 <= col_search_cost + 1e-8
+        n_links = len(col.cell_path) - 1
+        for k in range(n_links):
+            u, v = col.cell_path[k], col.cell_path[k + 1]
+            is_term = k == n_links - 1
+            parts = graph.parts(u, v, k == 0, is_term)
+            assert parts is not None
+            ds = tuple(p.duration for p in parts)
+            cur = stamp
+            new_ids: set[int] = set()
+            for part, end_t in zip(parts, edge_end_times(stamp, ds, opts.arrival_snap_s, opts.speed_fraction), strict=True):
+                vol = Volume4D(part.shape, cur - cfg.time_buffer_s, end_t + cfg.time_buffer_s, terminal_id=part.terminal_id)
+                for r in graph.rows(vol):
+                    if r in search_prices and rt.ids[r] not in set(live_ids):
+                        new_ids.add(rt.ids[r])
+                length += part.length
+                cur = end_t
+            stamp = cur
+            pos += math.fsum(rt.positive[i] for i in sorted(new_ids))
+            merged = sorted(set(live_ids) | new_ids)
+            cutoff = stamp - max(0.0, cfg.time_buffer_s)
+            live_ids = [i for i in merged if row_ends[i] > cutoff]
+            hdg = 0 if is_term or graph.turns is None else graph.turns.heading(u, v)
+            fl = bound.floor_ids(
+                v, ctx, stamp, length, pos,
+                np.asarray(live_ids, dtype=np.int64), is_term, False, hdg,
+            )
+            assert fl <= col_search_cost + 1e-8
+
+    # 2. run_endpoint_dp_check succeeds on inbound with valid dest_lane_idx witness and sound floor.
+    outcome = run_endpoint_dp_check(
+        graph,
+        duals,
+        SearchSettings(model, params.epsilon, margin, gain_stop=params.zeta_pricing_gain_stop),
+    )
+    assert outcome.declined_reason is None
+    assert outcome.route is not None
+    assert outcome.route.origin_lane_idx is None
+    assert outcome.route.dest_lane_idx is not None
+    assert outcome.route.cell_path[-1] == fg.dest_lanes[outcome.route.dest_lane_idx].cell
+
+    # 3. Full Zeta* pricing agrees on certificate with endpoint_dp_check enabled vs disabled.
+    stall_duals = {RowKey.term(hub.id, step): 40.0 for step in range(0, 200)}
+    pi_stall = params.M - (seeds[0].delay_s + 3.0)
+    no_dp_graph = ZetaGraph(fg, cfg, row_index, replace(opts, endpoint_dp_check=False))
+    res_with_dp = price_zeta(graph, stall_duals, pi_stall, params, known_columns=tuple(departures))
+    res_no_dp = price_zeta(no_dp_graph, stall_duals, pi_stall, params, known_columns=tuple(departures))
+    assert res_with_dp.endpoint_dp_checks == 1
+    assert res_with_dp.endpoint_dp_stops == 1
+    assert res_with_dp.complete and res_with_dp.reason == "no_improvement"
+    assert res_no_dp.complete and res_no_dp.reason == "no_improvement"
+    assert res_with_dp.expanded < res_no_dp.expanded
+
+    pi_improve = params.M - (best_seed_cost + 5.0)
+    res_imp = price_zeta(graph, duals, pi_improve, params, known_columns=(departures[-1],))
+    assert res_imp.reason == "improving_column" and res_imp.column is not None
+    assert res_imp.column.dest_lane_idx is not None
+
+
+@pytest.mark.parametrize("direction", ["outbound", "inbound"])
+@pytest.mark.parametrize(
+    "connection_mode,connection_radius_m",
+    [
+        ("hex12", 480.0),
+        ("hex12_long", 320.0),
+        ("primitive", 435.0),
+        ("primitive", 525.0),
+    ],
+    ids=["forward12", "forward_long", "prim433", "prim520"],
+)
+def test_endpoint_dp_p2_static_cache_and_active_propagate_bit_exact(
+    direction: str, connection_mode: str, connection_radius_m: float,
+) -> None:
+    """Cached _EndpointDPStatic, footprint filtering, and active propagate match fresh unpruned builds across rounds."""
+    pytest.importorskip("numba")
+    from freespace_sim.planner.zeta import endpoint_dp as ep_mod
+    from freespace_sim.planner.zeta.endpoint_dp import (
+        INF,
+        _certificates_with_handoff,
+        run_endpoint_dp_check,
+    )
+    from freespace_sim.planner.zeta.model import SearchSettings
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(30_000.0, 30_000.0),
+        terminal_airspace_always_active=True,
+        max_ground_delay_s=16.0,
+        max_detour_factor=4.0,
+    )
+
+    def pt(cell: tuple[int, int]):
+        """Map axial hex coordinates into the test region."""
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x + 6_000.0, y + 6_000.0, cfg.ground_level_m)
+
+    hub = Terminal("p2_hub#0", capacity=40, radius=180.0)
+    if direction == "outbound":
+        req = FlightRequest(301, pt((0, 0)), pt((24, 2)), 200.0, 200.0, origin_terminal=hub, dest_terminal=None)
+        terms = [(req.origin, hub)]
+    else:
+        req = FlightRequest(302, pt((24, 2)) + vec(12.0, -9.0, 0.0), pt((0, 0)), 200.0, 200.0, origin_terminal=None, dest_terminal=hub)
+        terms = [(req.dest, hub)]
+    params = ColGenParams(
+        solver="highs",
+        turn_below_90=True,
+        zeta_pricing_gain_stop=0.001,
+        max_air_overrun_hops=6,
+    )
+    fg = build_flight_graph(req, cfg, terms, params)
+    row_index = network_mod.RowIndex()
+    row_index.register_terminal(hub)
+    opts = ZetaOptions(
+        connection_mode=connection_mode,
+        connection_radius_m=connection_radius_m,
+        forward_cruise=True,
+        traversal="best_first",
+        lattice_distance_bound=True,
+        hub_distance=True,
+        lazy_successors=True,
+        expire_history=True,
+        history_dominance=True,
+        strong_history_dominance=True,
+        history_group_skips=True,
+        merge_equivalent_histories=True,
+        merge_shorter_histories=True,
+        backend="compiled",
+        compiled_loop=True,
+        leg_cache=True,
+        persistent_timing_cache=True,
+        arrival_snap_s=1.0,
+        speed_fraction=0.05,
+        early_return=True,
+        turn_below_90=True,
+        price_snap=True,
+        endpoint_dp_check=True,
+        endpoint_dp_after=4,
+        endpoint_dp_table_handoff=True,
+    )
+    warm_graph = ZetaGraph(fg, cfg, row_index, opts)
+    model = cost_model(cfg, params)
+    seeds = warm_graph.seed_columns(params)
+    assert seeds
+    seed0 = seeds[0]
+    vols = warm_graph.intent(seed0).volumes
+    assert vols is not None
+
+    round_duals = [
+        {},
+        {r: 15.0 for r in sorted(warm_graph.rows(vols[-2])) if r.kind == "cell"},
+        {
+            **{r: 22.0 for v in (vols[1], vols[-2], vols[-1]) for r in warm_graph.rows(v) if r.kind in ("cell", "term")},
+            RowKey.cell(999, 999, 0, 10): 1.5,
+        },
+    ]
+
+    for rnd_idx, duals in enumerate(round_duals):
+        margin = seed0.delay_s + 20.0 + 3.0 * rnd_idx
+        settings = SearchSettings(model, params.epsilon, margin, gain_stop=params.zeta_pricing_gain_stop)
+        out_cached = run_endpoint_dp_check(warm_graph, duals, settings)
+        assert warm_graph._endpoint_dp_static is not None
+
+        # Compare against a brand-new cold graph with persistent caches disabled.
+        cold_opts = replace(opts, leg_cache=False, persistent_timing_cache=False)
+        cold_graph = ZetaGraph(fg, cfg, row_index, cold_opts)
+        out_cold = run_endpoint_dp_check(cold_graph, duals, settings)
+
+        assert out_cached.declined_reason is None and out_cold.declined_reason is None
+        assert out_cached.cost_floor == out_cold.cost_floor
+        assert out_cached.upper_gain == out_cold.upper_gain
+        assert out_cached.route == out_cold.route
+        assert out_cached.two_end_used == out_cold.two_end_used
+        b_cached = out_cached.suffix_bound
+        b_cold = out_cold.suffix_bound
+        assert b_cached is not None and b_cold is not None
+        assert b_cached.suffix_keys == b_cold.suffix_keys
+        assert b_cached.sink_keys == b_cold.sink_keys
+        assert b_cached.units == b_cold.units
+        assert b_cached.pair_fold_m == b_cold.pair_fold_m
+        assert b_cached.lane_fold_m == b_cold.lane_fold_m
+        assert np.array_equal(b_cached.sink_units, b_cold.sink_units)
+        assert np.array_equal(b_cached.table, b_cold.table)
+        assert set(b_cached.first_step_table) == set(b_cold.first_step_table)
+        for k in b_cached.first_step_table:
+            assert np.array_equal(b_cached.first_step_table[k], b_cold.first_step_table[k])
+
+    # Verify active/min_ticks propagate matches unpruned full-table relaxation on suffix_links=(1, 2).
+    dp_st = warm_graph._endpoint_dp_static[1]
+    assert b_cached is not None
+    with ep_mod.closing(
+        _certificates_with_handoff(
+            warm_graph, round_duals[-1], model, seed0.delay_s + 25.0, frozenset(), (1, 2),
+            prefix_schedule=(0, 2), retain_bound=True,
+        )
+    ) as gen:
+        next(gen)
+        _r1, _rt1, b_active = next(gen)
+        assert b_active is not None
+        ref_table = b_active.table.copy()
+        n_ticks, n_nodes, n_headings = ref_table.shape
+        costs = dp_st.costs_by_contrib[next(iter(dp_st.costs_by_contrib))]
+        for t in range(n_ticks - 1, -1, -1):
+            for u in range(n_nodes):
+                for e in range(dp_st.targets.shape[1]):
+                    v = int(dp_st.targets[u, e])
+                    nt = t + int(dp_st.durations[u, e])
+                    if v < 0 or nt >= n_ticks:
+                        continue
+                    dv = int(ref_table[nt, v, int(dp_st.headings[e])])
+                    if dv >= INF:
+                        continue
+                    val = dv + int(costs[u, e])
+                    for h in range(n_headings):
+                        if dp_st.allowed[h, e] and val < ref_table[t, u, h]:
+                            ref_table[t, u, h] = val
+        assert np.array_equal(b_active.table, ref_table)

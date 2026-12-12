@@ -36,7 +36,7 @@ from .objective import cost_model
 from .params import ColGenParams
 from .pricing_pool import _worker_assignment
 from .translate import Column
-from .zeta import ZetaGraph, ZetaPricingResult, price_zeta
+from .zeta import ZetaGraph, ZetaPricingResult, _route, price_zeta
 
 _GRACEFUL_STOP_S = 0.5
 _KILL_JOIN_S = 5.0
@@ -73,6 +73,327 @@ class ZetaSeedResult:
     reason: str
 
 
+@dataclass(frozen=True, slots=True)
+class _WireSeedResult:
+    """Compact IPC wire form of ``ZetaSeedResult`` avoiding repeated seed-ladder RowKeys.
+
+    Attributes
+    ------------
+    - base_columns (tuple[Column, ...]): full canonical columns constructed natively.
+    - manifest (tuple[int | tuple[int, int, float, int], ...]): sequence of either indices
+      into ``base_columns`` or ``(base_idx, departure_step, delay_s, delta_steps)`` tuples.
+    - provided_primary_idx (int | None): index in reconstructed columns for ``provided_primary``.
+    - complete (bool): all seed candidates were examined before the deadline.
+    - reason (str): ``complete`` or ``deadline``.
+    """
+
+    base_columns: tuple[Column, ...]
+    manifest: tuple[int | tuple[int, int, float, int], ...]
+    provided_primary_idx: int | None
+    complete: bool
+    reason: str
+
+    def unpack(self) -> ZetaSeedResult:
+        """Reconstruct the exact ``ZetaSeedResult`` on the parent side."""
+        columns: list[Column] = []
+        shifted_claims_cache: dict[tuple[int, int], frozenset[RowKey]] = {}
+        for item in self.manifest:
+            if isinstance(item, int):
+                columns.append(self.base_columns[item])
+                continue
+            base_idx, departure_step, delay_s, delta_steps = item
+            base_col = self.base_columns[base_idx]
+            cache_key = (base_idx, delta_steps)
+            claims = shifted_claims_cache.get(cache_key)
+            if claims is None:
+                claims = frozenset(
+                    tuple.__new__(
+                        RowKey,
+                        (row[0], row[1], row[2], row[3], row[4] + delta_steps)
+                        if row[0] == "cell"
+                        else (row[0], row[1], row[2] + delta_steps),
+                    )
+                    for row in base_col.claims
+                )
+                shifted_claims_cache[cache_key] = claims
+            columns.append(
+                Column(
+                    base_col.flight_id,
+                    departure_step,
+                    base_col.level,
+                    base_col.origin_lane_idx,
+                    base_col.dest_lane_idx,
+                    base_col.cell_path,
+                    delay_s,
+                    claims,
+                )
+            )
+        provided_primary = (
+            None if self.provided_primary_idx is None else columns[self.provided_primary_idx]
+        )
+        return ZetaSeedResult(tuple(columns), provided_primary, self.complete, self.reason)
+
+
+def _is_power_of_two(value: float) -> bool:
+    """Return True if a finite positive float is an exact power of two."""
+    return math.isfinite(value) and value > 0.0 and math.frexp(value)[0] == 0.5
+
+
+def _can_shift_seed_ladder(
+    graph: ZetaGraph,
+    primary: Column,
+    primary_intent: Any,
+    max_delta_steps: int,
+) -> bool:
+    """Verify that shifting ``primary`` by integer steps preserves exact timings and claims.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): flight graph owning the seed column.
+    - primary (Column): canonicalized primary nominal column at its base departure step.
+    - primary_intent (OperationalIntent): translated intent of ``primary``.
+    - max_delta_steps (int): maximum positive departure step shift in the ladder.
+
+    Return
+    --------
+    - output (bool): True iff direct ``+delta_steps`` RowKey shifting matches full
+      recanonicalization bit-for-bit across all ladder steps.
+    """
+    if (
+        max_delta_steps <= 0
+        or graph.endpoint_validator is not None
+        or not primary_intent.accepted
+        or primary_intent.volumes is None
+    ):
+        return False
+    dt = float(graph.cfg.dt_s)
+    if not _is_power_of_two(dt):
+        return False
+    snap = float(graph.options.arrival_snap_s)
+    if snap != 0.0 and not (_is_power_of_two(snap) and (dt / snap).is_integer()):
+        return False
+    shift_s = max_delta_steps * dt
+    max_t_end = max((float(v.t_end) for v in primary_intent.volumes), default=0.0) + shift_s
+    if not all(
+        float(w.t_start) <= 0.0 and float(w.t_end) >= max_t_end + 1.0
+        for w in graph.fg.static_walls
+    ):
+        return False
+
+    path = primary.cell_path
+    n_edges = len(path) - 1
+    part_count_total = 0
+    sf = float(graph.options.speed_fraction)
+    for idx in range(n_edges):
+        parts = graph.parts(path[idx], path[idx + 1], idx == 0, idx + 1 == n_edges)
+        if parts is None:
+            return False
+        part_count_total += len(parts)
+        if snap > 0.0:
+            nominal = math.fsum(p.duration for p in parts)
+            grid_pos = nominal / snap
+            rounded_grid = round(grid_pos)
+            nearest = rounded_grid * snap
+            if abs(abs(grid_pos - rounded_grid) - 0.5) <= 1e-5:
+                return False
+            if (
+                nominal / (1.0 + sf) >= nearest - 1e-5
+                or nominal / (1.0 - sf) <= nearest + 1e-5
+            ):
+                return False
+    if len(primary_intent.volumes) != part_count_total + 2:
+        return False
+
+    # Check intermediate vs endpoint boundaries for exact dyadic period stability.
+    vol_idx = 1
+    non_dyadic_intermediate: set[int] = set()
+    for idx in range(n_edges):
+        parts = graph.parts(path[idx], path[idx + 1], idx == 0, idx + 1 == n_edges)
+        assert parts is not None
+        nsub = len(parts)
+        if nsub > 1 and (nsub & (nsub - 1)) != 0:
+            for k in range(nsub):
+                v_i = vol_idx + k
+                if k > 0:
+                    t = float(primary_intent.volumes[v_i].t_start)
+                    q = t / dt
+                    if abs(q - round(q)) <= 1e-5:
+                        return False
+                if k + 1 < nsub:
+                    t = float(primary_intent.volumes[v_i].t_end)
+                    q = t / dt
+                    if abs(q - round(q)) <= 1e-5:
+                        return False
+                    non_dyadic_intermediate.add(v_i)
+        vol_idx += nsub
+
+    for v_i, vol in enumerate(primary_intent.volumes):
+        for bound_t in (float(vol.t_start), float(vol.t_end)):
+            q = bound_t / dt
+            rq = round(q)
+            if abs(q - rq) <= 1e-5:
+                if v_i in non_dyadic_intermediate:
+                    return False
+                if bound_t != round(bound_t) or q != rq or abs(bound_t) + shift_s >= 2**50:
+                    return False
+    return True
+
+
+def _build_seed_columns_internal(
+    graph: ZetaGraph, params: ColGenParams, supplied: Sequence[Column] = (),
+    forbidden_rows: AbstractSet[RowKey] = frozenset(), deadline: float | None = None,
+) -> tuple[ZetaSeedResult, _WireSeedResult]:
+    """
+    Construct canonical seed columns alongside their compact shifted wire representation.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): flight graph owning seed path computation and canonicalization.
+    - params (ColGenParams): column generation settings including seed ladder steps and stride.
+    - supplied (Sequence[Column]): optional caller-supplied warm-start columns.
+    - forbidden_rows (AbstractSet[RowKey]): hard-excluded capacity rows.
+    - deadline (float | None): monotonic cutoff for seed construction.
+
+    Return
+    --------
+    - output (tuple[ZetaSeedResult, _WireSeedResult]): full parent-ready seed result paired
+      with the compact IPC wire representation for fast worker-to-parent transfer.
+    """
+    if deadline is not None and not math.isfinite(deadline):
+        raise ValueError("deadline must be finite")
+    if deadline is not None and time.perf_counter() >= deadline:
+        empty_wire = _WireSeedResult((), (), None, False, "deadline")
+        return ZetaSeedResult((), None, False, "deadline"), empty_wire
+    graph.prepare(deadline)
+    candidates = list(supplied)
+    supplied_count = len(candidates)
+    supplied_graph = graph
+    if (supplied_count and graph.options.seed_validation_radius_m is not None
+            and (graph.options.connection_mode != "full"
+                 or graph.options.seed_validation_radius_m != graph.options.connection_radius_m)):
+        supplied_graph = ZetaGraph(
+            graph.fg, graph.cfg, graph.row_index,
+            replace(graph.options, connection_mode="full", traversal="best_first",
+                    connection_radius_m=graph.options.seed_validation_radius_m,
+                    seed_validation_radius_m=None),
+        )
+    nominal = graph.seed_columns(params, deadline=deadline) if params.seed_nominal_routes else ()
+    candidates.extend(nominal)
+    model = cost_model(graph.cfg, params)
+    columns: list[Column] = []
+    seen: set[Column] = set()
+    base_columns: list[Column] = []
+    base_idx_by_col: dict[Column, int] = {}
+    manifest: list[int | tuple[int, int, float, int]] = []
+    provided_primary: Column | None = None
+    provided_primary_idx: int | None = None
+
+    def _intern_base(col: Column) -> int:
+        idx = base_idx_by_col.get(col)
+        if idx is None:
+            idx = len(base_columns)
+            base_columns.append(col)
+            base_idx_by_col[col] = idx
+        return idx
+
+    for index, raw in enumerate(candidates):
+        if deadline is not None and time.perf_counter() >= deadline:
+            break
+        authority = supplied_graph if index < supplied_count else graph
+        column = authority.canonical_column(raw, model)
+        if column is None or column in seen or not column.claims.isdisjoint(forbidden_rows):
+            continue
+        base_idx = _intern_base(column)
+        manifest.append(base_idx)
+        columns.append(column)
+        seen.add(column)
+        if index < supplied_count and provided_primary is None:
+            provided_primary = column
+            provided_primary_idx = len(columns) - 1
+
+    if nominal and params.seed_ladder_steps > 0 and (deadline is None or time.perf_counter() < deadline):
+        primary_raw = nominal[0]
+        primary_col = graph.canonical_column(primary_raw, model)
+        max_delta_steps = params.seed_ladder_steps * params.seed_ladder_stride
+        dt = float(graph.cfg.dt_s)
+        base_step = int(math.ceil(graph.fg.request.t_departure / dt))
+        latest_step = base_step + int(math.floor(graph.cfg.max_ground_delay_s / dt + 1e-12))
+        primary_intent = graph.intent(primary_col) if primary_col is not None else None
+        if primary_col is not None and primary_intent is not None and _can_shift_seed_ladder(
+            graph, primary_col, primary_intent, max_delta_steps
+        ):
+            primary_base_idx = _intern_base(primary_col)
+            air_hold_s = float(primary_intent.air_hold_s)
+            air_detour_s = float(primary_intent.air_detour_m) / float(graph.cfg.nominal_speed_mps)
+            for shift in range(1, params.seed_ladder_steps + 1):
+                if deadline is not None and time.perf_counter() >= deadline:
+                    break
+                delta_steps = shift * params.seed_ladder_stride
+                departure = primary_col.departure_step + delta_steps
+                if departure < base_step or departure > latest_step:
+                    continue
+                shifted_claims = frozenset(
+                    tuple.__new__(
+                        RowKey,
+                        (row[0], row[1], row[2], row[3], row[4] + delta_steps)
+                        if row[0] == "cell"
+                        else (row[0], row[1], row[2] + delta_steps),
+                    )
+                    for row in primary_col.claims
+                )
+                delay_s = model.evaluate(
+                    ground_s=(departure - base_step) * dt,
+                    air_hold_s=air_hold_s,
+                    air_detour_s=air_detour_s,
+                )
+                column = Column(
+                    primary_col.flight_id,
+                    departure,
+                    primary_col.level,
+                    primary_col.origin_lane_idx,
+                    primary_col.dest_lane_idx,
+                    primary_col.cell_path,
+                    delay_s,
+                    shifted_claims,
+                )
+                graph._canonical[
+                    (
+                        column.flight_id,
+                        departure,
+                        column.level,
+                        column.origin_lane_idx,
+                        column.dest_lane_idx,
+                        column.cell_path,
+                        model,
+                    )
+                ] = _route(column)
+                if column in seen or not shifted_claims.isdisjoint(forbidden_rows):
+                    continue
+                columns.append(column)
+                seen.add(column)
+                manifest.append((primary_base_idx, departure, delay_s, delta_steps))
+        else:
+            for shift in range(1, params.seed_ladder_steps + 1):
+                if deadline is not None and time.perf_counter() >= deadline:
+                    break
+                departure = primary_raw.departure_step + shift * params.seed_ladder_stride
+                column = graph.canonical_column(replace(primary_raw, departure_step=departure), model)
+                if column is None or column in seen or not column.claims.isdisjoint(forbidden_rows):
+                    continue
+                base_idx = _intern_base(column)
+                manifest.append(base_idx)
+                columns.append(column)
+                seen.add(column)
+
+    complete = deadline is None or time.perf_counter() < deadline
+    reason = "complete" if complete else "deadline"
+    seed_result = ZetaSeedResult(tuple(columns), provided_primary, complete, reason)
+    wire_result = _WireSeedResult(
+        tuple(base_columns), tuple(manifest), provided_primary_idx, complete, reason
+    )
+    return seed_result, wire_result
+
+
 def build_seed_columns(
     graph: ZetaGraph, params: ColGenParams, supplied: Sequence[Column] = (),
     forbidden_rows: AbstractSet[RowKey] = frozenset(), deadline: float | None = None,
@@ -93,48 +414,7 @@ def build_seed_columns(
     --------
     - output (ZetaSeedResult): canonical, unique, allowed columns and completion status.
     """
-    if deadline is not None and not math.isfinite(deadline):
-        raise ValueError("deadline must be finite")
-    if deadline is not None and time.perf_counter() >= deadline:
-        return ZetaSeedResult((), None, False, "deadline")
-    graph.prepare(deadline)
-    candidates = list(supplied)
-    supplied_count = len(candidates)
-    supplied_graph = graph
-    if (supplied_count and graph.options.seed_validation_radius_m is not None
-            and (graph.options.connection_mode != "full"
-                 or graph.options.seed_validation_radius_m != graph.options.connection_radius_m)):
-        supplied_graph = ZetaGraph(
-            graph.fg, graph.cfg, graph.row_index,
-            replace(graph.options, connection_mode="full", traversal="best_first",
-                    connection_radius_m=graph.options.seed_validation_radius_m,
-                    seed_validation_radius_m=None),
-        )
-    nominal = graph.seed_columns(params, deadline=deadline) if params.seed_nominal_routes else ()
-    candidates.extend(nominal)
-    if nominal:
-        primary = nominal[0]
-        for shift in range(1, params.seed_ladder_steps + 1):
-            departure = primary.departure_step + shift * params.seed_ladder_stride
-            candidates.append(replace(primary, departure_step=departure))
-    model = cost_model(graph.cfg, params)
-    columns: list[Column] = []
-    seen: set[Column] = set()
-    provided_primary: Column | None = None
-    for index, raw in enumerate(candidates):
-        if deadline is not None and time.perf_counter() >= deadline:
-            break
-        authority = supplied_graph if index < supplied_count else graph
-        column = authority.canonical_column(raw, model)
-        if column is None or column in seen or not column.claims.isdisjoint(forbidden_rows):
-            continue
-        columns.append(column)
-        seen.add(column)
-        if index < supplied_count and provided_primary is None:
-            provided_primary = column
-    complete = deadline is None or time.perf_counter() < deadline
-    return ZetaSeedResult(tuple(columns), provided_primary, complete,
-                          "complete" if complete else "deadline")
+    return _build_seed_columns_internal(graph, params, supplied, forbidden_rows, deadline)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,6 +645,7 @@ def _limit_worker_threads() -> Any:
 def _worker_main(
     conn: Connection, worker: int, params: ColGenParams,
     native_artifact: tuple[str, str] | None = None,
+    warm_ep_dp: bool = False,
 ) -> None:
     """Keep owned graphs alive and stream each flight result to the parent.
 
@@ -374,6 +655,7 @@ def _worker_main(
     - worker (int): stable worker index reported with every message.
     - params (ColGenParams): immutable objective and search controls.
     - native_artifact (tuple | None): parent-prepared compiled loop; workers never build it.
+    - warm_ep_dp (bool): pre-load Endpoint DP Numba cache during worker startup.
 
     Return
     --------
@@ -388,6 +670,9 @@ def _worker_main(
         if native_artifact is not None:
             from ..zeta.native import install_compiled_loop
             install_compiled_loop(native_artifact)
+        if warm_ep_dp:
+            from ..zeta.endpoint_dp import warm_endpoint_dp
+            warm_endpoint_dp()
         graphs: dict[int, ZetaGraph] = {}
         budget = _GraphBudget(params.zeta_worker_cache_bytes)
         # Pricing columns accumulate here; the parent ships only the unsent suffix.
@@ -425,19 +710,23 @@ def _worker_main(
                 if flight_id not in graphs:
                     graphs[flight_id] = ZetaGraph(*definitions[flight_id])
                 if tag == "seed":
-                    result = build_seed_columns(
+                    seed_result, wire_result = _build_seed_columns_internal(
                         graphs[flight_id], params, columns, forbidden, deadline,
                     )
+                    known_by_flight[flight_id] = list(seed_result.columns)
+                    wire_or_result: Any = wire_result
+                    hit_deadline = seed_result.reason == "deadline"
                 else:
                     if extend:
                         known_by_flight.setdefault(flight_id, []).extend(columns)
                     else:
                         known_by_flight[flight_id] = list(columns)
-                    result = price_zeta(
+                    wire_or_result = price_zeta(
                         graphs[flight_id], duals, flight_dual, params,
                         known_columns=known_by_flight[flight_id], forbidden_rows=forbidden,
                         deadline=deadline,
                     )
+                    hit_deadline = wire_or_result.reason == "deadline"
                 task_s = time.perf_counter() - started
                 # Known columns stay: the parent's record of what this worker holds is unchanged.
                 released = ()
@@ -447,9 +736,9 @@ def _worker_main(
                 for victim in released:
                     graphs.pop(victim, None)
                 full_settle = full_settle or bool(released)
-                conn.send(("result", epoch, worker, flight_id, result,
+                conn.send(("result", epoch, worker, flight_id, wire_or_result,
                            task_s, _peak_rss_bytes(), released))
-                if result.reason == "deadline":
+                if hit_deadline:
                     return
             # Cleanup must finish before another potentially large send can reach this pipe.
             # The parent waits for this acknowledgement under the sweep deadline, including
@@ -514,7 +803,7 @@ class ZetaPricingPool:
         self._loaded: list[set[int]] = [set() for _ in range(self._n_workers)]
         self._shipped: list[dict[int, tuple[Column, ...]]] = [{} for _ in range(self._n_workers)]
         self._drops: list[set[int]] = [set() for _ in range(self._n_workers)]
-        # Latest measured task seconds per flight; seed times stand in until a sweep runs.
+        # Latest measured pricing sweep seconds per flight (seed times excluded so R1 reuses seeded graphs/columns).
         self._cost: dict[int, float] = {}
         self._priced = False
         self.graphs_released = 0
@@ -643,13 +932,17 @@ class ZetaPricingPool:
                     native_artifact = prepare_compiled_loop(deadline)
                 except TimeoutError as error:
                     raise _PoolFailure("deadline", str(error)) from error
+            warm_ep_dp = any(
+                getattr(definition[3], "endpoint_dp_check", False)
+                for definition in self._definitions.values()
+            )
             for worker in range(self._n_workers):
                 if deadline is not None and time.perf_counter() >= deadline:
                     raise _PoolFailure("deadline", "deadline expired during worker startup")
                 parent_conn, child_conn = ctx.Pipe()
-                worker_args = (child_conn, worker, self._params)
-                if native_artifact is not None:
-                    worker_args += (native_artifact,)
+                worker_args: tuple[Any, ...] = (
+                    child_conn, worker, self._params, native_artifact, warm_ep_dp
+                )
                 proc = ctx.Process(
                     target=_worker_main, args=worker_args,
                     daemon=True,
@@ -868,6 +1161,8 @@ class ZetaPricingPool:
                     # Released graphs get their definitions resent on their next sweep.
                     self._loaded[worker].difference_update(released)
                     self.graphs_released += len(released)
+                    if operation == "seed" and isinstance(result, _WireSeedResult):
+                        result = result.unpack()
                     expected_type = ZetaSeedResult if operation == "seed" else ZetaPricingResult
                     if (fid not in pending or self._worker_of[fid] != worker
                             or not isinstance(result, expected_type)):
@@ -880,7 +1175,9 @@ class ZetaPricingPool:
                         raise _PoolFailure("protocol_error", "misrouted seed column")
                     pending.remove(fid)
                     results[fid] = result
-                    if operation == "sweep" or not self._priced:
+                    if operation == "seed":
+                        self._shipped[worker][fid] = result.columns
+                    elif operation == "sweep":
                         self._cost[fid] = float(task_s)
                     records[fid] = {
                         "flight_id": fid, "worker": worker,

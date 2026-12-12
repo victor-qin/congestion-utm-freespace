@@ -53,6 +53,21 @@ def lattice_distance_lower(q: int, r: int, pitch: float) -> float:
     return max(0.0, math.nextafter(pitch * total, -math.inf))
 
 
+def hub_distance_supported(graph: ZetaGraph) -> bool:
+    """
+    Return whether the graph's pitch and finite offset set admit reverse-Dijkstra distances.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): candidate flight graph with resolved pitch and translation offsets.
+
+    Return
+    --------
+    - supported (bool): True when the pitch is finite positive and at least one offset exists.
+    """
+    return bool(math.isfinite(graph.pitch) and graph.pitch > 0.0 and graph._offsets)
+
+
 def lattice_bound_supported(graph: ZetaGraph) -> bool:
     """
     Return whether the graph's step set and pitch admit the guarded lattice and hub metrics.
@@ -93,6 +108,7 @@ class LatticeDistanceBound:
         """Bind a scalar call-specific guard to reusable price-independent distances."""
         self.graph = graph
         self.correction_m = correction_m
+        self.use_lattice = lattice_bound_supported(graph)
         cache = getattr(graph, "_lattice_distance_cache", None)
         if cache is None:
             cache = {}
@@ -122,7 +138,10 @@ class LatticeDistanceBound:
         options = graph.options
         if deadline is not None and time.perf_counter() >= deadline:
             return None
-        if not lattice_bound_supported(graph):
+        if options.hub_distance:
+            if not hub_distance_supported(graph):
+                return None
+        elif not lattice_bound_supported(graph):
             return None
         guard = history_guard or HistoryGuard(graph, model, prices)
         if not math.isfinite(guard.length_error) or model.air_weight <= 0.0:
@@ -171,10 +190,15 @@ class LatticeDistanceBound:
         values = self.cache.get(key)
         if values is None:
             euclidean = math.dist(self.graph.point(source), self.graph.point(goal))
-            ideal = lattice_distance_lower(goal[0] - source[0], goal[1] - source[1],
-                                           self.graph.pitch)
+            ideal = (
+                lattice_distance_lower(goal[0] - source[0], goal[1] - source[1], self.graph.pitch)
+                if self.use_lattice
+                else 0.0
+            )
             values = euclidean, ideal
             self.cache[key] = values
         euclidean, ideal = values
+        if not self.use_lattice:
+            return euclidean
         guarded = math.nextafter(ideal - self.correction_m, -math.inf)
         return max(euclidean, guarded)

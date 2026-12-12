@@ -7,7 +7,7 @@ import math
 import time
 from typing import TYPE_CHECKING
 
-from .lattice_bound import LatticeDistanceBound, lattice_bound_supported
+from .lattice_bound import LatticeDistanceBound, hub_distance_supported
 
 if TYPE_CHECKING:
     from .search import Cell, ZetaGraph
@@ -76,7 +76,7 @@ def prepare_dijkstra(graph: ZetaGraph, deadline: float | None = None) -> bool:
     if deadline is not None and time.perf_counter() >= deadline:
         return False
     _ = graph.cells
-    if not graph.options.hub_distance or not lattice_bound_supported(graph):
+    if not graph.options.hub_distance or not hub_distance_supported(graph):
         return True
     tables = graph._hub_distance_tables
     for goal in sorted({goal for _, goal in graph.destinations}):

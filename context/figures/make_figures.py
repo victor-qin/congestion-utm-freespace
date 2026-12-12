@@ -2186,6 +2186,8 @@ def fig_zeta_expansion_atlas() -> None:
         "hex12": ("12-direction Zeta*", {1, 3}, 4, "12 destinations · 208 m maximum"),
         "radius240": ("Zeta* · 240 m radius", None, 2, "18 destinations · 240 m maximum"),
         "long": ("12 + long Zeta*", {1, 3, 7}, 4, "24 destinations · 317 m maximum"),
+        "prim433": ("Primitive Zeta* · 433 m", {1, 3, 7, 13}, 4, "36 destinations · 433 m maximum"),
+        "prim520": ("Primitive Zeta* · 523 m", {1, 3, 7, 13, 19}, 5, "48 destinations · 523 m maximum"),
         "full480": ("Full Zeta* · 480 m radius", None, 4, "60 destinations · 480 m maximum"),
         "demo600": ("Earlier small demo · 600 m", None, 5, "90 destinations · 600 m maximum"),
         "hybrid": ("Hybrid · cheap then full", None, 4, "24 first → 60 on fallback; not 84"),
@@ -2194,6 +2196,9 @@ def fig_zeta_expansion_atlas() -> None:
     }
     extra_modes = {
         "forward240": ("Forward-only · 240 m", None, 2, "9 of 18 · example heading 17°"),
+        "forward_long": ("Forward-only · 12 + long", {1, 3, 7}, 4, "12 of 24 · example heading 17°"),
+        "forward_prim433": ("Forward-only · prim433", {1, 3, 7, 13}, 4, "18 of 36 · example heading 17°"),
+        "forward_prim520": ("Forward-only · prim520", {1, 3, 7, 13, 19}, 5, "24 of 48 · example heading 17°"),
         "forward480": ("Forward-only · 480 m", None, 4, "30 of 60 · example heading 17°"),
     }
     angle = np.deg2rad(17.0)
@@ -2230,7 +2235,11 @@ def fig_zeta_expansion_atlas() -> None:
         for q, r in allowed:
             x, y = _axial_to_xy(q, r, 1/SQRT3)
             norm = q*q + q*r + r*r
-            color = ORANGE if (mode == "long" and norm == 7) else BLUE
+            color = ORANGE if (
+                (mode in ("long", "forward_long") and norm == 7)
+                or (mode in ("prim433", "forward_prim433") and norm == 13)
+                or (mode in ("prim520", "forward_prim520") and norm == 19)
+            ) else BLUE
             if mode == "hybrid":
                 color = ORANGE if norm in {1, 3, 7} else BLUE
             ax.plot([0, x], [0, y], color=color, alpha=.65, lw=.95, zorder=2)
@@ -2259,11 +2268,19 @@ def fig_zeta_expansion_atlas() -> None:
                           "current_target_radius_m": float(reach * 120), "title": title}
 
     all_modes = modes | extra_modes
-    order = ("adjacent", "hex12", "radius240", "long", "full480", "demo600",
-             "hybrid", "forward", "forward240", "forward480", "theta")
-    fig, axes = plt.subplots(4, 3, figsize=(14, 18))
+    order = (
+        "adjacent", "hex12", "radius240",
+        "long", "prim433", "prim520",
+        "full480", "demo600", "hybrid",
+        "forward", "forward240", "forward_long",
+        "forward_prim433", "forward_prim520", "forward480",
+        "theta",
+    )
+    fig, axes = plt.subplots(6, 3, figsize=(14, 26))
     for ax, mode in zip(axes.flat, order):
         draw(ax, mode, all_modes[mode])
+    for extra_ax in axes.flat[len(order):-1]:
+        extra_ax.axis("off")
     axes.flat[-1].axis("off")
     axes.flat[-1].text(.05, .80, "Same connections, less search work", fontsize=13, color=INK,
                        weight="bold", transform=axes.flat[-1].transAxes)
@@ -2286,8 +2303,8 @@ def fig_zeta_expansion_atlas() -> None:
         draw(ax, mode, definition)
         fig.subplots_adjust(left=.03, right=.97, top=.87, bottom=.02)
         _save(fig, "zeta_expansion_20261117_" + mode)
-    assert [manifest[k]["count"] for k in ("adjacent", "hex12", "radius240", "long", "full480", "demo600")] == [6, 12, 18, 24, 60, 90]
-    assert [manifest[k]["count"] for k in ("forward", "forward240", "forward480")] == [6, 9, 30]
+    assert [manifest[k]["count"] for k in ("adjacent", "hex12", "radius240", "long", "prim433", "prim520", "full480", "demo600")] == [6, 12, 18, 24, 36, 48, 60, 90]
+    assert [manifest[k]["count"] for k in ("forward", "forward240", "forward_long", "forward_prim433", "forward_prim520", "forward480")] == [6, 9, 12, 18, 24, 30]
     assert set(map(tuple, manifest["hex12"]["offsets"])) < set(map(tuple, manifest["radius240"]["offsets"]))
     assert not set(map(tuple, manifest["radius240"]["offsets"])) <= set(map(tuple, manifest["long"]["offsets"]))
     Path(OUT, "zeta_expansion_atlas_20261117.json").write_text(json.dumps(manifest, indent=2) + "\n")

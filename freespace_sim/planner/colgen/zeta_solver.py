@@ -533,7 +533,7 @@ def solve_zeta(
                 complete = True
                 termination = "converged"
                 break
-            if lp_gap <= params.lp_gap:
+            if iteration >= params.min_iterations and lp_gap <= params.lp_gap:
                 termination = "lp_gap"
                 break
             if not sweep_complete and not proposals:

@@ -92,22 +92,34 @@ class PriceHistory:
         """Return an exact signed price sum at this call's common scale."""
         return sum(self.weights[row] for row in rows)
 
-    def _dominates(
-        self, first: _History, second: _History, minimum: int = 0,
-        second_retired: int | None = None,
+    def _dominates_raw(
+        self, first: _History, second_paid: frozenset[Hashable],
+        second_negative: frozenset[Hashable], second_retired: int,
+        minimum: int = 0,
     ) -> bool:
         """Bound the worst price difference over every shared future reservation set."""
         self.comparisons += 1
-        budget = (second.retired if second_retired is None else second_retired) - first.retired - minimum
+        budget = second_retired - first.retired - minimum
         if budget < 0:
             return False
-        extra_positive = first.positive - second.paid
-        extra_negative = second.negative - first.paid
+        extra_positive = first.positive - second_paid
+        extra_negative = second_negative - first.paid
         if not extra_positive and not extra_negative:
             return True
         if budget == 0:
             return False
         return self.charge(extra_positive) - self.charge(extra_negative) <= budget
+
+    def _dominates(
+        self, first: _History, second: _History, minimum: int = 0,
+        second_retired: int | None = None,
+    ) -> bool:
+        """Compare two retained prefix records over every shared future reservation set."""
+        return self._dominates_raw(
+            first, second.paid, second.negative,
+            second.retired if second_retired is None else second_retired,
+            minimum,
+        )
 
     def accept(
         self, key: Hashable, paid: Iterable[Hashable], retired: int, identifier: int,
@@ -152,7 +164,6 @@ class PriceHistory:
                 self._paid_sets[paid_id] = tail, positive, negative
         else:
             tail, positive, negative = prepared
-        candidate = _History(identifier, tail, positive, negative, retired)
         broad = None
         extrema = None
         minimum = 0
@@ -164,23 +175,27 @@ class PriceHistory:
                 numerator, denominator = float(margin).as_integer_ratio()
                 minimum = numerator * self._scale // denominator + 1
                 self._minimums[margin] = minimum
-            broad = self.broad_groups.get(broad_key, {})
-            if self._group_skips:
-                extrema = self._broad_extrema.get(broad_key)
-            # The live-set penalty in either comparison is nonnegative. Retired
-            # charges alone can therefore rule out every witness in the group.
-            if extrema is not None and retired - extrema[0] < minimum:
-                self.group_reject_skips += 1
-            elif any(self._dominates(bucket.representative, candidate, minimum)
-                     for bucket in broad.values()):
-                self.pruned += 1
-                self.strong_pruned += 1
-                return False
-        group = self.groups.get(key, [])
+            broad = self.broad_groups.get(broad_key)
+            if broad is not None:
+                if self._group_skips:
+                    extrema = self._broad_extrema.get(broad_key)
+                # The live-set penalty in either comparison is nonnegative. Retired
+                # charges alone can therefore rule out every witness in the group.
+                if extrema is not None and retired - extrema[0] < minimum:
+                    self.group_reject_skips += 1
+                else:
+                    for bucket in broad.values():
+                        if self._dominates_raw(bucket.representative, tail, negative, retired, minimum):
+                            self.pruned += 1
+                            self.strong_pruned += 1
+                            return False
+        group = self.groups.get(key)
         # Reject first so mutually dominating ties always leave a surviving representative.
-        if any(self._dominates(existing, candidate) for existing in group):
-            self.pruned += 1
-            return False
+        if group is not None:
+            for existing in group:
+                if self._dominates_raw(existing, tail, negative, retired):
+                    self.pruned += 1
+                    return False
         if self._merge_equivalent and broad is not None:
             bucket = broad.get(tail)
             if bucket is not None and any(
@@ -193,31 +208,37 @@ class PriceHistory:
                 return False
         length_group_key = None
         length_group = []
-        if (self._merge_shorter and broad is not None and length_key is not None
+        if (self._merge_shorter and broad_key is not None and length_key is not None
                 and lengths is not None
                 and all(math.isfinite(value) and value >= 0.0 for value in lengths)):
             length_group_key = length_key, tail, retired
-            length_group = [entry for entry in self._length_groups.get(length_group_key, ())
-                            if entry[2] not in self.dead]
-            self._length_groups[length_group_key] = length_group
-            if any(a <= lengths[0] and b <= lengths[1] for a, b, _identifier in length_group):
-                self.pruned += 1
-                self.merged += 1
-                self.shorter_merged += 1
-                self.merge_error_bound = max(self.merge_error_bound, margin)
-                return False
+            existing_lengths = self._length_groups.get(length_group_key)
+            if existing_lengths is not None:
+                length_group = [entry for entry in existing_lengths if entry[2] not in self.dead]
+                self._length_groups[length_group_key] = length_group
+                for a, b, _identifier in length_group:
+                    if a <= lengths[0] and b <= lengths[1]:
+                        self.pruned += 1
+                        self.merged += 1
+                        self.shorter_merged += 1
+                        self.merge_error_bound = max(self.merge_error_bound, margin)
+                        return False
+        candidate = _History(identifier, tail, positive, negative, retired)
         kept = []
-        for existing in group:
-            if self._dominates(candidate, existing):
-                self.pruned += existing.identifier not in self.dead
-                if existing.identifier not in self.dead:
-                    self.recently_dead.append(existing.identifier)
-                self.dead.add(existing.identifier)
-            else:
-                kept.append(existing)
+        if group is not None:
+            for existing in group:
+                if self._dominates(candidate, existing):
+                    self.pruned += existing.identifier not in self.dead
+                    if existing.identifier not in self.dead:
+                        self.recently_dead.append(existing.identifier)
+                    self.dead.add(existing.identifier)
+                else:
+                    kept.append(existing)
         kept.append(candidate)
         self.groups[key] = kept
-        if broad is not None:
+        if broad_key is not None:
+            if broad is None:
+                broad = {}
             maximum_removed = False
             if extrema is not None and extrema[1] - retired < minimum:
                 self.group_replace_skips += 1

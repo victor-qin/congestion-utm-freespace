@@ -109,11 +109,18 @@ def _reverse_dijkstra_njit(
     return dist
 
 
+_HUB_DISTANCE_WARMED: bool = False
+
+
 def warm_hub_distance() -> None:
     """Trigger Numba compilation or cache load of the reverse Dijkstra kernel on a 1-cell graph."""
+    global _HUB_DISTANCE_WARMED
+    if _HUB_DISTANCE_WARMED:
+        return
     incoming = np.full((1, 1), -1, dtype=np.int32)
     step_um = np.ones(1, dtype=np.int64)
     _reverse_dijkstra_njit(0, incoming, step_um)
+    _HUB_DISTANCE_WARMED = True
 
 
 def _get_reverse_graph(

@@ -68,10 +68,20 @@ def volume_spatial_cells(
         if height + cfg.corridor_height_m / 2.0 >= zmin - 1e-8
         and height - cfg.corridor_height_m / 2.0 <= zmax + 1e-8
     )
-    if isinstance(shape, CylinderSpec):
-        footprint = Point(shape.cx, shape.cy)
-        reach = shape.radius
-    elif isinstance(shape, BoxSpec):
+    is_cylinder = isinstance(shape, CylinderSpec)
+    if not is_cylinder and not isinstance(shape, BoxSpec):
+        raise TypeError(f"unsupported reservation shape {type(shape).__name__}")
+    if not levels:
+        return frozenset()
+
+    radius = pitch / math.sqrt(3.0)
+    inradius = 0.5 * pitch
+    row_height = pitch * math.sqrt(3.0) / 2.0
+    guard = 1e-5 * max(1.0, pitch)
+    cells = set()
+
+    def _box_footprint() -> Polygon:
+        """Build the 2D convex hull polygon of the 3D BoxSpec vertices lazily."""
         vertices = []
         for signs in itertools.product((-1, 1), repeat=3):
             offsets = tuple(signs[i] * shape.extents[i] / 2.0 for i in range(3))
@@ -79,19 +89,82 @@ def volume_spatial_cells(
                 shape.center[i] + sum(shape.rot[3 * i + j] * offsets[j] for j in range(3))
                 for i in range(2)
             ))
-        footprint = MultiPoint(vertices).convex_hull
-        reach = 0.0
-    else:
-        raise TypeError(f"unsupported reservation shape {type(shape).__name__}")
+        return MultiPoint(vertices).convex_hull
 
-    radius = pitch / math.sqrt(3.0)
-    row_height = pitch * math.sqrt(3.0) / 2.0
-    cells = set()
-    for r in range(math.floor((ymin - radius) / row_height) - 1,
-                   math.ceil((ymax + radius) / row_height) + 2):
-        for q in range(math.floor((xmin - radius) / pitch - r / 2.0) - 1,
-                       math.ceil((xmax + radius) / pitch - r / 2.0) + 2):
-            if _hex_polygon(q, r, pitch).distance(footprint) <= reach + 1e-8:
+    r_lo = math.floor((ymin - radius) / row_height) - 1
+    r_hi = math.ceil((ymax + radius) / row_height) + 2
+
+    if is_cylinder:
+        cx, cy, reach = float(shape.cx), float(shape.cy), float(shape.radius)
+        thresh = reach + 1e-8
+        in_lim = inradius + thresh - guard
+        out_lim = radius + thresh + guard
+        footprint = None
+        for r in range(r_lo, r_hi):
+            hy = row_height * r
+            q_lo = math.floor((xmin - radius) / pitch - r / 2.0) - 1
+            q_hi = math.ceil((xmax + radius) / pitch - r / 2.0) + 2
+            for q in range(q_lo, q_hi):
+                hx = pitch * (q + 0.5 * r)
+                d = math.hypot(hx - cx, hy - cy)
+                if d <= in_lim:
+                    cells.update((q, r, level) for level in levels)
+                elif d > out_lim:
+                    continue
+                else:
+                    if footprint is None:
+                        footprint = Point(cx, cy)
+                    if _hex_polygon(q, r, pitch).distance(footprint) <= thresh:
+                        cells.update((q, r, level) for level in levels)
+        return frozenset(cells)
+
+    rot = shape.rot
+    ux, uy = float(rot[0]), float(rot[3])
+    vx, vy = float(rot[1]), float(rot[4])
+    is_flat = (
+        rot[2] == 0.0 and rot[5] == 0.0 and rot[6] == 0.0 and rot[7] == 0.0
+        and abs(abs(rot[8]) - 1.0) <= 1e-12
+        and abs(ux * ux + uy * uy - 1.0) <= 1e-12
+        and abs(vx * vx + vy * vy - 1.0) <= 1e-12
+        and abs(ux * vx + uy * vy) <= 1e-12
+    )
+    thresh = 1e-8
+    if is_flat:
+        cx, cy = float(shape.center[0]), float(shape.center[1])
+        hl, hw = 0.5 * float(shape.extents[0]), 0.5 * float(shape.extents[1])
+        in_lim = inradius + thresh - guard
+        out_lim = radius + thresh + guard
+        footprint = None
+        for r in range(r_lo, r_hi):
+            hy = row_height * r
+            q_lo = math.floor((xmin - radius) / pitch - r / 2.0) - 1
+            q_hi = math.ceil((xmax + radius) / pitch - r / 2.0) + 2
+            for q in range(q_lo, q_hi):
+                hx = pitch * (q + 0.5 * r)
+                rx, ry = hx - cx, hy - cy
+                dx_obb = abs(rx * ux + ry * uy) - hl
+                dy_obb = abs(rx * vx + ry * vy) - hw
+                d = 0.0 if (dx_obb <= 0.0 and dy_obb <= 0.0) else math.hypot(
+                    dx_obb if dx_obb > 0.0 else 0.0,
+                    dy_obb if dy_obb > 0.0 else 0.0,
+                )
+                if d <= in_lim:
+                    cells.update((q, r, level) for level in levels)
+                elif d > out_lim:
+                    continue
+                else:
+                    if footprint is None:
+                        footprint = _box_footprint()
+                    if _hex_polygon(q, r, pitch).distance(footprint) <= thresh:
+                        cells.update((q, r, level) for level in levels)
+        return frozenset(cells)
+
+    footprint = _box_footprint()
+    for r in range(r_lo, r_hi):
+        q_lo = math.floor((xmin - radius) / pitch - r / 2.0) - 1
+        q_hi = math.ceil((xmax + radius) / pitch - r / 2.0) + 2
+        for q in range(q_lo, q_hi):
+            if _hex_polygon(q, r, pitch).distance(footprint) <= thresh:
                 cells.update((q, r, level) for level in levels)
     return frozenset(cells)
 

@@ -9,6 +9,16 @@ Durable record of mistakes likely to recur between PRs. Format follows the `CONT
   always verify `warm_*()` across two consecutive fresh subprocesses (compile + `.nbc` cache hit).
   Files: `freespace_sim/planner/zeta/endpoint_dp.py`.
 
+- 2026-12-13T16:48Z [CODE/TOOL] In Zeta*'s Cython extension (`compact.{py,pxd}`, `state_index.py`,
+  `native.py`), never convert `PriceHistory` into a `cdef class` because tests monkeypatch
+  `PriceHistory.accept` directly; when adding `cdef class` / `cdef extern` declarations in
+  `compact.pxd`, bump `package_layout` in `native.py`, verify `__dictoffset__ == 0`, and avoid
+  unequal-length conditional tuples such as `(True, False) if cond else (False,)` under Cython.
+  Separately, `endpoint_dp.py` must distinguish spatial `RowKey.cell` rows inside protected hub
+  cylinders (exempted by `protected_terminal_ids`) from terminal-capacity `RowKey.term` rows
+  when enforcing `forbidden_rows` and pricing inbound/hub-to-hub endpoints. Files:
+  `freespace_sim/planner/zeta/{compact.pxd,compact.py,state_index.py,native.py,endpoint_dp.py}`.
+
 - 2026-12-13T16:25Z [CODE/TOOL] Multi-node Slurm pricing pools (`sbatch -N K --ntasks-per-node=1 -c C`
   launching one peer daemon per remote node via `srun --overlap`) have independent kernel boot clocks,
   per-node RAM cgroups, and a `1024` default soft `RLIMIT_NOFILE` on MIT SuperCloud: transmit relative

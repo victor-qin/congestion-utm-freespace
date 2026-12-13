@@ -621,7 +621,45 @@ def test_anyangle_full_volume_rows_cover_continuous_conflicts(angle, time_buffer
 
 
 def test_anyangle_spatial_claims_include_customer_cylinder_level_and_tile_contact():
-    """Customer cylinders reserve every touched cruise band and closed hex boundary."""
+    """Customer cylinders reserve every touched cruise band, tile contact, and tilted/grazing parity."""
+    import itertools
+    from shapely.geometry import MultiPoint, Point
+    from freespace_sim.geometry import BoxSpec, box_from_segment
+    from freespace_sim.planner.zeta.geometry import _hex_polygon
+
+    def reference_cells(shape: BoxSpec | CylinderSpec, ref_cfg: SimConfig) -> frozenset[tuple[int, int, int]]:
+        """Compute exact Shapely polygon distance reference over the AABB hex window."""
+        pitch = float(ref_cfg.corridor_segment_len_m)
+        xmin, ymin, zmin, xmax, ymax, zmax = shape.flat_aabb()
+        levels = tuple(
+            level for level, height in enumerate(ref_cfg.flight_levels_m)
+            if height + ref_cfg.corridor_height_m / 2.0 >= zmin - 1e-8
+            and height - ref_cfg.corridor_height_m / 2.0 <= zmax + 1e-8
+        )
+        if not levels:
+            return frozenset()
+        if isinstance(shape, CylinderSpec):
+            footprint = Point(shape.cx, shape.cy)
+            reach = shape.radius
+        else:
+            verts = [
+                tuple(
+                    shape.center[i] + sum(shape.rot[3 * i + j] * (signs[j] * shape.extents[j] / 2.0) for j in range(3))
+                    for i in range(2)
+                )
+                for signs in itertools.product((-1, 1), repeat=3)
+            ]
+            footprint = MultiPoint(verts).convex_hull
+            reach = 0.0
+        radius = pitch / math.sqrt(3.0)
+        row_height = pitch * math.sqrt(3.0) / 2.0
+        out = set()
+        for r in range(math.floor((ymin - radius) / row_height) - 1, math.ceil((ymax + radius) / row_height) + 2):
+            for q in range(math.floor((xmin - radius) / pitch - r / 2.0) - 1, math.ceil((xmax + radius) / pitch - r / 2.0) + 2):
+                if _hex_polygon(q, r, pitch).distance(footprint) <= reach + 1e-8:
+                    out.update((q, r, level) for level in levels)
+        return frozenset(out)
+
     cfg = replace(_cfg(), flight_levels_m=(100.0, 150.0), airspace_ceiling_m=175.0)
     shape = CylinderSpec(0.0, 0.0, 60.0, 0.0, 175.0)
     cells = volume_spatial_cells(shape, cfg)
@@ -637,3 +675,36 @@ def test_anyangle_spatial_claims_include_customer_cylinder_level_and_tile_contac
     assert volumes_conflict(tagged_box, tagged_box)
     rows = volume_claims(tagged_box, cfg, row_index=RowIndex())
     assert rows and all(row.kind == "cell" for row in rows)
+
+    pitch = float(cfg.corridor_segment_len_m)
+    # Grazing cylinder radii, multi-level spans, and out-of-band z-ranges.
+    for reach in (
+        pitch / 2.0 - 1e-9,
+        pitch / 2.0,
+        pitch / 2.0 + 1e-9,
+        pitch / math.sqrt(3.0) - 1e-9,
+        pitch / math.sqrt(3.0) + 1e-9,
+    ):
+        for cx, cy in ((0.0, 0.0), (17.3, -11.9), (pitch * 0.5, pitch * math.sqrt(3.0) / 4.0)):
+            cyl = CylinderSpec(cx, cy, reach, 90.0, 160.0)
+            assert volume_spatial_cells.__wrapped__(cyl, cfg) == reference_cells(cyl, cfg)
+    out_of_band_cyl = CylinderSpec(0.0, 0.0, 50.0, 220.0, 240.0)
+    assert volume_spatial_cells.__wrapped__(out_of_band_cyl, cfg) == frozenset()
+
+    # Horizontal BoxSpecs at varied angles + grazing offsets and tilted 3D BoxSpecs.
+    for deg in (0.0, 15.0, 30.0, 47.0, 60.0, 90.0, 133.0):
+        rad = math.radians(deg)
+        for offset in (-1e-9, 0.0, 1e-9):
+            p0 = vec(offset, 0.3 * pitch + offset, 100.0)
+            p1 = vec(p0[0] + 240.0 * math.cos(rad), p0[1] + 240.0 * math.sin(rad), 100.0)
+            box = corridor_segment_volume(p0, 0.0, p1, 8.0, cfg).shape
+            assert volume_spatial_cells.__wrapped__(box, cfg) == reference_cells(box, cfg)
+    tilted = box_from_segment(vec(0.0, 0.0, 95.0), vec(150.0, 75.0, 115.0), cfg.corridor_width_m, cfg.corridor_height_m)
+    assert volume_spatial_cells.__wrapped__(tilted, cfg) == reference_cells(tilted, cfg)
+    class _DummyShape:
+        @staticmethod
+        def flat_aabb():
+            return (0.0, 0.0, 220.0, 1.0, 1.0, 240.0)
+
+    with pytest.raises(TypeError, match="unsupported reservation shape"):
+        volume_spatial_cells.__wrapped__(_DummyShape(), cfg)  # type: ignore[arg-type]

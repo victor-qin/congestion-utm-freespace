@@ -330,6 +330,10 @@ class ZetaPlanner:
             from .endpoint_dp import warm_endpoint_dp
 
             warm_endpoint_dp()
+        if self.params.options.hub_distance and self.params.options.backend == "compiled":
+            from .hub_distance import warm_hub_distance
+
+            warm_hub_distance()
         started = time.perf_counter()
         budget = self.params.time_limit_s
         deadline = None if budget is None else started + budget

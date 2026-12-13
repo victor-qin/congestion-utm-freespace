@@ -139,6 +139,24 @@ class PruningQueue(ClosestFirstQueue[Work]):
         - queue (PruningQueue): same live entries and insertion order with a proof heap.
         """
         queue = cls(label_bounds)
+        if hasattr(pending, "_export_state"):
+            next_serial, cutoff, items = pending._export_state()  # type: ignore[attr-defined]
+            queue._serial = itertools.count(next_serial)
+            queue._cutoff = cutoff
+            for serial, floor, label, work, dist in items:
+                entry = floor, serial, label, work
+                queue._live[label] = serial
+                queue._raw.append(entry)
+                if floor <= cutoff:
+                    queue._eligible.append((dist, serial, entry))
+                else:
+                    queue._outside.append((entry, dist))
+                queue._proof.append((max(floor, label_bounds[label]), serial, label))
+            heapq.heapify(queue._raw)
+            heapq.heapify(queue._eligible)
+            heapq.heapify(queue._outside)
+            heapq.heapify(queue._proof)
+            return queue
         queue._serial, queue._live = pending._serial, pending._live
         queue._raw, queue._outside, queue._eligible = pending._raw, pending._outside, pending._eligible
         queue._cutoff = pending._cutoff

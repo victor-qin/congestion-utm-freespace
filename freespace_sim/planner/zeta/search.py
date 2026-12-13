@@ -411,6 +411,7 @@ class ZetaGraph:
         self._points: dict[Cell, Point] = {}
         self._goal_distances: dict[tuple[Cell, Cell], float] = {}
         self._edges: dict[tuple[Cell, Cell, bool, bool], tuple[_Part, ...] | None] = {}
+        self._edge_lengths: dict[tuple[Cell, Cell, bool, bool], float] = {}
         self._neighbors: dict[Cell, tuple[Cell, ...]] = {}
         self._hub_distance_tables: dict[Cell, dict[Cell, int]] = {}
         self._seeds: tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...] | None = None
@@ -508,13 +509,22 @@ class ZetaGraph:
                 if (target[0] - cell[0], target[1] - cell[1]) in allowed)
         return self._turn_neighbors[key]
 
-    def _hits_static_wall(self, volume: Volume4D) -> bool:
+    def _hits_static_wall(
+        self,
+        volume: Volume4D,
+        candidates: Sequence[tuple[Volume4D, object]] | None = None,
+    ) -> bool:
         """Use the graph's conservative wall index before the exact conflict predicate."""
         # The index preserves touching AABBs and wall order; terminal exemptions remain
         # the simulator predicate's responsibility, including tagged corridor boxes.
+        wall_candidates = (
+            self.fg._wall_index.candidates(volume.flat_aabb())
+            if candidates is None
+            else candidates
+        )
         return any(
             volume.time_overlaps(wall) and volumes_conflict(volume, wall)
-            for wall, _bound in self.fg._wall_index.candidates(volume.flat_aabb())
+            for wall, _bound in wall_candidates
         )
 
     def _cuts_own_disk(self, a: Point, b: Point) -> bool:
@@ -592,17 +602,30 @@ class ZetaGraph:
                     tag = fg.origin_terminal.id
                 if last and k == nsub and fg.dest_terminal is not None and not (first and nsub == 1 and fg.origin_terminal is not None):
                     tag = fg.dest_terminal.id
-            volume = (corridor_segment_volume(sa, 0.0, sb, duration, cfg, terminal_id=tag)
-                      if shared is None else Volume4D(
-                          shared[k - 1].shape, 0.0 - cfg.time_buffer_s,
-                          duration + cfg.time_buffer_s, terminal_id=tag,
-                      ))
-            if self._hits_static_wall(volume):
-                self._edges[key] = None
-                return None
-            parts.append(_Part(volume.shape, duration, length, tag))
-        self._edges[key] = tuple(parts)
-        return self._edges[key]
+            if shared is None:
+                volume = corridor_segment_volume(sa, 0.0, sb, duration, cfg, terminal_id=tag)
+                if self._hits_static_wall(volume):
+                    self._edges[key] = None
+                    return None
+                parts.append(_Part(volume.shape, duration, length, tag))
+            else:
+                candidates = self.fg._wall_index.candidates(part.aabb)
+                if candidates and self._hits_static_wall(
+                    Volume4D(
+                        part.shape,
+                        -cfg.time_buffer_s,
+                        duration + cfg.time_buffer_s,
+                        terminal_id=tag,
+                    ),
+                    candidates,
+                ):
+                    self._edges[key] = None
+                    return None
+                parts.append(_Part(part.shape, duration, length, tag))
+        result_parts = tuple(parts)
+        self._edges[key] = result_parts
+        self._edge_lengths[key] = sum(p.length for p in result_parts)
+        return result_parts
 
     def endpoint(self, origin: bool, stamp: float) -> Volume4D:
         """Build the unchanged customer or terminal hover reservation at its true stamp."""
@@ -726,6 +749,7 @@ class ZetaGraph:
         table = self._hub_distance_tables.get(goal) if self.options.hub_distance else None
         if table is not None and start not in table:
             return None
+        use_headings = headings and self.turns is not None
         initial_remaining = (
             self.goal_distance(start, goal)
             if distance_bound is None
@@ -734,36 +758,61 @@ class ZetaGraph:
         if not math.isfinite(initial_remaining):
             return None
         serial = itertools.count()
-        heap = [(initial_remaining, next(serial), 0.0, (start,))]
+        heap: list[tuple[float, int, float, Cell, int, object]] = [
+            (initial_remaining, next(serial), 0.0, start, 0, (start, None))
+        ]
         best = {(start, 0): 0.0}
         while heap:
             if deadline is not None and time.perf_counter() >= deadline:
                 return None
-            _, _, length, path = heapq.heappop(heap)
-            node = path[-1]
-            heading = self.heading(path) if headings else 0
+            _, _, length, node, depth, chain = heapq.heappop(heap)
+            # Root depth is 0; chains of depth >= 1 have parent = chain[1][0].
+            if use_headings and depth > 0:
+                prev_node = chain[1][0]
+                assert self.turns is not None
+                heading = self.turns.heading(prev_node, node)
+            else:
+                heading = 0
             if length > best.get((node, heading), math.inf) + 1e-8:
                 continue
-            if node == goal and len(path) > 1:
-                return path
-            for target in (self.turn_neighbors(node, heading) if headings else self.neighbors(node)):
+            if node == goal and depth > 0:
+                rev: list[Cell] = []
+                cur = chain
+                while cur is not None:
+                    c_node, cur = cur
+                    rev.append(c_node)
+                rev.reverse()
+                return tuple(rev)
+            is_first = depth == 0
+            pt_node = self.point(node)
+            for target in (self.turn_neighbors(node, heading) if use_headings else self.neighbors(node)):
                 if table is not None and target not in table:
                     continue
-                lower = length + math.dist(self.point(node), self.point(target))
+                lower = length + math.dist(pt_node, self.point(target))
                 remaining = (
                     self.goal_distance(target, goal)
                     if distance_bound is None
                     else distance_bound.remaining(target, goal)
                 )
-                state = target, (self.heading((node, target)) if headings else 0)
+                if use_headings:
+                    assert self.turns is not None
+                    next_heading = self.turns.heading(node, target)
+                else:
+                    next_heading = 0
+                state = target, next_heading
                 if lower + remaining > self.max_length + 1e-7 or lower >= best.get(state, math.inf) - 1e-8:
                     continue
-                parts = self.parts(node, target, len(path) == 1, target == goal)
+                is_goal = target == goal
+                parts = self.parts(node, target, is_first, is_goal)
                 if parts is None:
                     continue
-                new_length = length + sum(p.length for p in parts)
+                edge_len = self._edge_lengths[(node, target, is_first, is_goal)]
+                new_length = length + edge_len
                 best[state] = new_length
-                heapq.heappush(heap, (new_length + remaining, next(serial), new_length, path + (target,)))
+                heapq.heappush(
+                    heap,
+                    (new_length + remaining, next(serial), new_length, target, depth + 1, (target, chain)),
+                )
         return None
 
     def seed_routes(self, model: CostModel, deadline: float | None = None) -> tuple[Route, ...]:

@@ -39,6 +39,7 @@ class LegPart:
     - shape (BoxSpec): simulator-owned spatial box, without a terminal exemption.
     - duration (float): nominal sequential duration increment.
     - length (float): exact length used by the original graph builder.
+    - aabb (tuple[float, float, float, float, float, float]): cached 6-float world AABB of ``shape``.
     """
 
     start: Point
@@ -46,6 +47,7 @@ class LegPart:
     shape: BoxSpec
     duration: float
     length: float
+    aabb: tuple[float, float, float, float, float, float]
 
 
 class _Store:
@@ -130,7 +132,7 @@ def get_leg(a: Point, b: Point, cfg: SimConfig) -> tuple[LegPart, ...]:
         length = math.sqrt(hx * hx + hy * hy)
         duration = max(length / cfg.nominal_speed_mps, 1e-3)
         shape = corridor_segment_volume(sa, 0.0, sb, duration, cfg).shape
-        parts.append(LegPart(sa, sb, shape, duration, length))
+        parts.append(LegPart(sa, sb, shape, duration, length, shape.flat_aabb()))
     result = tuple(parts)
     # Includes key tuples, coordinates, frozen boxes and LRU/Python object overhead.
     with _LOCK:

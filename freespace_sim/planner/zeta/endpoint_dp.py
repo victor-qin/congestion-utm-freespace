@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Hashable, Iterator, Mapping, Set as AbstractSet
+from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from contextlib import closing
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -33,6 +33,11 @@ INF: int = 1 << 60
 _INF_TICKS: int = 1 << 29
 DEFAULT_MAX_TABLE_STATES: int = 64_000_000
 _EMPTY_FROZENSET: frozenset[RowKey] = frozenset()
+_EMPTY_INT_FROZENSET: frozenset[int] = frozenset()
+_EMPTY_I32: np.ndarray = np.empty(0, dtype=np.int32)
+_EMPTY_I64: np.ndarray = np.empty(0, dtype=np.int64)
+_EMPTY_U8: np.ndarray = np.empty(0, dtype=np.uint8)
+_EMPTY_CSR: tuple[np.ndarray, np.ndarray] = (_EMPTY_I32, _EMPTY_I32)
 
 
 class _DeclineEndpointDP(Exception):
@@ -111,7 +116,7 @@ def propagate(
 
 
 def warm_endpoint_dp() -> None:
-    """Trigger Numba compilation or cache load of propagate on a minimal 1-state table."""
+    """Trigger Numba compilation or cache load of Endpoint DP and SuffixTableBound kernels."""
     table = np.full((1, 1, 1), INF, dtype=np.int64)
     active = np.zeros((1, 1), dtype=np.uint8)
     min_ticks = np.zeros(1, dtype=np.int32)
@@ -121,6 +126,895 @@ def warm_endpoint_dp() -> None:
     headings = np.zeros(1, dtype=np.int64)
     allowed = np.ones((1, 1), dtype=np.bool_)
     propagate(table, active, min_ticks, targets, durations, cost, headings, allowed)
+    _ulp(1.0)
+    prices = np.zeros(1, dtype=np.float64)
+    paid = np.zeros(1, dtype=np.int64)
+    _numpy_exact_indexed_sum(prices, paid, 0, 1)
+    _numpy_exact_indexed_sum(np.zeros(200, dtype=np.float64), np.arange(200, dtype=np.int64), 0, 200)
+    first_slot = np.zeros(1, dtype=np.int32)
+    first_matrix = np.zeros((1, 1), dtype=np.int64)
+    first_empty = np.empty((0, 1), dtype=np.int64)
+    sink_units = np.zeros(1, dtype=np.int64)
+    node_to_dp = np.zeros(1, dtype=np.int32)
+    ctx_valid = np.ones(1, dtype=np.uint8)
+    ctx_goal = np.zeros(1, dtype=np.int32)
+    ctx_f = np.zeros(1, dtype=np.float64)
+    for fm in (first_matrix, first_empty):
+        _suffix_floor_eval_kernel(
+            table, first_slot, fm, sink_units, prices, prices, paid,
+            0, True, False, True, 0, 1.0, 0.0, 0.0, 0.0, 0.0,
+            1, 1, 1, 0, 0, 2.0**-34, 1.0, 1.0, 1.0, 100.0, 0.0, 0.0,
+        )
+        _suffix_floor_indexed_kernel(
+            0, 0, 1.0, 0.0, 0.0, paid, False, True, 0,
+            node_to_dp, ctx_valid, ctx_goal, ctx_f, ctx_f, ctx_f,
+            table, first_slot, fm, sink_units, prices, prices,
+            1, 1, 1, 0, 0, 2.0**-34, 1.0, 1.0, 1.0, 100.0, 0.0, 0.0,
+        )
+    off2 = np.array([0, 1], dtype=np.int32)
+    i32_1 = np.zeros(1, dtype=np.int32)
+    win_1 = np.zeros((1, 1), dtype=np.int32)
+    win_1_1 = np.ones((1, 1), dtype=np.int32)
+    u8_1 = np.zeros(1, dtype=np.uint8)
+    u8_1b = np.zeros(1, dtype=np.uint8)
+    seen_1 = np.zeros(1, dtype=np.int32)
+    _lower_bound_i32(i32_1, 0, 1, 0)
+    _any_priced_space_kernel(i32_1, off2)
+    _build_edge_claim_csr_kernel(
+        win_1, win_1_1, off2, i32_1, i32_1, off2, i32_1, i32_1, u8_1, seen_1, 0,
+    )
+    _build_endpoint_space_csr_kernel(
+        i32_1, np.ones(1, dtype=np.int32), i32_1, off2, i32_1, i32_1,
+        sink_units, u8_1, u8_1b, seen_1, 0,
+    )
+    _build_endpoint_term_csr_kernel(
+        i32_1, np.ones(1, dtype=np.int32), i32_1, i32_1, sink_units, u8_1, u8_1b,
+    )
+    h1 = np.zeros(1, dtype=np.int64)
+    _seed_suffix_sequence_kernel(
+        table, active, 0, h1, 1, 0, sink_units, True, off2, i32_1, sink_units,
+        0, 1, 0, off2, i32_1, 0, _EMPTY_I32, _EMPTY_I32,
+        0, _EMPTY_I32, _EMPTY_I32, 0, _EMPTY_I32, _EMPTY_I32, seen_1, 0,
+    )
+    _collect_non_suffix_edge_rids_kernel(
+        i32_1, np.ones(1, dtype=np.int32), off2, i32_1, off2, i32_1, i32_1, u8_1, seen_1, 0,
+    )
+
+
+@njit(cache=True, nogil=True)
+def _ulp(value: float) -> float:
+    """
+    Compute IEEE-754 ULP magnitude matching Python ``math.ulp`` for finite values.
+
+    Parameters
+    ------------
+    - value (float): finite floating-point scalar.
+
+    Return
+    --------
+    - output (float): positive ULP spacing at ``value``.
+    """
+    magnitude = abs(value)
+    if magnitude == 0.0:
+        return 5e-324
+    _mantissa, exponent = math.frexp(magnitude)
+    return math.ldexp(1.0, max(exponent - 53, -1074))
+
+
+@njit(cache=True, nogil=True)
+def _numpy_exact_indexed_leaf_sum(
+    prices: np.ndarray,
+    paid: np.ndarray,
+    start: int,
+    n: int,
+) -> float:
+    """Evaluate NumPy's base <=128 8-lane pairwise sum over ``prices[paid[start:start+n]]``."""
+    if n == 0:
+        return 0.0
+    if n < 8:
+        res = -0.0
+        for i in range(n):
+            res += prices[paid[start + i]]
+        return res
+    r0 = prices[paid[start + 0]]
+    r1 = prices[paid[start + 1]]
+    r2 = prices[paid[start + 2]]
+    r3 = prices[paid[start + 3]]
+    r4 = prices[paid[start + 4]]
+    r5 = prices[paid[start + 5]]
+    r6 = prices[paid[start + 6]]
+    r7 = prices[paid[start + 7]]
+    end8 = n - (n % 8)
+    for i in range(8, end8, 8):
+        idx = start + i
+        r0 += prices[paid[idx + 0]]
+        r1 += prices[paid[idx + 1]]
+        r2 += prices[paid[idx + 2]]
+        r3 += prices[paid[idx + 3]]
+        r4 += prices[paid[idx + 4]]
+        r5 += prices[paid[idx + 5]]
+        r6 += prices[paid[idx + 6]]
+        r7 += prices[paid[idx + 7]]
+    res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+    for i in range(end8, n):
+        res += prices[paid[start + i]]
+    return res
+
+
+@njit(cache=True, nogil=True)
+def _numpy_exact_indexed_sum(
+    prices: np.ndarray,
+    paid: np.ndarray,
+    start: int,
+    n: int,
+) -> float:
+    """
+    Replicate NumPy's 1D block-128 8-lane pairwise sum on ``prices[paid]`` bit-for-bit.
+
+    Parameters
+    ------------
+    - prices (np.ndarray): float64 dense price table indexed by row ID.
+    - paid (np.ndarray): int64 row IDs to gather and sum.
+    - start (int): starting offset within ``paid``.
+    - n (int): number of elements to sum.
+
+    Return
+    --------
+    - output (float): exact IEEE-754 sum matching ``float(prices[paid[start:start+n]].sum())``.
+    """
+    if n <= 128:
+        return _numpy_exact_indexed_leaf_sum(prices, paid, start, n)
+    # Explicit post-order stack avoids @njit(cache=True) recursive disk-cache crashes while
+    # preserving the exact left + right binary tree reduction order of NumPy pairwise_sum.
+    op_stack = np.empty(256, dtype=np.int8)
+    s_stack = np.empty(256, dtype=np.int64)
+    n_stack = np.empty(256, dtype=np.int64)
+    vals = np.empty(128, dtype=np.float64)
+    wp = 1
+    op_stack[0] = 0
+    s_stack[0] = start
+    n_stack[0] = n
+    vp = 0
+    while wp > 0:
+        wp -= 1
+        op = op_stack[wp]
+        if op == 1:
+            vp -= 1
+            vals[vp - 1] = vals[vp - 1] + vals[vp]
+        else:
+            cur_s = s_stack[wp]
+            cur_n = n_stack[wp]
+            if cur_n <= 128:
+                vals[vp] = _numpy_exact_indexed_leaf_sum(prices, paid, cur_s, cur_n)
+                vp += 1
+            else:
+                half = cur_n // 2
+                half -= half % 8
+                op_stack[wp] = 1
+                wp += 1
+                op_stack[wp] = 0
+                s_stack[wp] = cur_s + half
+                n_stack[wp] = cur_n - half
+                wp += 1
+                op_stack[wp] = 0
+                s_stack[wp] = cur_s
+                n_stack[wp] = half
+                wp += 1
+    return vals[0]
+
+
+@njit(cache=True, nogil=True)
+def _suffix_floor_eval_kernel(
+    table: np.ndarray,
+    first_slot_of_dp: np.ndarray,
+    first_matrix: np.ndarray,
+    sink_units: np.ndarray,
+    suffix_row_prices: np.ndarray,
+    sink_row_prices: np.ndarray,
+    paid: np.ndarray,
+    dp_node: int,
+    at_goal: bool,
+    terminal: bool,
+    first: bool,
+    heading: int,
+    stamp: float,
+    length: float,
+    positive_paid: float,
+    ground: float,
+    active_fold: float,
+    base_tick: int,
+    ticks: int,
+    n_headings: int,
+    withheld_suffix: int,
+    withheld_sink: int,
+    quantum: float,
+    coeff_pos: float,
+    coeff_neg: float,
+    reference: float,
+    max_length: float,
+    negative: float,
+    combined_guard: float,
+) -> float:
+    """
+    Evaluate ``SuffixTableBound`` lower bound numerically in compiled code.
+
+    Parameters
+    ------------
+    - table (np.ndarray): int64 3D suffix table ``(ticks, n_dp_nodes, n_headings)``.
+    - first_slot_of_dp (np.ndarray): int32 slot index per DP node into ``first_matrix``, or -1.
+    - first_matrix (np.ndarray): int64 2D array of ``first_step_table`` rows.
+    - sink_units (np.ndarray): int64 1D customer-hover reservation charges per tick.
+    - suffix_row_prices (np.ndarray): float64 non-negative overlap prices for non-terminal states.
+    - sink_row_prices (np.ndarray): float64 non-negative overlap prices for terminal states.
+    - paid (np.ndarray): int64 live prefix row IDs.
+    - dp_node (int): Endpoint DP node index for current cell, or -1 if absent.
+    - at_goal (bool): True iff current cell equals the context's goal cell.
+    - terminal (bool): True when the final link to goal has been traversed.
+    - first (bool): True at a takeoff root before the first cruise link.
+    - heading (int): incoming TurnClasses index (0 at roots and terminal sinks).
+    - stamp (float): exact arrival timestamp at current cell.
+    - length (float): sequentially accumulated horizontal path length.
+    - positive_paid (float): accumulated positive search-price subtotal.
+    - ground (float): departure ground delay cost.
+    - active_fold (float): downward-rounded endpoint fold distance for this role.
+    - base_tick (int): earliest discrete clock index represented at tick 0.
+    - ticks (int): number of ticks covered by table.
+    - n_headings (int): heading dimension of table.
+    - withheld_suffix (int): quantized suffix price_snap deduction.
+    - withheld_sink (int): quantized sink price_snap deduction.
+    - quantum (float): dyadic quantum ``2**-34``.
+    - coeff_pos (float): downward-rounded air cost multiplier for nonnegative delta_m.
+    - coeff_neg (float): upward-rounded air cost multiplier for negative delta_m.
+    - reference (float): reference trajectory distance.
+    - max_length (float): maximum admissible horizontal air path length.
+    - negative (float): total negative search-price credit.
+    - combined_guard (float): outward whole-route numerical guard.
+
+    Return
+    --------
+    - output (float): bit-exact completion floor matching ``SuffixTableBound.floor_ids``.
+    """
+    if not (math.isfinite(stamp) and math.isfinite(length) and math.isfinite(positive_paid)):
+        return -math.inf
+    if stamp < float(base_tick) - 1.0 or stamp > float(base_tick + ticks) + 1.0:
+        return -math.inf
+    rounded_stamp = np.rint(stamp)
+    if abs(stamp - rounded_stamp) > 1e-9:
+        return -math.inf
+    tick = int(rounded_stamp) - base_tick
+    if tick < 0 or tick >= ticks:
+        return -math.inf
+
+    if terminal:
+        if not at_goal:
+            return -math.inf
+        raw_units = int(sink_units[tick])
+        withheld = withheld_sink
+        row_prices = sink_row_prices
+    else:
+        if dp_node < 0 or n_headings <= 0:
+            return -math.inf
+        if first:
+            slot = int(first_slot_of_dp[dp_node])
+            if slot >= 0:
+                raw_units = int(first_matrix[slot, tick])
+            else:
+                raw_units = int(table[tick, dp_node, 0])
+                for h in range(1, n_headings):
+                    v = int(table[tick, dp_node, h])
+                    if v < raw_units:
+                        raw_units = v
+        else:
+            dp_heading = heading - 1
+            if dp_heading < 0 or dp_heading >= n_headings:
+                return -math.inf
+            raw_units = int(table[tick, dp_node, dp_heading])
+        withheld = withheld_suffix
+        row_prices = suffix_row_prices
+
+    if raw_units >= INF:
+        return math.inf if length <= max_length + 1e-7 else -math.inf
+
+    eff_units = raw_units - withheld if raw_units > withheld else 0
+    n_paid = int(paid.shape[0])
+    if n_paid == 0:
+        interior_positive = positive_paid if positive_paid > 0.0 else 0.0
+    else:
+        ov = _numpy_exact_indexed_sum(row_prices, paid, 0, n_paid)
+        if ov <= 0.0:
+            interior_positive = positive_paid if positive_paid > 0.0 else 0.0
+        else:
+            ov_up = ov + (n_paid + 2) * _ulp(ov)
+            if positive_paid > ov_up:
+                diff = np.nextafter(positive_paid - ov_up, -np.inf)
+                interior_positive = diff if diff > 0.0 else 0.0
+            else:
+                interior_positive = 0.0
+
+    s1 = np.nextafter(length + active_fold, -np.inf)
+    delta_m = np.nextafter(s1 - reference, -np.inf)
+    coeff = coeff_pos if delta_m >= 0.0 else coeff_neg
+    air_offset = np.nextafter(coeff * delta_m, -np.inf)
+    rem_value = np.nextafter(float(eff_units) * quantum, -np.inf)
+
+    total = np.nextafter(ground + air_offset, -np.inf)
+    total = np.nextafter(total + rem_value, -np.inf)
+    total = np.nextafter(total + interior_positive, -np.inf)
+    total = np.nextafter(total + negative, -np.inf)
+    total = np.nextafter(total - combined_guard, -np.inf)
+    return total if math.isfinite(total) else -math.inf
+
+
+@njit(cache=True, nogil=True)
+def _suffix_floor_indexed_kernel(
+    node: int,
+    context: int,
+    stamp: float,
+    length: float,
+    positive_paid: float,
+    paid: np.ndarray,
+    terminal: bool,
+    first: bool,
+    heading: int,
+    node_to_dp: np.ndarray,
+    ctx_valid: np.ndarray,
+    ctx_goal_node: np.ndarray,
+    ctx_ground: np.ndarray,
+    ctx_lane_fold: np.ndarray,
+    ctx_exact_fold: np.ndarray,
+    table: np.ndarray,
+    first_slot_of_dp: np.ndarray,
+    first_matrix: np.ndarray,
+    sink_units: np.ndarray,
+    suffix_row_prices: np.ndarray,
+    sink_row_prices: np.ndarray,
+    base_tick: int,
+    ticks: int,
+    n_headings: int,
+    withheld_suffix: int,
+    withheld_sink: int,
+    quantum: float,
+    coeff_pos: float,
+    coeff_neg: float,
+    reference: float,
+    max_length: float,
+    negative: float,
+    combined_guard: float,
+) -> float:
+    """
+    Evaluate ``SuffixTableBound`` directly from search ``node`` and ``context`` indices.
+
+    Parameters
+    ------------
+    - node (int): current search cell index into ``node_to_dp``.
+    - context (int): current search context index into packed context arrays.
+    - stamp, length, positive_paid, paid, terminal, first, heading: prefix state fields.
+    - node_to_dp, ctx_valid, ctx_goal_node, ctx_ground, ctx_lane_fold, ctx_exact_fold: packed tables.
+    - remaining parameters: forwarded directly to ``_suffix_floor_eval_kernel``.
+
+    Return
+    --------
+    - output (float): bit-exact completion floor matching ``SuffixTableBound.floor_ids``.
+    """
+    if context < 0 or context >= ctx_valid.shape[0] or ctx_valid[context] == 0:
+        return -math.inf
+    if node < 0 or node >= node_to_dp.shape[0]:
+        return -math.inf
+    dp_node = int(node_to_dp[node])
+    at_goal = node == int(ctx_goal_node[context])
+    active_fold = ctx_exact_fold[context] if terminal else ctx_lane_fold[context]
+    ground = ctx_ground[context]
+    return _suffix_floor_eval_kernel(
+        table, first_slot_of_dp, first_matrix, sink_units,
+        suffix_row_prices, sink_row_prices, paid,
+        dp_node, at_goal, terminal, first, heading,
+        stamp, length, positive_paid, ground, active_fold,
+        base_tick, ticks, n_headings, withheld_suffix, withheld_sink,
+        quantum, coeff_pos, coeff_neg, reference, max_length,
+        negative, combined_guard,
+    )
+
+
+@njit(cache=True, nogil=True)
+def _lower_bound_i32(arr: np.ndarray, lo: int, hi: int, target: int) -> int:
+    """Return the first index in ``[lo, hi)`` with ``arr[idx] >= target``."""
+    left = lo
+    right = hi
+    while left < right:
+        mid = (left + right) // 2
+        if int(arr[mid]) < target:
+            left = mid + 1
+        else:
+            right = mid
+    return left
+
+
+@njit(cache=True, nogil=True)
+def _any_priced_space_kernel(
+    part_space_ids: np.ndarray,
+    space_row_offsets: np.ndarray,
+) -> bool:
+    """
+    Check whether any interned spatial cell ID carries positive dual rows in the current round.
+
+    Parameters
+    ------------
+    - part_space_ids (np.ndarray): int32 spatial cell IDs touched by an edge or endpoint.
+    - space_row_offsets (np.ndarray): int32 CSR offsets indexing positive rows per spatial ID.
+
+    Return
+    --------
+    - output (bool): True iff at least one referenced spatial cell has positive rows.
+    """
+    n_spaces = space_row_offsets.shape[0] - 1
+    if n_spaces <= 0:
+        return False
+    for idx in range(part_space_ids.shape[0]):
+        sid = int(part_space_ids[idx])
+        if 0 <= sid < n_spaces and space_row_offsets[sid + 1] > space_row_offsets[sid]:
+            return True
+    return False
+
+
+@njit(cache=True, nogil=True)
+def _build_edge_claim_csr_kernel(
+    win_starts: np.ndarray,
+    win_stops: np.ndarray,
+    part_offsets: np.ndarray,
+    part_space_ids: np.ndarray,
+    active_parts: np.ndarray,
+    space_row_offsets: np.ndarray,
+    space_row_steps: np.ndarray,
+    space_row_rids: np.ndarray,
+    suffix_mask: np.ndarray,
+    seen_stamp: np.ndarray,
+    stamp_base: int,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """
+    Build per-tick deduplicated positive row ID CSR arrays for one suffix corridor edge.
+
+    Parameters
+    ------------
+    - win_starts (np.ndarray): int32 (ticks, n_parts) inclusive first period indices.
+    - win_stops (np.ndarray): int32 (ticks, n_parts) exclusive stop period indices.
+    - part_offsets (np.ndarray): int32 part-to-spatial-cell CSR offsets.
+    - part_space_ids (np.ndarray): int32 flattened spatial cell IDs per edge part.
+    - active_parts (np.ndarray): int32 part indices touching at least one priced cell.
+    - space_row_offsets (np.ndarray): int32 per-spatial-cell CSR offsets into sorted step/rid arrays.
+    - space_row_steps (np.ndarray): int32 sorted period indices of positive spatial rows.
+    - space_row_rids (np.ndarray): int32 compact positive row IDs matching ``space_row_steps``.
+    - suffix_mask (np.ndarray): uint8 flags marked to 1 for every positive row touched by this edge.
+    - seen_stamp (np.ndarray): int32 per-row deduplication scratch buffer.
+    - stamp_base (int): running stamp counter across ticks.
+
+    Return
+    --------
+    - output (tuple[np.ndarray, np.ndarray, int]): ``(offsets, rids, updated_stamp)``.
+    """
+    n_ticks = win_starts.shape[0]
+    n_spaces = space_row_offsets.shape[0] - 1
+    offsets = np.empty(n_ticks + 1, dtype=np.int32)
+    offsets[0] = 0
+    cap = max(64, n_ticks * 2)
+    rids_buf = np.empty(cap, dtype=np.int32)
+    count = 0
+    stamp = stamp_base
+    n_active = active_parts.shape[0]
+    for tick in range(n_ticks):
+        if stamp >= 2_000_000_000:
+            seen_stamp.fill(0)
+            stamp = 0
+        stamp += 1
+        for ap_idx in range(n_active):
+            part_idx = int(active_parts[ap_idx])
+            first_step = int(win_starts[tick, part_idx])
+            stop_step = int(win_stops[tick, part_idx])
+            if first_step >= stop_step:
+                continue
+            p_lo = int(part_offsets[part_idx])
+            p_hi = int(part_offsets[part_idx + 1])
+            for p_pos in range(p_lo, p_hi):
+                sid = int(part_space_ids[p_pos])
+                if sid < 0 or sid >= n_spaces:
+                    continue
+                s_lo = int(space_row_offsets[sid])
+                s_hi = int(space_row_offsets[sid + 1])
+                if s_lo >= s_hi:
+                    continue
+                pos = _lower_bound_i32(space_row_steps, s_lo, s_hi, first_step)
+                while pos < s_hi and int(space_row_steps[pos]) < stop_step:
+                    rid = int(space_row_rids[pos])
+                    if int(seen_stamp[rid]) != stamp:
+                        seen_stamp[rid] = stamp
+                        suffix_mask[rid] = 1
+                        if count == cap:
+                            new_cap = cap * 2
+                            grown = np.empty(new_cap, dtype=np.int32)
+                            grown[:cap] = rids_buf
+                            rids_buf = grown
+                            cap = new_cap
+                        rids_buf[count] = rid
+                        count += 1
+                    pos += 1
+        offsets[tick + 1] = count
+    return offsets, rids_buf[:count].copy(), stamp
+
+
+@njit(cache=True, nogil=True)
+def _build_endpoint_space_csr_kernel(
+    p_starts: np.ndarray,
+    p_stops: np.ndarray,
+    ep_space_ids: np.ndarray,
+    space_row_offsets: np.ndarray,
+    space_row_steps: np.ndarray,
+    space_row_rids: np.ndarray,
+    pos_units: np.ndarray,
+    out_mask_1: np.ndarray,
+    out_mask_2: np.ndarray,
+    seen_stamp: np.ndarray,
+    stamp_base: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """
+    Build per-tick deduplicated CSR claims and integer unit sums for a non-terminal endpoint.
+
+    Parameters
+    ------------
+    - p_starts (np.ndarray): int32 inclusive period starts per tick/departure.
+    - p_stops (np.ndarray): int32 exclusive period stops per tick/departure.
+    - ep_space_ids (np.ndarray): int32 static spatial cell IDs of the endpoint footprint.
+    - space_row_offsets (np.ndarray): int32 per-spatial-cell CSR offsets.
+    - space_row_steps (np.ndarray): int32 sorted period indices of positive rows.
+    - space_row_rids (np.ndarray): int32 compact positive row IDs.
+    - pos_units (np.ndarray): int64 quantized weight ``floor(price / 2^-34)`` per row ID.
+    - out_mask_1 (np.ndarray): uint8 primary row-membership mask to set for hit rows.
+    - out_mask_2 (np.ndarray): uint8 secondary row-membership mask to set for hit rows.
+    - seen_stamp (np.ndarray): int32 per-row deduplication scratch buffer.
+    - stamp_base (int): running stamp counter.
+
+    Return
+    --------
+    - output (tuple[np.ndarray, np.ndarray, np.ndarray, int]):
+      ``(offsets, rids, tick_units, updated_stamp)``.
+    """
+    n_ticks = p_starts.shape[0]
+    n_spaces = space_row_offsets.shape[0] - 1
+    offsets = np.empty(n_ticks + 1, dtype=np.int32)
+    offsets[0] = 0
+    tick_units = np.empty(n_ticks, dtype=np.int64)
+    cap = max(64, n_ticks * 2)
+    rids_buf = np.empty(cap, dtype=np.int32)
+    count = 0
+    stamp = stamp_base
+    has_m1 = out_mask_1.shape[0] > 0
+    has_m2 = out_mask_2.shape[0] > 0
+    for tick in range(n_ticks):
+        if stamp >= 2_000_000_000:
+            seen_stamp.fill(0)
+            stamp = 0
+        stamp += 1
+        first_step = int(p_starts[tick])
+        stop_step = int(p_stops[tick])
+        acc = 0
+        if first_step < stop_step:
+            for e_idx in range(ep_space_ids.shape[0]):
+                sid = int(ep_space_ids[e_idx])
+                if sid < 0 or sid >= n_spaces:
+                    continue
+                s_lo = int(space_row_offsets[sid])
+                s_hi = int(space_row_offsets[sid + 1])
+                if s_lo >= s_hi:
+                    continue
+                pos = _lower_bound_i32(space_row_steps, s_lo, s_hi, first_step)
+                while pos < s_hi and int(space_row_steps[pos]) < stop_step:
+                    rid = int(space_row_rids[pos])
+                    if int(seen_stamp[rid]) != stamp:
+                        seen_stamp[rid] = stamp
+                        if has_m1:
+                            out_mask_1[rid] = 1
+                        if has_m2:
+                            out_mask_2[rid] = 1
+                        acc += int(pos_units[rid])
+                        if count == cap:
+                            new_cap = cap * 2
+                            grown = np.empty(new_cap, dtype=np.int32)
+                            grown[:cap] = rids_buf
+                            rids_buf = grown
+                            cap = new_cap
+                        rids_buf[count] = rid
+                        count += 1
+                    pos += 1
+        tick_units[tick] = acc
+        offsets[tick + 1] = count
+    return offsets, rids_buf[:count].copy(), tick_units, stamp
+
+
+@njit(cache=True, nogil=True)
+def _build_endpoint_term_csr_kernel(
+    p_starts: np.ndarray,
+    p_stops: np.ndarray,
+    term_steps: np.ndarray,
+    term_rids: np.ndarray,
+    pos_units: np.ndarray,
+    out_mask_1: np.ndarray,
+    out_mask_2: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Build per-tick CSR claims and integer unit sums for a protected-terminal endpoint.
+
+    Parameters
+    ------------
+    - p_starts (np.ndarray): int32 inclusive period starts per tick/departure.
+    - p_stops (np.ndarray): int32 exclusive period stops per tick/departure.
+    - term_steps (np.ndarray): int32 sorted period indices of positive rows at this terminal.
+    - term_rids (np.ndarray): int32 compact positive row IDs matching ``term_steps``.
+    - pos_units (np.ndarray): int64 quantized weights per positive row ID.
+    - out_mask_1 (np.ndarray): uint8 primary row-membership mask to mark.
+    - out_mask_2 (np.ndarray): uint8 secondary row-membership mask to mark.
+
+    Return
+    --------
+    - output (tuple[np.ndarray, np.ndarray, np.ndarray]): ``(offsets, rids, tick_units)``.
+    """
+    n_ticks = p_starts.shape[0]
+    n_rows = term_steps.shape[0]
+    offsets = np.empty(n_ticks + 1, dtype=np.int32)
+    offsets[0] = 0
+    tick_units = np.empty(n_ticks, dtype=np.int64)
+    cap = max(64, n_ticks * 2)
+    rids_buf = np.empty(cap, dtype=np.int32)
+    count = 0
+    has_m1 = out_mask_1.shape[0] > 0
+    has_m2 = out_mask_2.shape[0] > 0
+    for tick in range(n_ticks):
+        first_step = int(p_starts[tick])
+        stop_step = int(p_stops[tick])
+        acc = 0
+        if first_step < stop_step:
+            pos = _lower_bound_i32(term_steps, 0, n_rows, first_step)
+            while pos < n_rows and int(term_steps[pos]) < stop_step:
+                rid = int(term_rids[pos])
+                if has_m1:
+                    out_mask_1[rid] = 1
+                if has_m2:
+                    out_mask_2[rid] = 1
+                acc += int(pos_units[rid])
+                if count == cap:
+                    new_cap = cap * 2
+                    grown = np.empty(new_cap, dtype=np.int32)
+                    grown[:cap] = rids_buf
+                    rids_buf = grown
+                    cap = new_cap
+                rids_buf[count] = rid
+                count += 1
+                pos += 1
+        tick_units[tick] = acc
+        offsets[tick + 1] = count
+    return offsets, rids_buf[:count].copy(), tick_units
+
+
+@njit(cache=True, nogil=True)
+def _seed_suffix_sequence_kernel(
+    table: np.ndarray,
+    active: np.ndarray,
+    src: int,
+    seed_headings: np.ndarray,
+    count_ticks: int,
+    suffix_cost: int,
+    pos_units: np.ndarray,
+    has_sink: bool,
+    sink_offsets: np.ndarray,
+    sink_rids: np.ndarray,
+    sink_units: np.ndarray,
+    elapsed: int,
+    n_series: int,
+    e0: int,
+    s0_off: np.ndarray,
+    s0_rid: np.ndarray,
+    e1: int,
+    s1_off: np.ndarray,
+    s1_rid: np.ndarray,
+    e2: int,
+    s2_off: np.ndarray,
+    s2_rid: np.ndarray,
+    e3: int,
+    s3_off: np.ndarray,
+    s3_rid: np.ndarray,
+    seen_stamp: np.ndarray,
+    stamp_base: int,
+) -> int:
+    """
+    Compute unioned suffix+sink quantized claim costs and relax the DP seed frontier.
+
+    Parameters
+    ------------
+    - table (np.ndarray): int64 3D DP cost-to-go array updated in place.
+    - active (np.ndarray): uint8 2D DP frontier bitmap updated in place.
+    - src (int): seed source cell index.
+    - seed_headings (np.ndarray): int64 legal incoming turn-class indices at ``src``.
+    - count_ticks (int): valid departure ticks ``ticks - elapsed``.
+    - suffix_cost (int): base quantized air+fold integer cost for this suffix sequence.
+    - pos_units (np.ndarray): int64 quantized weight per positive row ID.
+    - has_sink (bool): True when destination hover has positive dual rows.
+    - sink_offsets (np.ndarray): int32 per-tick sink CSR offsets.
+    - sink_rids (np.ndarray): int32 per-tick sink row IDs.
+    - sink_units (np.ndarray): int64 precomputed sink unit sums per tick.
+    - elapsed (int): total suffix duration in integer ticks.
+    - n_series (int): number of non-empty suffix-edge claim series attached (0..4).
+    - e0, s0_off, s0_rid .. e3, s3_off, s3_rid: non-empty edge CSR series and tick offsets.
+    - seen_stamp (np.ndarray): int32 deduplication scratch buffer.
+    - stamp_base (int): running stamp counter.
+
+    Return
+    --------
+    - output (int): updated stamp counter for subsequent kernel calls.
+    """
+    n_h = seed_headings.shape[0]
+    stamp = stamp_base
+    if n_series == 0 and not has_sink:
+        for tick in range(count_ticks):
+            for h_i in range(n_h):
+                h = int(seed_headings[h_i])
+                if suffix_cost < table[tick, src, h]:
+                    table[tick, src, h] = suffix_cost
+            active[tick, src] = 1
+        return stamp
+    if n_series == 0:
+        for tick in range(count_ticks):
+            val = suffix_cost + int(sink_units[tick + elapsed])
+            for h_i in range(n_h):
+                h = int(seed_headings[h_i])
+                if val < table[tick, src, h]:
+                    table[tick, src, h] = val
+            active[tick, src] = 1
+        return stamp
+    if n_series == 1 and not has_sink:
+        for tick in range(count_ticks):
+            t0 = tick + e0
+            acc = suffix_cost
+            for pos in range(int(s0_off[t0]), int(s0_off[t0 + 1])):
+                acc += int(pos_units[int(s0_rid[pos])])
+            for h_i in range(n_h):
+                h = int(seed_headings[h_i])
+                if acc < table[tick, src, h]:
+                    table[tick, src, h] = acc
+            active[tick, src] = 1
+        return stamp
+
+    for tick in range(count_ticks):
+        if stamp >= 2_000_000_000:
+            seen_stamp.fill(0)
+            stamp = 0
+        stamp += 1
+        acc = suffix_cost
+        if has_sink:
+            ts = tick + elapsed
+            for pos in range(int(sink_offsets[ts]), int(sink_offsets[ts + 1])):
+                rid = int(sink_rids[pos])
+                if int(seen_stamp[rid]) != stamp:
+                    seen_stamp[rid] = stamp
+                    acc += int(pos_units[rid])
+        t0 = tick + e0
+        for pos in range(int(s0_off[t0]), int(s0_off[t0 + 1])):
+            rid = int(s0_rid[pos])
+            if int(seen_stamp[rid]) != stamp:
+                seen_stamp[rid] = stamp
+                acc += int(pos_units[rid])
+        if n_series >= 2:
+            t1 = tick + e1
+            for pos in range(int(s1_off[t1]), int(s1_off[t1 + 1])):
+                rid = int(s1_rid[pos])
+                if int(seen_stamp[rid]) != stamp:
+                    seen_stamp[rid] = stamp
+                    acc += int(pos_units[rid])
+        if n_series >= 3:
+            t2 = tick + e2
+            for pos in range(int(s2_off[t2]), int(s2_off[t2 + 1])):
+                rid = int(s2_rid[pos])
+                if int(seen_stamp[rid]) != stamp:
+                    seen_stamp[rid] = stamp
+                    acc += int(pos_units[rid])
+        if n_series >= 4:
+            t3 = tick + e3
+            for pos in range(int(s3_off[t3]), int(s3_off[t3 + 1])):
+                rid = int(s3_rid[pos])
+                if int(seen_stamp[rid]) != stamp:
+                    seen_stamp[rid] = stamp
+                    acc += int(pos_units[rid])
+        for h_i in range(n_h):
+            h = int(seed_headings[h_i])
+            if acc < table[tick, src, h]:
+                table[tick, src, h] = acc
+        active[tick, src] = 1
+    return stamp
+
+
+@njit(cache=True, nogil=True)
+def _collect_non_suffix_edge_rids_kernel(
+    win_starts_row: np.ndarray,
+    win_stops_row: np.ndarray,
+    part_offsets: np.ndarray,
+    part_space_ids: np.ndarray,
+    space_row_offsets: np.ndarray,
+    space_row_steps: np.ndarray,
+    space_row_rids: np.ndarray,
+    stage_suffix_mask: np.ndarray,
+    seen_stamp: np.ndarray,
+    stamp_base: int,
+) -> tuple[np.ndarray, int]:
+    """
+    Collect deduplicated positive row IDs outside ``stage_suffix_mask`` for one prefix edge/tick.
+
+    Parameters
+    ------------
+    - win_starts_row (np.ndarray): int32 1D inclusive part start periods at the queried tick.
+    - win_stops_row (np.ndarray): int32 1D exclusive part stop periods at the queried tick.
+    - part_offsets (np.ndarray): int32 part-to-spatial-cell CSR offsets.
+    - part_space_ids (np.ndarray): int32 flattened spatial cell IDs per edge part.
+    - space_row_offsets (np.ndarray): int32 per-spatial-cell CSR offsets.
+    - space_row_steps (np.ndarray): int32 sorted period indices of positive rows.
+    - space_row_rids (np.ndarray): int32 compact positive row IDs.
+    - stage_suffix_mask (np.ndarray): uint8 flags (1 if discounted by active stage's suffix/sink).
+    - seen_stamp (np.ndarray): int32 deduplication scratch buffer.
+    - stamp_base (int): running stamp counter.
+
+    Return
+    --------
+    - output (tuple[np.ndarray, int]): ``(rids, updated_stamp)``.
+    """
+    if stamp_base >= 2_000_000_000:
+        seen_stamp.fill(0)
+        stamp_base = 0
+    stamp = stamp_base + 1
+    n_spaces = space_row_offsets.shape[0] - 1
+    n_parts = win_starts_row.shape[0]
+    cap = 32
+    rids_buf = np.empty(cap, dtype=np.int32)
+    count = 0
+    for part_idx in range(n_parts):
+        first_step = int(win_starts_row[part_idx])
+        stop_step = int(win_stops_row[part_idx])
+        if first_step >= stop_step:
+            continue
+        p_lo = int(part_offsets[part_idx])
+        p_hi = int(part_offsets[part_idx + 1])
+        for p_pos in range(p_lo, p_hi):
+            sid = int(part_space_ids[p_pos])
+            if sid < 0 or sid >= n_spaces:
+                continue
+            s_lo = int(space_row_offsets[sid])
+            s_hi = int(space_row_offsets[sid + 1])
+            if s_lo >= s_hi:
+                continue
+            pos = _lower_bound_i32(space_row_steps, s_lo, s_hi, first_step)
+            while pos < s_hi and int(space_row_steps[pos]) < stop_step:
+                rid = int(space_row_rids[pos])
+                if stage_suffix_mask[rid] == 0 and int(seen_stamp[rid]) != stamp:
+                    seen_stamp[rid] = stamp
+                    if count == cap:
+                        new_cap = cap * 2
+                        grown = np.empty(new_cap, dtype=np.int32)
+                        grown[:cap] = rids_buf
+                        rids_buf = grown
+                        cap = new_cap
+                    rids_buf[count] = rid
+                    count += 1
+                pos += 1
+    return rids_buf[:count].copy(), stamp
+
+
+def _intern_space_ids(
+    space_to_id: dict[tuple[int, int, int], int],
+    spatial_cells: Iterable[tuple[int, int, int]],
+) -> np.ndarray:
+    """Intern ``(q, r, z)`` spatial cells into a dense int32 table on ``_EndpointDPStatic``."""
+    out: list[int] = []
+    for sp in spatial_cells:
+        sid = space_to_id.get(sp)
+        if sid is None:
+            sid = len(space_to_id)
+            space_to_id[sp] = sid
+        out.append(sid)
+    return np.asarray(out, dtype=np.int32) if out else _EMPTY_I32
 
 
 @dataclass(slots=True)
@@ -176,6 +1070,13 @@ class _EndpointDPStatic:
     - costs_by_contrib (dict[Fraction, np.ndarray]): quantized air cost matrix keyed by cost contribution.
     - fold_by_contrib (dict[Fraction, tuple[dict, dict, dict, list[int]]]): folded endpoint cache per contrib.
     - edge_footprints (dict[tuple[int, int, bool, bool], tuple | None]): lazy cached spatial subpart footprints.
+    - space_to_id (dict[tuple[int, int, int], int]): dense spatial cell interning map for CSR pricing.
+    - origin_space_ids (np.ndarray): interned int32 spatial cell IDs of origin endpoint.
+    - sink_space_ids (np.ndarray): interned int32 spatial cell IDs of sink endpoint.
+    - edge_footprint_ids (dict): lazy cached `(part_offsets, part_space_ids)` int32 CSR per edge.
+    - ds_windows_cache (dict): incremental per-clock `(starts, stops)` int32 window arrays keyed by `ds`.
+    - sink_period_cache (tuple[np.ndarray, np.ndarray] | None): cached sink reservation windows per tick.
+    - orig_period_cache (tuple[np.ndarray, np.ndarray] | None): cached origin reservation windows per step.
     """
 
     cells: tuple[Cell, ...]
@@ -208,6 +1109,16 @@ class _EndpointDPStatic:
         tuple[int, int, bool, bool],
         tuple[tuple[float, ...], int, tuple[frozenset[tuple[int, int, int]], ...]] | None,
     ] = field(default_factory=dict)
+    space_to_id: dict[tuple[int, int, int], int] = field(default_factory=dict)
+    origin_space_ids: np.ndarray = field(default_factory=lambda: _EMPTY_I32)
+    sink_space_ids: np.ndarray = field(default_factory=lambda: _EMPTY_I32)
+    edge_footprint_ids: dict[
+        tuple[int, int, bool, bool],
+        tuple[np.ndarray, np.ndarray] | None,
+    ] = field(default_factory=dict)
+    ds_windows_cache: dict[tuple[float, ...], tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    sink_period_cache: tuple[np.ndarray, np.ndarray] | None = None
+    orig_period_cache: tuple[np.ndarray, np.ndarray] | None = None
 
 
 def _endpoint_spec(graph: ZetaGraph, origin: bool) -> _EndpointSpec:
@@ -273,6 +1184,8 @@ def _dp_options_key(graph: ZetaGraph) -> tuple[object, ...]:
         opt.arrival_snap_s,
         opt.speed_fraction,
         opt.leg_cache,
+        float(graph.cfg.dt_s),
+        float(graph.cfg.time_buffer_s),
     )
 
 
@@ -609,6 +1522,17 @@ def _build_static_dp(
 
     origin_endpoint = _endpoint_spec(graph, origin=True)
     sink_endpoint = _endpoint_spec(graph, origin=False)
+    space_to_id: dict[tuple[int, int, int], int] = {}
+    origin_space_ids = (
+        _EMPTY_I32
+        if origin_endpoint.term_id is not None
+        else _intern_space_ids(space_to_id, origin_endpoint.spatial_cells)
+    )
+    sink_space_ids = (
+        _EMPTY_I32
+        if sink_endpoint.term_id is not None
+        else _intern_space_ids(space_to_id, sink_endpoint.spatial_cells)
+    )
     _check_deadline(deadline)
 
     result = _EndpointDPStatic(
@@ -636,6 +1560,9 @@ def _build_static_dp(
         dest_fold_frac=tuple(dest_fold_frac_list),
         origin_endpoint=origin_endpoint,
         sink_endpoint=sink_endpoint,
+        space_to_id=space_to_id,
+        origin_space_ids=origin_space_ids,
+        sink_space_ids=sink_space_ids,
     )
     graph._endpoint_dp_static = (key, result)  # type: ignore[attr-defined]
     return result
@@ -671,6 +1598,7 @@ def _static_edge_footprints(
     parts = graph.parts(dp_static.cells[source], dp_static.cells[end], is_first, is_last)
     if parts is None:
         dp_static.edge_footprints[key] = None
+        dp_static.edge_footprint_ids[key] = None
         return None
     ds = tuple(part.duration for part in parts)
     theoretical = next(edge for edge in dp_static.outgoing[source] if edge.target == end)
@@ -687,9 +1615,44 @@ def _static_edge_footprints(
             get_footprint(part.shape, cfg) if use_leg_cache else volume_spatial_cells(part.shape, cfg)
         )
     step_ticks = round(math.fsum(ds))
-    entry = (ds, step_ticks, tuple(footprints))
+    fp_tuple = tuple(footprints)
+    entry = (ds, step_ticks, fp_tuple)
     dp_static.edge_footprints[key] = entry
+    dp_static.edge_footprint_ids[key] = _pack_edge_footprint_ids(dp_static.space_to_id, fp_tuple)
     return entry
+
+
+def _pack_edge_footprint_ids(
+    space_to_id: dict[tuple[int, int, int], int],
+    footprints: tuple[frozenset[tuple[int, int, int]], ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Flatten one edge's subpart spatial footprints into ``(part_offsets, part_space_ids)``."""
+    part_offsets = np.empty(len(footprints) + 1, dtype=np.int32)
+    part_offsets[0] = 0
+    flat: list[int] = []
+    for idx, fp in enumerate(footprints):
+        for sp in fp:
+            sid = space_to_id.get(sp)
+            if sid is None:
+                sid = len(space_to_id)
+                space_to_id[sp] = sid
+            flat.append(sid)
+        part_offsets[idx + 1] = len(flat)
+    return part_offsets, (np.asarray(flat, dtype=np.int32) if flat else _EMPTY_I32)
+
+
+def _edge_footprint_ids(
+    dp_static: _EndpointDPStatic,
+    key: tuple[int, int, bool, bool],
+    footprints: tuple[frozenset[tuple[int, int, int]], ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached CSR spatial IDs for an already-loaded edge footprint entry."""
+    cached = dp_static.edge_footprint_ids.get(key)
+    if cached is not None:
+        return cached
+    packed = _pack_edge_footprint_ids(dp_static.space_to_id, footprints)
+    dp_static.edge_footprint_ids[key] = packed
+    return packed
 
 
 @dataclass(slots=True)
@@ -753,6 +1716,16 @@ class SuffixTableBound:
     _withheld_sink_units: int = 0
     _negative: float = 0.0
     _combined_guard: float = 0.0
+    _first_slot_of_dp: np.ndarray | None = None
+    _first_matrix: np.ndarray | None = None
+    _node_to_dp: np.ndarray | None = None
+    _ctx_valid: np.ndarray | None = None
+    _ctx_goal_node: np.ndarray | None = None
+    _ctx_ground: np.ndarray | None = None
+    _ctx_lane_fold: np.ndarray | None = None
+    _ctx_exact_fold: np.ndarray | None = None
+    _bound_cells_len: int = -1
+    _bound_contexts_len: int = -1
 
     def bind(
         self,
@@ -801,7 +1774,164 @@ class SuffixTableBound:
             math.nextafter(self.rounding_guard + float(price_error), math.inf) + float(tol),
             math.inf,
         )
+        n_dp_nodes = int(self.table.shape[1])
+        first_slot = np.full(n_dp_nodes, -1, dtype=np.int32)
+        if self.first_step_table:
+            first_rows = []
+            for slot_idx, (dp_node, arr) in enumerate(self.first_step_table.items()):
+                first_slot[dp_node] = slot_idx
+                first_rows.append(np.asarray(arr, dtype=np.int64))
+            first_matrix = np.ascontiguousarray(np.vstack(first_rows), dtype=np.int64)
+        else:
+            first_matrix = np.empty((0, self.ticks), dtype=np.int64)
+        self._first_slot_of_dp = first_slot
+        self._first_matrix = first_matrix
+        self._node_to_dp = None
+        self._ctx_valid = None
+        self._ctx_goal_node = None
+        self._ctx_ground = None
+        self._ctx_lane_fold = None
+        self._ctx_exact_fold = None
+        self._bound_cells_len = -1
+        self._bound_contexts_len = -1
         self._bound_ready = True
+
+    def bind_search_tables(
+        self,
+        cells: tuple[Cell, ...],
+        contexts: Sequence[tuple[int, int | None, int | None, Cell, float, float | None]],
+    ) -> None:
+        """
+        Pack search-local node and context indices once per bound handoff for zero-dict lookups.
+
+        Parameters
+        ------------
+        - cells (tuple[Cell, ...]): search-wide ordered waypoint cell tuple.
+        - contexts (Sequence[tuple]): Zeta* departure/lane/goal context tuples.
+
+        Return
+        --------
+        - output (None): populates packed int32/uint8/float64 context and cell tables in place.
+        """
+        if not self._bound_ready:
+            raise RuntimeError("SuffixTableBound.bind() must be called before bind_search_tables()")
+        self._node_to_dp = np.fromiter(
+            (self.cell_ids.get(cell, -1) for cell in cells),
+            dtype=np.int32,
+            count=len(cells),
+        )
+        self._bound_cells_len = len(cells)
+        cell_to_node = {cell: idx for idx, cell in enumerate(cells)}
+        n_ctx = len(contexts)
+        ctx_valid = np.zeros(n_ctx, dtype=np.uint8)
+        ctx_goal_node = np.full(n_ctx, -2, dtype=np.int32)
+        ctx_ground = np.zeros(n_ctx, dtype=np.float64)
+        ctx_lane_fold = np.zeros(n_ctx, dtype=np.float64)
+        ctx_exact_fold = np.zeros(n_ctx, dtype=np.float64)
+        for idx, (dep, oi, di, goal, ground, fold_m) in enumerate(contexts):
+            lane_fold = self.lane_fold_m.get(oi)
+            exact_fold = self.pair_fold_m.get((oi, di, goal))
+            if (
+                exact_fold is not None
+                and lane_fold is not None
+                and fold_m is not None
+                and dep <= self.last_departure
+            ):
+                ctx_valid[idx] = 1
+                ctx_goal_node[idx] = cell_to_node.get(goal, -2)
+                ctx_ground[idx] = float(ground)
+                ctx_lane_fold[idx] = float(lane_fold)
+                ctx_exact_fold[idx] = float(exact_fold)
+        self._ctx_valid = ctx_valid
+        self._ctx_goal_node = ctx_goal_node
+        self._ctx_ground = ctx_ground
+        self._ctx_lane_fold = ctx_lane_fold
+        self._ctx_exact_fold = ctx_exact_fold
+        self._bound_contexts_len = n_ctx
+
+    def floor_indexed(
+        self,
+        node: int,
+        context: int,
+        stamp: float,
+        length: float,
+        positive_paid: float,
+        paid: np.ndarray,
+        terminal: bool,
+        first: bool,
+        heading: int,
+    ) -> float:
+        """
+        Evaluate a conservative completion-cost lower bound using pre-indexed node and context IDs.
+
+        Parameters
+        ------------
+        - node (int): current waypoint index in the search's ``cells`` tuple.
+        - context (int): current context index in the search's ``contexts`` list.
+        - stamp (float): exact arrival timestamp at ``node`` in seconds.
+        - length (float): sequentially accumulated horizontal path length in metres.
+        - positive_paid (float): accumulated positive search-price subtotal.
+        - paid (np.ndarray): sorted unique integer row IDs currently live on this prefix.
+        - terminal (bool): True when the final link to goal has already been traversed.
+        - first (bool): True at an unexpanded root before the first cruise link.
+        - heading (int): incoming TurnClasses index (0 at roots and terminal sinks).
+
+        Return
+        --------
+        - output (float): bit-exact completion floor matching ``floor_ids``.
+        """
+        if not self._bound_ready or self._node_to_dp is None or self._ctx_valid is None:
+            raise RuntimeError("SuffixTableBound.bind() and bind_search_tables() must run first")
+        if (
+            self._suffix_row_prices is None
+            or self._sink_row_prices is None
+            or self._first_slot_of_dp is None
+            or self._first_matrix is None
+            or self._ctx_goal_node is None
+            or self._ctx_ground is None
+            or self._ctx_lane_fold is None
+            or self._ctx_exact_fold is None
+        ):
+            return -math.inf
+        if paid.dtype != np.int64:
+            paid = np.asarray(paid, dtype=np.int64)
+        return float(
+            _suffix_floor_indexed_kernel(
+                node,
+                context,
+                stamp,
+                length,
+                positive_paid,
+                paid,
+                terminal,
+                first,
+                heading,
+                self._node_to_dp,
+                self._ctx_valid,
+                self._ctx_goal_node,
+                self._ctx_ground,
+                self._ctx_lane_fold,
+                self._ctx_exact_fold,
+                self.table,
+                self._first_slot_of_dp,
+                self._first_matrix,
+                self.sink_units,
+                self._suffix_row_prices,
+                self._sink_row_prices,
+                self.base_tick,
+                self.ticks,
+                self.n_headings,
+                self._withheld_suffix_units,
+                self._withheld_sink_units,
+                self.quantum,
+                self.coeff_pos,
+                self.coeff_neg,
+                self.reference,
+                self.max_length,
+                self._negative,
+                self._combined_guard,
+            )
+        )
 
     def floor_ids(
         self,
@@ -841,72 +1971,51 @@ class SuffixTableBound:
         exact_fold = self.pair_fold_m.get((oi, di, goal))
         if exact_fold is None or lane_fold is None or fold_m is None or dep > self.last_departure:
             return -math.inf
-        if not (math.isfinite(stamp) and math.isfinite(length) and math.isfinite(positive_paid)):
+        if (
+            self._suffix_row_prices is None
+            or self._sink_row_prices is None
+            or self._first_slot_of_dp is None
+            or self._first_matrix is None
+        ):
             return -math.inf
-        rounded_stamp = round(stamp)
-        if abs(stamp - rounded_stamp) > 1e-9:
-            return -math.inf
-        tick = int(rounded_stamp) - self.base_tick
-        if tick < 0 or tick >= self.ticks:
-            return -math.inf
-
-        if terminal:
-            if cell != goal:
-                return -math.inf
-            raw_units = int(self.sink_units[tick])
-            withheld = self._withheld_sink_units
-            row_prices = self._sink_row_prices
-            active_fold = exact_fold
-        else:
-            dp_node = self.cell_ids.get(cell)
-            if dp_node is None:
-                return -math.inf
-            if first:
-                first_arr = self.first_step_table.get(dp_node)
-                raw_units = int(first_arr[tick]) if first_arr is not None else int(self.table[tick, dp_node].min())
-            else:
-                dp_heading = heading - 1
-                if dp_heading < 0 or dp_heading >= self.n_headings:
-                    return -math.inf
-                raw_units = int(self.table[tick, dp_node, dp_heading])
-            withheld = self._withheld_suffix_units
-            row_prices = self._suffix_row_prices
-            active_fold = lane_fold
-
-        if raw_units >= INF:
-            return math.inf if length <= self.max_length + 1e-7 else -math.inf
-
-        eff_units = raw_units - withheld if raw_units > withheld else 0
-        if row_prices is None:
-            return -math.inf
-        n_paid = int(paid.shape[0])
-        if n_paid == 0:
-            interior_positive = positive_paid if positive_paid > 0.0 else 0.0
-        else:
-            ov = float(row_prices[paid].sum())
-            if ov <= 0.0:
-                interior_positive = positive_paid if positive_paid > 0.0 else 0.0
-            else:
-                # Upper-bound floating-point sum of live suffix-overlapping rows so subtraction rounds down.
-                ov_up = ov + (n_paid + 2) * math.ulp(ov)
-                interior_positive = (
-                    max(0.0, math.nextafter(positive_paid - ov_up, -math.inf))
-                    if positive_paid > ov_up
-                    else 0.0
-                )
-
-        s1 = math.nextafter(length + active_fold, -math.inf)
-        delta_m = math.nextafter(s1 - self.reference, -math.inf)
-        coeff = self.coeff_pos if delta_m >= 0.0 else self.coeff_neg
-        air_offset = math.nextafter(coeff * delta_m, -math.inf)
-        rem_value = math.nextafter(eff_units * self.quantum, -math.inf)
-
-        total = math.nextafter(ground + air_offset, -math.inf)
-        total = math.nextafter(total + rem_value, -math.inf)
-        total = math.nextafter(total + interior_positive, -math.inf)
-        total = math.nextafter(total + self._negative, -math.inf)
-        total = math.nextafter(total - self._combined_guard, -math.inf)
-        return total if math.isfinite(total) else -math.inf
+        dp_node = self.cell_ids.get(cell, -1) if not terminal else 0
+        at_goal = cell == goal
+        active_fold = exact_fold if terminal else lane_fold
+        if paid.dtype != np.int64:
+            paid = np.asarray(paid, dtype=np.int64)
+        return float(
+            _suffix_floor_eval_kernel(
+                self.table,
+                self._first_slot_of_dp,
+                self._first_matrix,
+                self.sink_units,
+                self._suffix_row_prices,
+                self._sink_row_prices,
+                paid,
+                dp_node,
+                at_goal,
+                terminal,
+                first,
+                heading,
+                stamp,
+                length,
+                positive_paid,
+                ground,
+                active_fold,
+                self.base_tick,
+                self.ticks,
+                self.n_headings,
+                self._withheld_suffix_units,
+                self._withheld_sink_units,
+                self.quantum,
+                self.coeff_pos,
+                self.coeff_neg,
+                self.reference,
+                self.max_length,
+                self._negative,
+                self._combined_guard,
+            )
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1049,20 +2158,73 @@ def _certificates_with_handoff(
 
     quantum = 2.0**-34
     scale = Fraction(quantum)
-    units = {row: int(Fraction(price) // scale) for row, price in prices.items() if price > 0.0}
-    positive_keys = frozenset(row for row, value in units.items() if value)
+    units = {
+        row: (int(math.ldexp(price, 34)) if price < 1e200 else int(Fraction(price) // scale))
+        for row, price in prices.items()
+        if price > 0.0
+    }
     _require(sum(units.values()) * quantum + 20_000.0 < (2**52) * quantum, "unit_sum_overflow")
 
-    # Index active positive rows once by spatial cell or terminal id for fast slice filtering.
-    priced_by_space: dict[tuple[int, int, int], dict[int, RowKey]] = defaultdict(dict)
-    priced_by_term: dict[Hashable, dict[int, RowKey]] = defaultdict(dict)
-    for row in positive_keys:
+    # Index active positive rows into dense int32 IDs once per DP check for CSR evaluation.
+    pos_rows: list[RowKey] = []
+    pos_units_list: list[int] = []
+    priced_space_entries: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    priced_term_entries: dict[Hashable, list[tuple[int, int]]] = defaultdict(list)
+    space_to_id = dp_static.space_to_id
+    max_priced_sid = -1
+    for row, value in units.items():
+        if not value:
+            continue
+        rid = len(pos_rows)
+        pos_rows.append(row)
+        pos_units_list.append(value)
         if row[0] == "cell":
-            priced_by_space[(row[1], row[2], row[3])][row[4]] = row
+            sp = (row[1], row[2], row[3])
+            sid = space_to_id.get(sp)
+            if sid is None:
+                sid = len(space_to_id)
+                space_to_id[sp] = sid
+            if sid > max_priced_sid:
+                max_priced_sid = sid
+            priced_space_entries[sid].append((row[4], rid))
         elif row[0] == "term":
-            priced_by_term[row[1]][row[2]] = row
+            priced_term_entries[row[1]].append((row[2], rid))
         else:
             _require(False, "unsupported_row_kind")
+    n_pos = len(pos_rows)
+    pos_units = np.asarray(pos_units_list, dtype=np.int64) if pos_rows else _EMPTY_I64
+    n_priced_sids = max_priced_sid + 1
+    space_row_offsets = np.zeros(n_priced_sids + 1, dtype=np.int32)
+    if priced_space_entries:
+        total_cell_rows = 0
+        for sid, entries in priced_space_entries.items():
+            space_row_offsets[sid + 1] = len(entries)
+            total_cell_rows += len(entries)
+        np.cumsum(space_row_offsets, out=space_row_offsets)
+        space_row_steps = np.empty(total_cell_rows, dtype=np.int32)
+        space_row_rids = np.empty(total_cell_rows, dtype=np.int32)
+        for sid, entries in priced_space_entries.items():
+            if len(entries) > 1:
+                entries.sort()
+            pos = int(space_row_offsets[sid])
+            for step_v, rid_v in entries:
+                space_row_steps[pos] = step_v
+                space_row_rids[pos] = rid_v
+                pos += 1
+    else:
+        space_row_steps = _EMPTY_I32
+        space_row_rids = _EMPTY_I32
+    priced_term_arrays: dict[Hashable, tuple[np.ndarray, np.ndarray]] = {}
+    for term_id, entries in priced_term_entries.items():
+        entries.sort()
+        priced_term_arrays[term_id] = (
+            np.asarray([e[0] for e in entries], dtype=np.int32),
+            np.asarray([e[1] for e in entries], dtype=np.int32),
+        )
+    seen_stamp = np.zeros(max(1, n_pos), dtype=np.int32)
+    stamp_cursor = 0
+    suffix_mask = np.zeros(n_pos, dtype=np.uint8) if n_pos else _EMPTY_U8
+    sink_mask = np.zeros(n_pos, dtype=np.uint8) if n_pos else _EMPTY_U8
 
     base_tick = dp_static.base_tick
     last_root = (last_departure + fg.takeoff_steps[0] + max(steps for _, _, steps in graph.origins)) * 4
@@ -1173,121 +2335,135 @@ def _certificates_with_handoff(
         dp_static.fold_by_contrib[contribution] = cached_fold
     endpoint_lengths, lane_fold_m, pair_fold_m, dest_fold_delta_units = cached_fold
 
-    suffix_keys_acc: set[RowKey] = set()
-    sink_keys_acc: set[RowKey] = set()
-    empty_series: list[frozenset[RowKey]] = [_EMPTY_FROZENSET] * ticks
-    ds_windows_cache: dict[tuple[float, ...], list[tuple[tuple[int, int], ...]]] = {}
-    claim_series_cache: dict[tuple[int, int, bool], list[frozenset[RowKey]] | None] = {}
+    claim_series_cache: dict[tuple[int, int, bool], tuple[np.ndarray, np.ndarray]] = {}
+    claim_series_blocked: set[tuple[int, int, bool]] = set()
+    ds_windows_cache = dp_static.ds_windows_cache
+    persistent_timing = options.persistent_timing_cache
+    snap_s = options.arrival_snap_s
+    speed_frac = options.speed_fraction
+    dt_f = float(cfg.dt_s)
+    buf_f = float(cfg.time_buffer_s)
 
-    def ds_windows(ds: tuple[float, ...], step_ticks: int) -> list[tuple[tuple[int, int], ...]]:
-        """Compute and validate subpart reservation period windows per integer clock once per ds."""
+    def ds_windows_arrays(ds: tuple[float, ...], step_ticks: int) -> tuple[np.ndarray, np.ndarray]:
+        """Compute, validate, and incrementally extend subpart reservation period arrays per clock."""
         cached_w = ds_windows_cache.get(ds)
-        if cached_w is not None:
-            return cached_w
-        persistent_timing = options.persistent_timing_cache
-        snap_s = options.arrival_snap_s
-        speed_frac = options.speed_fraction
-        dt_f = float(cfg.dt_s)
-        buf_f = float(cfg.time_buffer_s)
-        windows: list[tuple[tuple[int, int], ...]] = []
-        for clock in range(base_tick, horizon + 1):
+        n_parts = len(ds)
+        cached_ticks = 0 if cached_w is None else int(cached_w[0].shape[0])
+        if cached_ticks >= ticks:
             _check_deadline(deadline)
+            assert cached_w is not None
+            return cached_w[0][:ticks], cached_w[1][:ticks]
+        new_starts = np.empty((ticks, n_parts), dtype=np.int32)
+        new_stops = np.empty((ticks, n_parts), dtype=np.int32)
+        if cached_ticks > 0 and cached_w is not None:
+            new_starts[:cached_ticks] = cached_w[0]
+            new_stops[:cached_ticks] = cached_w[1]
+        for clock in range(base_tick + cached_ticks, horizon + 1):
+            _check_deadline(deadline)
+            t_idx = clock - base_tick
             if persistent_timing:
                 ends, firsts, stops = get_timing(float(clock), ds, snap_s, speed_frac, dt_f, buf_f)
                 _require(float(ends[-1]) == clock + step_ticks, "suffix_clock_drift")
-                windows.append(tuple((int(a), int(b)) for a, b in zip(firsts, stops, strict=True)))
+                new_starts[t_idx] = firsts
+                new_stops[t_idx] = stops
             else:
                 stamp = float(clock)
-                part_wins = []
-                for arrival in edge_end_times(stamp, ds, snap_s, speed_frac):
+                for p_idx, arrival in enumerate(edge_end_times(stamp, ds, snap_s, speed_frac)):
                     periods = terminal_claim_steps(stamp - buf_f, arrival + buf_f, cfg)
-                    part_wins.append((periods.start, periods.stop))
+                    new_starts[t_idx, p_idx] = periods.start
+                    new_stops[t_idx, p_idx] = periods.stop
                     stamp = arrival
                 _require(stamp == clock + step_ticks, "suffix_clock_drift")
-                windows.append(tuple(part_wins))
-        ds_windows_cache[ds] = windows
-        return windows
+        ds_windows_cache[ds] = (new_starts, new_stops)
+        return new_starts, new_stops
 
-    def claim_series(source: int, end: int, is_last: bool) -> list[frozenset[RowKey]] | None:
-        """Return every exact positive row claimed by one suffix edge at each integer tick."""
+    def claim_series(source: int, end: int, is_last: bool) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return per-tick CSR positive row IDs claimed by one suffix edge, or None if blocked."""
+        nonlocal stamp_cursor
         key = (source, end, is_last)
-        if key in claim_series_cache:
-            return claim_series_cache[key]
+        cached = claim_series_cache.get(key)
+        if cached is not None:
+            return cached
+        if key in claim_series_blocked:
+            return None
         _check_deadline(deadline)
         static_edge = _static_edge_footprints(graph, dp_static, source, end, False, is_last)
         if static_edge is None:
-            claim_series_cache[key] = None
+            claim_series_blocked.add(key)
             return None
         ds, step_ticks, footprints = static_edge
-        windows = ds_windows(ds, step_ticks)
-        part_maps = tuple(
-            tuple(priced_by_space[sp] for sp in fp if sp in priced_by_space)
-            for fp in footprints
+        win_starts, win_stops = ds_windows_arrays(ds, step_ticks)
+        part_offsets, part_space_ids = _edge_footprint_ids(dp_static, key, footprints)
+        if n_priced_sids == 0 or not _any_priced_space_kernel(part_space_ids, space_row_offsets):
+            claim_series_cache[key] = _EMPTY_CSR
+            return _EMPTY_CSR
+        active_list = [
+            p_idx
+            for p_idx in range(len(footprints))
+            if _any_priced_space_kernel(
+                part_space_ids[int(part_offsets[p_idx]):int(part_offsets[p_idx + 1])],
+                space_row_offsets,
+            )
+        ]
+        active_parts = np.asarray(active_list, dtype=np.int32)
+        offsets, rids, stamp_cursor = _build_edge_claim_csr_kernel(
+            win_starts, win_stops, part_offsets, part_space_ids, active_parts,
+            space_row_offsets, space_row_steps, space_row_rids,
+            suffix_mask, seen_stamp, stamp_cursor,
         )
-        if not any(part_maps):
-            claim_series_cache[key] = empty_series
-            return empty_series
-        active_parts = tuple((idx, maps) for idx, maps in enumerate(part_maps) if maps)
-        result: list[frozenset[RowKey]] = []
-        for win_row in windows:
-            rows: set[RowKey] = set()
-            for part_idx, maps in active_parts:
-                first_step, stop_step = win_row[part_idx]
-                for step_idx in range(first_step, stop_step):
-                    for step_map in maps:
-                        hit = step_map.get(step_idx)
-                        if hit is not None:
-                            rows.add(hit)
-            frozen = frozenset(rows) if rows else _EMPTY_FROZENSET
-            result.append(frozen)
-            if frozen:
-                suffix_keys_acc.update(frozen)
-        claim_series_cache[key] = result
-        return result
+        csr_entry = (offsets, rids) if rids.shape[0] else _EMPTY_CSR
+        claim_series_cache[key] = csr_entry
+        return csr_entry
 
     sink_spec = dp_static.sink_endpoint
     if sink_spec.term_id is not None:
-        sink_term_map = priced_by_term.get(sink_spec.term_id)
-        sink_cell_maps: tuple[dict[int, RowKey], ...] = ()
+        sink_term_arr = priced_term_arrays.get(sink_spec.term_id)
+        sink_has_prices = sink_term_arr is not None
     else:
-        sink_term_map = None
-        sink_cell_maps = tuple(
-            priced_by_space[sp] for sp in sink_spec.spatial_cells if sp in priced_by_space
+        sink_term_arr = None
+        sink_has_prices = n_priced_sids > 0 and _any_priced_space_kernel(
+            dp_static.sink_space_ids, space_row_offsets,
         )
-    if (sink_spec.term_id is not None and not sink_term_map) or (
-        sink_spec.term_id is None and not sink_cell_maps
-    ):
-        sink_rows = empty_series
+    if not sink_has_prices:
+        sink_offsets = _EMPTY_I32
+        sink_rids = _EMPTY_I32
         sink_units = np.zeros(ticks, dtype=np.int64)
+        has_sink = False
     else:
-        sink_rows = []
-        sink_hover_s = sink_spec.hover_s
-        sink_dwell_s = sink_spec.dwell_s
-        for clock in range(base_tick, horizon + 1):
+        cached_sp = dp_static.sink_period_cache
+        cached_n = 0 if cached_sp is None else int(cached_sp[0].shape[0])
+        if cached_n >= ticks:
             _check_deadline(deadline)
-            t0 = float(clock)
-            t1 = t0 + sink_hover_s + sink_dwell_s
-            periods = terminal_claim_steps(t0, t1, cfg)
-            if sink_term_map is not None:
-                s_rows = frozenset(
-                    hit for s in periods if (hit := sink_term_map.get(s)) is not None
-                )
-            else:
-                rows_set: set[RowKey] = set()
-                for s in periods:
-                    for step_map in sink_cell_maps:
-                        hit = step_map.get(s)
-                        if hit is not None:
-                            rows_set.add(hit)
-                s_rows = frozenset(rows_set) if rows_set else _EMPTY_FROZENSET
-            sink_rows.append(s_rows)
-            if s_rows:
-                sink_keys_acc.update(s_rows)
-                suffix_keys_acc.update(s_rows)
-        sink_units = np.asarray(
-            [sum(units[r] for r in rows) if rows else 0 for rows in sink_rows],
-            dtype=np.int64,
-        )
+            assert cached_sp is not None
+            sink_p_starts = cached_sp[0][:ticks]
+            sink_p_stops = cached_sp[1][:ticks]
+        else:
+            sink_p_starts = np.empty(ticks, dtype=np.int32)
+            sink_p_stops = np.empty(ticks, dtype=np.int32)
+            if cached_n > 0 and cached_sp is not None:
+                sink_p_starts[:cached_n] = cached_sp[0]
+                sink_p_stops[:cached_n] = cached_sp[1]
+            sink_dur = sink_spec.hover_s + sink_spec.dwell_s
+            for clock in range(base_tick + cached_n, horizon + 1):
+                _check_deadline(deadline)
+                t_idx = clock - base_tick
+                t0 = float(clock)
+                periods = terminal_claim_steps(t0, t0 + sink_dur, cfg)
+                sink_p_starts[t_idx] = periods.start
+                sink_p_stops[t_idx] = periods.stop
+            dp_static.sink_period_cache = (sink_p_starts, sink_p_stops)
+        if sink_term_arr is not None:
+            sink_offsets, sink_rids, sink_units = _build_endpoint_term_csr_kernel(
+                sink_p_starts, sink_p_stops, sink_term_arr[0], sink_term_arr[1],
+                pos_units, sink_mask, suffix_mask,
+            )
+        else:
+            sink_offsets, sink_rids, sink_units, stamp_cursor = _build_endpoint_space_csr_kernel(
+                sink_p_starts, sink_p_stops, dp_static.sink_space_ids,
+                space_row_offsets, space_row_steps, space_row_rids,
+                pos_units, sink_mask, suffix_mask, seen_stamp, stamp_cursor,
+            )
+        has_sink = bool(sink_rids.shape[0])
 
     def sequences(
         length: int, end: int, next_offset: int | None = None,
@@ -1312,18 +2488,51 @@ def _certificates_with_handoff(
 
     orig_spec = dp_static.origin_endpoint
     if orig_spec.term_id is not None:
-        orig_term_map = priced_by_term.get(orig_spec.term_id)
-        orig_cell_maps: tuple[dict[int, RowKey], ...] = ()
+        orig_term_arr = priced_term_arrays.get(orig_spec.term_id)
+        orig_has_prices = orig_term_arr is not None
     else:
-        orig_term_map = None
-        orig_cell_maps = tuple(
-            priced_by_space[sp] for sp in orig_spec.spatial_cells if sp in priced_by_space
+        orig_term_arr = None
+        orig_has_prices = n_priced_sids > 0 and _any_priced_space_kernel(
+            dp_static.origin_space_ids, space_row_offsets,
         )
-    orig_has_prices = (
-        bool(orig_term_map) if orig_spec.term_id is not None else bool(orig_cell_maps)
-    )
     orig_hover_s = orig_spec.hover_s
     orig_dwell_s = orig_spec.dwell_s
+    orig_offsets = _EMPTY_I32
+    orig_rids = _EMPTY_I32
+    if orig_has_prices:
+        n_deps = max(0, last_departure - fg.base_step + 1)
+        cached_op = dp_static.orig_period_cache
+        cached_nd = 0 if cached_op is None else int(cached_op[0].shape[0])
+        if cached_nd >= n_deps:
+            _check_deadline(deadline)
+            assert cached_op is not None
+            orig_p_starts = cached_op[0][:n_deps]
+            orig_p_stops = cached_op[1][:n_deps]
+        else:
+            orig_p_starts = np.empty(n_deps, dtype=np.int32)
+            orig_p_stops = np.empty(n_deps, dtype=np.int32)
+            if cached_nd > 0 and cached_op is not None:
+                orig_p_starts[:cached_nd] = cached_op[0]
+                orig_p_stops[:cached_nd] = cached_op[1]
+            orig_dur = orig_hover_s + orig_dwell_s
+            for d_idx in range(cached_nd, n_deps):
+                _check_deadline(deadline)
+                t0_orig = (fg.base_step + d_idx) * 4.0
+                periods = terminal_claim_steps(t0_orig, t0_orig + orig_dur, cfg)
+                orig_p_starts[d_idx] = periods.start
+                orig_p_stops[d_idx] = periods.stop
+            dp_static.orig_period_cache = (orig_p_starts, orig_p_stops)
+        if orig_term_arr is not None:
+            orig_offsets, orig_rids, _ = _build_endpoint_term_csr_kernel(
+                orig_p_starts, orig_p_stops, orig_term_arr[0], orig_term_arr[1],
+                pos_units, _EMPTY_U8, _EMPTY_U8,
+            )
+        else:
+            orig_offsets, orig_rids, _, stamp_cursor = _build_endpoint_space_csr_kernel(
+                orig_p_starts, orig_p_stops, dp_static.origin_space_ids,
+                space_row_offsets, space_row_steps, space_row_rids,
+                pos_units, _EMPTY_U8, _EMPTY_U8, seen_stamp, stamp_cursor,
+            )
 
     for suffix_links, prefix_links in zip(suffix_depths, prefixes, strict=True):
         _check_deadline(deadline)
@@ -1352,32 +2561,36 @@ def _certificates_with_handoff(
                 seed_headings = np.flatnonzero(allowed[:, j])
                 suffix_catalog[src].append((d_idx, sequence))
                 elapsed = 0
-                arrays: list[tuple[int, list[frozenset[RowKey]]]] = []
                 suffix_cost = dest_delta
+                e0 = e1 = e2 = e3 = 0
+                s0_off = s0_rid = s1_off = s1_rid = s2_off = s2_rid = s3_off = s3_rid = _EMPTY_I32
+                n_series = 0
                 for source, end, edge_j, _edge, is_last in sequence:
                     series = claim_series(source, end, is_last)
                     _require(series is not None, "missing_suffix_series")
                     assert series is not None
-                    arrays.append((elapsed, series))
+                    if series is not _EMPTY_CSR:
+                        off_arr, rid_arr = series
+                        if n_series == 0:
+                            e0, s0_off, s0_rid = elapsed, off_arr, rid_arr
+                        elif n_series == 1:
+                            e1, s1_off, s1_rid = elapsed, off_arr, rid_arr
+                        elif n_series == 2:
+                            e2, s2_off, s2_rid = elapsed, off_arr, rid_arr
+                        else:
+                            e3, s3_off, s3_rid = elapsed, off_arr, rid_arr
+                        n_series += 1
                     elapsed += int(durations[source, edge_j])
                     suffix_cost += int(costs[source, edge_j])
                 if elapsed >= ticks:
                     continue
-                if all(series is empty_series for _, series in arrays) and sink_rows is empty_series:
-                    values = np.full(ticks - elapsed, suffix_cost, dtype=np.int64)
-                else:
-                    values = np.asarray([
-                        suffix_cost + sum(
-                            units[r] for r in sink_rows[tick + elapsed].union(
-                                *(series[tick + offset] for offset, series in arrays),
-                            )
-                        )
-                        for tick in range(ticks - elapsed)
-                    ], dtype=np.int64)
-                for heading in seed_headings:
-                    current = table[: len(values), src, heading]
-                    np.minimum(current, values, out=current)
-                active[: len(values), src] = 1
+                stamp_cursor = _seed_suffix_sequence_kernel(
+                    table, active, src, seed_headings, ticks - elapsed, suffix_cost, pos_units,
+                    has_sink, sink_offsets, sink_rids, sink_units, elapsed, n_series,
+                    e0, s0_off, s0_rid, e1, s1_off, s1_rid,
+                    e2, s2_off, s2_rid, e3, s3_off, s3_rid,
+                    seen_stamp, stamp_cursor,
+                )
         propagate(table, active, min_ticks_to_goal, targets, durations, costs, headings, allowed)
 
         if retain_bound and suffix_links == 1 and captured_bound is None:
@@ -1400,8 +2613,16 @@ def _certificates_with_handoff(
                 table=table,
                 first_step_table=first_step_table,
                 sink_units=sink_units,
-                suffix_keys=frozenset(suffix_keys_acc),
-                sink_keys=frozenset(sink_keys_acc),
+                suffix_keys=(
+                    frozenset(pos_rows[int(i)] for i in np.flatnonzero(suffix_mask))
+                    if n_pos
+                    else _EMPTY_FROZENSET
+                ),
+                sink_keys=(
+                    frozenset(pos_rows[int(i)] for i in np.flatnonzero(sink_mask))
+                    if n_pos
+                    else _EMPTY_FROZENSET
+                ),
                 units=units,
                 lane_fold_m=lane_fold_m,
                 cell_ids=cell_ids,
@@ -1419,33 +2640,39 @@ def _certificates_with_handoff(
                 pair_fold_m=pair_fold_m,
             )
 
-        stage_suffix_keys = frozenset(suffix_keys_acc)
-        prefix_rows_cache: dict[tuple[int, int, int, int, bool], frozenset[RowKey] | None] = {}
+        stage_suffix_mask = suffix_mask.copy() if n_pos else _EMPTY_U8
+        prefix_rows_cache: dict[tuple[int, int, int, int, bool], frozenset[int] | None] = {}
+        prefix_blocked: set[tuple[int, int, bool]] = set()
 
-        def prefix_rows(source: int, edge: int, target: int, tick: int, first: bool) -> frozenset[RowKey] | None:
-            """Price exact source-role volumes outside every row the active stage's suffix could charge."""
+        def prefix_rows(source: int, edge: int, target: int, tick: int, first: bool) -> frozenset[int] | None:
+            """Price exact non-suffix positive row IDs for one prefix corridor link."""
+            nonlocal stamp_cursor
             p_key = (source, edge, target, tick, first)
-            if p_key in prefix_rows_cache:
-                return prefix_rows_cache[p_key]
+            cached_p = prefix_rows_cache.get(p_key)
+            if cached_p is not None:
+                return cached_p
+            ef_key = (source, target, first, False)
+            if ef_key in prefix_blocked:
+                prefix_rows_cache[p_key] = None
+                return None
             static_edge = _static_edge_footprints(graph, dp_static, source, target, first, False)
             if static_edge is None:
+                prefix_blocked.add(ef_key)
                 prefix_rows_cache[p_key] = None
                 return None
             ds, step_ticks, footprints = static_edge
             _require(step_ticks == int(durations[source, edge]), "prefix_clock_drift")
-            win_row = ds_windows(ds, step_ticks)[tick]
-            rows: set[RowKey] = set()
-            for part_idx, fp in enumerate(footprints):
-                first_step, stop_step = win_row[part_idx]
-                for sp in fp:
-                    step_map = priced_by_space.get(sp)
-                    if step_map is None:
-                        continue
-                    for step_idx in range(first_step, stop_step):
-                        hit = step_map.get(step_idx)
-                        if hit is not None and hit not in stage_suffix_keys:
-                            rows.add(hit)
-            res = frozenset(rows) if rows else _EMPTY_FROZENSET
+            win_starts, win_stops = ds_windows_arrays(ds, step_ticks)
+            part_offsets, part_space_ids = _edge_footprint_ids(dp_static, ef_key, footprints)
+            if n_priced_sids == 0 or not _any_priced_space_kernel(part_space_ids, space_row_offsets):
+                prefix_rows_cache[p_key] = _EMPTY_INT_FROZENSET
+                return _EMPTY_INT_FROZENSET
+            rids_arr, stamp_cursor = _collect_non_suffix_edge_rids_kernel(
+                win_starts[tick], win_stops[tick], part_offsets, part_space_ids,
+                space_row_offsets, space_row_steps, space_row_rids,
+                stage_suffix_mask, seen_stamp, stamp_cursor,
+            )
+            res = frozenset(rids_arr.tolist()) if rids_arr.shape[0] else _EMPTY_INT_FROZENSET
             prefix_rows_cache[p_key] = res
             return res
 
@@ -1454,11 +2681,12 @@ def _certificates_with_handoff(
             tick: int,
             heading: int | None,
             remaining: int,
-            charged: frozenset[RowKey],
+            charged: frozenset[int],
+            charged_sum: int,
             physical: int,
             best: int,
             path: tuple[int, ...],
-        ) -> tuple[int, tuple[tuple[int, ...], int, int, frozenset[RowKey]] | None]:
+        ) -> tuple[int, tuple[tuple[int, ...], int, int, frozenset[int]] | None]:
             """
             Search initial cruise links with branch-and-bound against the reverse suffix table.
 
@@ -1468,7 +2696,8 @@ def _certificates_with_handoff(
             - tick (int): 0-based clock offset from base_tick at source.
             - heading (int | None): incoming 0-based turn-class index, or None at takeoff root.
             - remaining (int): remaining prefix links to expand (>= 1).
-            - charged (frozenset[RowKey]): non-suffix positive rows accumulated along this prefix.
+            - charged (frozenset[int]): non-suffix positive row IDs accumulated along this prefix.
+            - charged_sum (int): cached quantized unit sum of ``charged``.
             - physical (int): quantized physical air cost accumulated along this prefix.
             - best (int): active branch-and-bound upper cutoff in integer units.
             - path (tuple[int, ...]): DP cell indices visited from the takeoff root through source.
@@ -1491,13 +2720,15 @@ def _certificates_with_handoff(
                 if _static_edge_footprints(graph, dp_static, source, int(target), heading is None, False) is None:
                     continue
                 paid = charged
+                paid_sum = charged_sum
                 if prefix_links:
                     p_rows = prefix_rows(source, j, target, tick, heading is None)
                     _require(p_rows is not None, "missing_prefix_rows")
                     assert p_rows is not None
                     if p_rows:
                         paid = charged.union(p_rows)
-                optimistic = lower + sum(units[r] for r in paid)
+                        paid_sum = sum(pos_units_list[r] for r in paid)
+                optimistic = lower + paid_sum
                 if optimistic >= best:
                     continue
                 next_path = (*path, int(target))
@@ -1506,7 +2737,7 @@ def _certificates_with_handoff(
                     best = optimistic
                 else:
                     value, found = best_prefix(
-                        int(target), nt, int(headings[j]), remaining - 1, paid, spent, best, next_path,
+                        int(target), nt, int(headings[j]), remaining - 1, paid, paid_sum, spent, best, next_path,
                     )
                     if found is not None:
                         best, selected = value, found
@@ -1516,28 +2747,31 @@ def _certificates_with_handoff(
         root_floor = math.inf
         root: tuple[int, int | None] | None = None
         legal_roots = 0
-        winning_first: tuple[tuple[int, ...], int, int, frozenset[RowKey]] | None = None
-        for departure in range(fg.base_step, last_departure + 1):
+        winning_first: tuple[tuple[int, ...], int, int, frozenset[int]] | None = None
+        for dep_idx, departure in enumerate(range(fg.base_step, last_departure + 1)):
             _check_deadline(deadline)
             ground_steps = (departure - fg.base_step) * 4
-            if not orig_has_prices:
-                origin_pos = _EMPTY_FROZENSET
+            if not orig_has_prices or orig_rids.shape[0] == 0:
+                origin_pos = _EMPTY_INT_FROZENSET
+                origin_pos_sum = 0
             else:
-                t0_orig = departure * 4.0
-                periods = terminal_claim_steps(t0_orig, t0_orig + orig_hover_s + orig_dwell_s, cfg)
-                o_set: set[RowKey] = set()
-                if orig_term_map is not None:
-                    for s in periods:
-                        hit = orig_term_map.get(s)
-                        if hit is not None and hit not in stage_suffix_keys:
-                            o_set.add(hit)
+                o_lo = int(orig_offsets[dep_idx])
+                o_hi = int(orig_offsets[dep_idx + 1])
+                if o_lo >= o_hi:
+                    origin_pos = _EMPTY_INT_FROZENSET
+                    origin_pos_sum = 0
                 else:
-                    for s in periods:
-                        for step_map in orig_cell_maps:
-                            hit = step_map.get(s)
-                            if hit is not None and hit not in stage_suffix_keys:
-                                o_set.add(hit)
-                origin_pos = frozenset(o_set) if o_set else _EMPTY_FROZENSET
+                    o_filtered = [
+                        int(orig_rids[idx])
+                        for idx in range(o_lo, o_hi)
+                        if not stage_suffix_mask[int(orig_rids[idx])]
+                    ]
+                    if o_filtered:
+                        origin_pos = frozenset(o_filtered)
+                        origin_pos_sum = sum(pos_units_list[r] for r in origin_pos)
+                    else:
+                        origin_pos = _EMPTY_INT_FROZENSET
+                        origin_pos_sum = 0
             origin_phys = 0
             for lane, cell, lane_steps in graph.origins:
                 start_clock = (departure + fg.takeoff_steps[0] + lane_steps) * 4
@@ -1555,6 +2789,7 @@ def _certificates_with_handoff(
                     None,
                     max(1, prefix_links),
                     origin_pos,
+                    origin_pos_sum,
                     origin_phys,
                     best_total - correction,
                     (source,),
@@ -1590,7 +2825,10 @@ def _certificates_with_handoff(
             yield record, None, captured_bound
             continue
 
-        prefix_nodes, tick, heading, prefix_paid = winning_first
+        prefix_nodes, tick, heading, prefix_paid_ids = winning_first
+        prefix_paid = (
+            frozenset(pos_rows[r] for r in prefix_paid_ids) if prefix_paid_ids else _EMPTY_FROZENSET
+        )
         node = prefix_nodes[-1]
         path = [cells[i] for i in prefix_nodes]
         witness_charged: set[RowKey] = set()
@@ -1618,22 +2856,29 @@ def _certificates_with_handoff(
                 if tick + total_ticks >= ticks:
                     continue
                 elapsed = 0
-                charged: set[RowKey] = set()
+                charged_ids: set[int] = set()
                 air_cost = dest_fold_delta_units[d_idx]
                 for source, end, j, _edge, is_last in sequence:
                     series = claim_series(source, end, is_last)
                     _require(series is not None, "missing_witness_series")
                     assert series is not None
-                    charged.update(series[tick + elapsed])
+                    if series is not _EMPTY_CSR:
+                        s_off, s_rid = series
+                        t_idx = tick + elapsed
+                        charged_ids.update(s_rid[int(s_off[t_idx]):int(s_off[t_idx + 1])].tolist())
                     elapsed += int(durations[source, j])
                     air_cost += int(costs[source, j])
                 if tick + elapsed >= ticks:
                     continue
-                charged.update(sink_rows[tick + elapsed])
-                if air_cost + sum(units[r] for r in charged) == value:
+                if has_sink:
+                    t_idx = tick + elapsed
+                    charged_ids.update(
+                        sink_rids[int(sink_offsets[t_idx]):int(sink_offsets[t_idx + 1])].tolist()
+                    )
+                if air_cost + sum(pos_units_list[r] for r in charged_ids) == value:
                     path.extend(cells[end] for _, end, _, _, _ in sequence)
                     tick += elapsed
-                    witness_charged = charged
+                    witness_charged = {pos_rows[r] for r in charged_ids}
                     winning_di = dest_entries[d_idx][0]
                     found = True
                     break

@@ -39,6 +39,7 @@ from .zeta_pool import (
     build_seed_columns,
     search_label_cap,
 )
+from . import zeta_pool as _zeta_pool_mod
 
 
 @dataclass(frozen=True)
@@ -269,10 +270,37 @@ def solve_zeta(
     bound_lookups = bound_pruned = 0
     lp_current = False
     workers = ZetaPricingPool(graphs, params) if params.n_pricing_workers and graphs else None
+    is_real_pool = isinstance(workers, _zeta_pool_mod.ZetaPricingPool)
+    if is_real_pool:
+        assert workers is not None
+        workers._work_stealing = True
+        workers._async_settle = True
     try:
         seed_started = time.monotonic()
+        ingested_seed_fids: set[int] = set()
+
+        def _ingest_seed(fid: int, seed_result: Any) -> None:
+            nonlocal seed_count
+            if fid in ingested_seed_fids:
+                return
+            ingested_seed_fids.add(fid)
+            for column in seed_result.columns:
+                if column in seen:
+                    continue
+                master.add_column(column)
+                seen.add(column)
+                pool_by_flight[fid].append(column)
+                seed_count += 1
+            if seed_result.provided_primary is not None:
+                provided_primary[fid] = seed_result.provided_primary
+
         if workers is not None:
-            seed_sweep = workers.run_seed_sweep(seed_columns or {}, forbidden, pricing_deadline)
+            if is_real_pool:
+                seed_sweep = workers.run_seed_sweep(
+                    seed_columns or {}, forbidden, pricing_deadline, on_ordered_seed=_ingest_seed,
+                )
+            else:
+                seed_sweep = workers.run_seed_sweep(seed_columns or {}, forbidden, pricing_deadline)
             seed_results = seed_sweep.results
             seed_failure = seed_sweep.failure
             seed_records = list(seed_sweep.flight_records)
@@ -302,15 +330,7 @@ def solve_zeta(
                     break
             seed_results = tuple(serial_seeds)
         for flight_id, seed in seed_results:
-            for column in seed.columns:
-                if column in seen:
-                    continue
-                master.add_column(column)
-                seen.add(column)
-                pool_by_flight[flight_id].append(column)
-                seed_count += 1
-            if seed.provided_primary is not None:
-                provided_primary[flight_id] = seed.provided_primary
+            _ingest_seed(flight_id, seed)
         seed_s = time.monotonic() - seed_started
         seed_complete = (seed_failure is None and len(seed_results) == len(graphs)
                          and len(graphs) + len(infeasible) == len(flight_ids)
@@ -437,8 +457,19 @@ def solve_zeta(
                 elif result.reason != "improving_column" and not _settled(result, params.epsilon):
                     capped_searches += 1
                 if result.column is not None and result.reduced_cost > params.epsilon:
-                    column = graph.canonical_column(result.column, model)
-                    if column is None or not column.claims.isdisjoint(forbidden):
+                    if (
+                        is_real_pool
+                        and graph.endpoint_validator is None
+                        and result.column in sweep.certified_columns
+                    ):
+                        column = result.column
+                    else:
+                        column = graph.canonical_column(result.column, model)
+                    if (
+                        column is None
+                        or column.flight_id != flight_id
+                        or not column.claims.isdisjoint(forbidden)
+                    ):
                         raise RuntimeError("pricing returned an invalid candidate")
                     rc = model.reduced_cost(
                         benefit=params.M,

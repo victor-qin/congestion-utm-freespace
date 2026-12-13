@@ -142,12 +142,14 @@ def _prewarm_compiled_caches() -> None:
     from freespace_sim.config import SimConfig
     from freespace_sim.planner import get_planner
     from freespace_sim.planner.colgen import bootstrap_kernel, dp_kernel
+    from freespace_sim.planner.colgen.master import warm_master_kernels
     from freespace_sim.planner.hexgrid import warm_rasterizer
 
     warm_rasterizer(SimConfig())
     get_planner("sipp")
     dp_kernel.warm_kernel()
     bootstrap_kernel.warm_kernel()
+    warm_master_kernels()
     _warm_zeta_numba_kernels()
 
 

@@ -826,3 +826,104 @@ def test_seed_ladder_shift_bit_exact_and_pool_skips_r1_reship_and_seed_rebalance
             for fid in sorted(graphs)
         )
         assert _strip(r2.results) == _strip(expected_r2)
+
+
+def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
+    """Verify streamed seed unpacking, tail work-stealing, _WireKnownColumns, and async settle."""
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool, _WireKnownColumns, build_seed_columns
+
+    cfg = _cfg()
+    catalog = StaticTerminalCatalog((), cfg)
+    params = _params(n_pricing_workers=2, pricing_work_stealing=True, seed_ladder_steps=4)
+    options = ZetaOptions(
+        backend="compiled",
+        connection_mode="hex12",
+        connection_radius_m=180.0,
+        leg_cache=False,
+        persistent_timing_cache=False,
+    )
+    requests = [
+        _request(1, (-2, 0), (2, 0), cfg),
+        _request(2, (0, -2), (0, 2), cfg),
+        _request(3, (-1, 1), (2, -1), cfg),
+        _request(4, (-2, 1), (2, -1), cfg),
+        _request(5, (-1, -1), (2, 1), cfg),
+    ]
+    graphs = {
+        req.flight_id: ZetaGraph(
+            build_flight_graph(req, cfg, catalog, params),
+            cfg,
+            RowIndex(),
+            options,
+        )
+        for req in requests
+    }
+    expected_seeds = {fid: build_seed_columns(graphs[fid], params) for fid in sorted(graphs)}
+    streamed: list[tuple[int, object]] = []
+    with ZetaPricingPool(graphs, params, work_stealing=True, async_settle=True) as pool:
+        seeded = pool.run_seed_sweep({}, on_ordered_seed=lambda fid, res: streamed.append((fid, res)))
+        assert seeded.complete and seeded.failure is None
+        assert [fid for fid, _ in streamed] == sorted(graphs)
+        assert tuple(streamed) == tuple((fid, expected_seeds[fid]) for fid in sorted(graphs))
+        assert seeded.results == tuple(streamed)
+
+        known = {fid: list(res.columns) for fid, res in seeded.results}
+        sample_row = next(iter(known[1][0].claims))
+        duals = {sample_row: 4.0}
+        flight_duals = {fid: 10.0 for fid in graphs}
+
+        wire_sent: list[object] = []
+        for channel in pool._channels or ():
+            orig_send = channel.conn.send
+
+            def _record(msg, *, _send=orig_send):
+                if msg[0] in ("ws_start", "ws_more"):
+                    item = msg[4] if msg[0] == "ws_start" else msg[2]
+                    if item is not None:
+                        wire_sent.append(item[2])
+                return _send(msg)
+
+            monkeypatch.setattr(channel.conn, "send", _record)
+
+        r1 = pool.run_sweep(duals, flight_duals, known)
+        assert r1.complete and r1.failure is None
+        assert pool._pending_settle is not None
+
+        # Force asymmetric ownership before R2 so worker 1 finishes early and steals tail flights,
+        # and verify _WireKnownColumns transfers compact seed metadata cleanly across workers.
+        pool._owned = ((1, 2, 3, 4), (5,))
+        pool._worker_of = {1: 0, 2: 0, 3: 0, 4: 0, 5: 1}
+        pool._cost = {}
+        tampered = replace(known[4][0], delay_s=0.0, claims=frozenset())
+        assert tampered not in pool._certified_columns
+        known[4].append(tampered)
+        r2 = pool.run_sweep({}, flight_duals, known)
+        assert r2.complete and r2.failure is None
+        assert any(isinstance(payload, _WireKnownColumns) for payload in wire_sent)
+
+        timers = {"wall_s", "bound_build_s", "topology_setup_s", "incumbent_setup_s", "endpoint_dp_s"}
+
+        def _strip(res_tuple):
+            return tuple((fid, replace(res, **{
+                f.name: 0.0 if f.name in timers else 0
+                for f in fields(res)
+                if f.name in timers or f.name.startswith(
+                    ("shared_leg_cache_", "shared_footprint_cache_", "persistent_timing_cache_")
+                )
+            })) for fid, res in res_tuple)
+
+        expected_r1 = tuple(
+            (fid, price_zeta(graphs[fid], duals, flight_duals[fid], params, known_columns=known[fid][:-1] if fid == 4 else known[fid]))
+            for fid in sorted(graphs)
+        )
+        expected_r2 = tuple(
+            (fid, price_zeta(graphs[fid], {}, flight_duals[fid], params, known_columns=known[fid]))
+            for fid in sorted(graphs)
+        )
+        assert _strip(r1.results) == _strip(expected_r1)
+        assert _strip(r2.results) == _strip(expected_r2)
+        for fid, res in r2.results:
+            if res.column is not None:
+                assert res.column in r2.certified_columns
+        pool.await_settle()
+        assert pool._pending_settle is None

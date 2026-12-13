@@ -2,6 +2,13 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
+- 2026-12-13T16:52Z [CODE/TOOL] Self-recursive `@njit(cache=True)` functions compile and pass
+  in-process on first call, but raise SIGSEGV (exit 139) when reloaded from `__pycache__/*.nbc`
+  disk cache in fresh Python subprocesses or `ZetaPricingPool` workers (Numba 0.66 / Python 3.14).
+  Replace recursion inside cached `@njit` kernels with an explicit fixed-size iterative stack and
+  always verify `warm_*()` across two consecutive fresh subprocesses (compile + `.nbc` cache hit).
+  Files: `freespace_sim/planner/zeta/endpoint_dp.py`.
+
 - 2026-12-12T20:16Z [CODE/TOOL] `@njit(cache=True)` kernels invoked inside `ZetaPricingPool`
   workers (`endpoint_dp.warm_endpoint_dp`, `hub_distance.warm_hub_distance`) must be compiled once
   in the parent `ZetaPricingPool.start` (and `tests/conftest.py:_warm_zeta_numba_kernels`) before

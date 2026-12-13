@@ -4779,3 +4779,18 @@ def test_fcfs_endpoint_dp_and_suffix_table_bound_soundness() -> None:
         graph, link2_prices, targeted_exact, known_routes={out_targeted.route}, incumbent_cost=math.inf,
     )
     assert out_targeted_known.route == out_targeted.route
+    tiny_out = run_endpoint_dp_check(
+        graph, {}, SearchSettings(CostModel(ground_weight=1e-310, air_weight=1.5)), incumbent_cost=50.0,
+    )
+    assert tiny_out.declined_reason is None
+    accepts_calls = 0
+
+    def _forbid_accepts(_phys: float, _claim: float) -> bool:
+        nonlocal accepts_calls
+        accepts_calls += 1
+        return True
+
+    _ = run_endpoint_dp_check(
+        graph, link2_prices, SearchSettings(model, 1e-6, 200.0, _forbid_accepts), incumbent_cost=math.inf,
+    )
+    assert accepts_calls == 0

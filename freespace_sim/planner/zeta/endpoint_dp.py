@@ -27,6 +27,7 @@ from .completion_geometry import distance_error, geometry
 from .geometry import _hex_polygon, volume_spatial_cells
 from .leg_cache import get_footprint, get_timing
 from .model import Cell, Route, SearchSettings
+from .multi_route import SpatiallyDistinctPool
 from .timing import edge_end_times
 
 if TYPE_CHECKING:
@@ -3429,6 +3430,8 @@ class EndpointDPOutcome:
     - two_end_used (bool): whether adaptive 2-end refinement (first 2 + last 2 links) was executed.
     - declined_reason (str | None): eligibility guard or deadline reason if the DP check declined.
     - build_suffix_bound (Callable[[], SuffixTableBound | None] | None): deferred 1-leg table builder when skipped eagerly.
+    - extra_routes (tuple[Route, ...]): additional spatially distinct improving witness routes
+      extracted from the DP table when ``settings.max_routes > 1``.
     """
 
     route: Route | None
@@ -3440,6 +3443,7 @@ class EndpointDPOutcome:
     two_end_used: bool = False
     declined_reason: str | None = None
     build_suffix_bound: Callable[[], SuffixTableBound | None] | None = None
+    extra_routes: tuple[Route, ...] = ()
 
 
 def _endpoint_row_union(graph: ZetaGraph, route: Route) -> set[RowKey]:
@@ -3485,6 +3489,7 @@ def _certificates_with_handoff(
     prefix_schedule: tuple[int, ...] | None = None,
     retain_bound: bool = True,
     defer_bound: bool = False,
+    collect_extra_limit: int = 0,
 ) -> Iterator[tuple[dict[str, object], Route | None, SuffixTableBound | None]]:
     """
     Run the 1-leg (and optional 2-end) Endpoint DP while optionally capturing the 1-leg SuffixTableBound.
@@ -3502,6 +3507,7 @@ def _certificates_with_handoff(
     - prefix_schedule (tuple[int, ...] | None): matching prefix link counts per stage.
     - retain_bound (bool): whether to materialize and retain the 1-leg SuffixTableBound.
     - defer_bound (bool): whether to defer SuffixTableBound construction to a lazy builder callback.
+    - collect_extra_limit (int): maximum distinct candidate branches reconstructed when > 0.
 
     Return
     --------
@@ -4621,6 +4627,7 @@ def _certificates_with_handoff(
         root: tuple[int, int | None] | None = None
         legal_roots = 0
         winning_first: tuple[tuple[int, ...], int, int, frozenset[int]] | None = None
+        extra_branches: dict[tuple[int | None, int], tuple[float, int, int | None, tuple[tuple[int, ...], int, int, frozenset[int]]]] = {}
         for dep_idx, departure in enumerate(range(fg.base_step, last_departure + 1)):
             _check_deadline(deadline)
             ground_steps = (departure - fg.base_step) * 4
@@ -4657,9 +4664,10 @@ def _certificates_with_handoff(
                 any_lane_can_beat = True
                 start_clock = (departure + fg.takeoff_steps[0] + lane_steps) * 4
                 source = cell_ids[cell]
+                tick0 = start_clock - base_tick
                 best, first_sel = best_prefix(
                     source,
-                    start_clock - base_tick,
+                    tick0,
                     None,
                     max(1, prefix_links),
                     origin_pos,
@@ -4668,6 +4676,36 @@ def _certificates_with_handoff(
                     best_total - correction,
                     (source,),
                 )
+                if collect_extra_limit > 0 and prefix_links == 0 and 0 <= tick0 < ticks:
+                    for j_b, tgt_b in enumerate(targets[source]):
+                        if tgt_b < 0:
+                            continue
+                        if has_blocked:
+                            b_idx0 = int(blocked_idx[source, j_b])
+                            if b_idx0 >= 0 and blocked_ticks[b_idx0, tick0] != 0:
+                                continue
+                        nt_b = int(tick0 + durations[source, j_b])
+                        if nt_b >= ticks:
+                            continue
+                        tval = int(table[nt_b, tgt_b, headings[j_b]])
+                        if tval >= INF:
+                            continue
+                        if _static_edge_footprints(graph, dp_static, source, int(tgt_b), True, False) is None:
+                            continue
+                        cand_lat = int(costs[source, j_b]) + tval + origin_pos_sum + correction
+                        if cand_lat >= 2**52:
+                            continue
+                        cand_fl = math.nextafter(cand_lat * quantum - rounding_guard, -math.inf)
+                        if cand_fl < margin:
+                            bkey = (lane, int(tgt_b))
+                            prev_b = extra_branches.get(bkey)
+                            if prev_b is None or cand_fl < prev_b[0]:
+                                extra_branches[bkey] = (
+                                    cand_fl,
+                                    departure,
+                                    lane,
+                                    ((source, int(tgt_b)), nt_b, int(headings[j_b]), origin_pos),
+                                )
                 if first_sel is None:
                     continue
                 legal_roots += 1
@@ -4708,119 +4746,159 @@ def _certificates_with_handoff(
             yield record, None, captured_bound
             continue
 
-        prefix_nodes, tick, heading, prefix_paid_ids = winning_first
-        prefix_paid = (
-            frozenset(pos_rows[r] for r in prefix_paid_ids) if prefix_paid_ids else _EMPTY_FROZENSET
-        )
-        node = prefix_nodes[-1]
-        path = [cells[i] for i in prefix_nodes]
-        witness_charged: set[RowKey] = set()
-        winning_di: int | None = None
-        while True:
-            _check_deadline(deadline)
-            value = int(table[tick, node, heading])
-            ties = []
-            for j, target in enumerate(targets[node]):
-                next_tick = int(tick + durations[node, j])
-                if target < 0 or not allowed[heading, j] or next_tick >= ticks:
-                    continue
-                if has_blocked:
-                    b_idx = int(blocked_idx[node, j])
-                    if b_idx >= 0 and blocked_ticks[b_idx, tick] != 0:
-                        continue
-                if int(table[next_tick, target, headings[j]]) + int(costs[node, j]) == value:
-                    static_tie = _static_edge_footprints(graph, dp_static, node, int(target), False, False)
-                    open_wall = static_tie is not None
-                    hits_forbidden = False
-                    if open_wall and has_forb_spaces:
-                        assert static_tie is not None
-                        t_offsets, t_space_ids = _edge_footprint_ids(
-                            dp_static, (node, int(target), False, False), static_tie[2],
-                        )
-                        if _any_priced_space_kernel(t_space_ids, forb_space_offsets):
-                            t_ds, t_step_ticks, _t_fps = static_tie
-                            t_ws, t_we = ds_windows_arrays(t_ds, t_step_ticks)
-                            hits_forbidden = _edge_tick_blocked_kernel(
-                                t_ws, t_we, tick, t_offsets, t_space_ids,
-                                forb_space_offsets, forb_space_steps,
-                            )
-                    ties.append((not open_wall, hits_forbidden, int(target), next_tick, int(headings[j])))
-            if ties:
-                _blocked, _forb, node, tick, heading = min(ties)
-                path.append(cells[node])
-                continue
-            found = False
-            for d_idx, sequence in suffix_catalog[node]:
-                if not allowed[heading, sequence[0][2]]:
-                    continue
-                total_ticks = sum(int(durations[source, j]) for source, _, j, _ in sequence)
-                if tick + total_ticks >= ticks:
-                    continue
-                if sink_blocked is not None and sink_blocked[tick + total_ticks] != 0:
-                    continue
-                elapsed = 0
-                charged_ids: set[int] = set()
-                air_cost = dest_fold_delta_units[d_idx]
-                blocked_seq = False
-                for source, end, j, is_last in sequence:
-                    series = claim_series(source, end, is_last)
-                    _require(series is not None, "missing_witness_series")
-                    assert series is not None
-                    blk = claim_blocked_cache.get((source, end, is_last))
-                    if blk is not None and blk[tick + elapsed] != 0:
-                        blocked_seq = True
-                        break
-                    if series is not _EMPTY_CSR:
-                        s_off, s_rid = series
-                        t_idx = tick + elapsed
-                        charged_ids.update(s_rid[int(s_off[t_idx]):int(s_off[t_idx + 1])].tolist())
-                    elapsed += int(durations[source, j])
-                    air_cost += int(costs[source, j])
-                if blocked_seq or tick + elapsed >= ticks:
-                    continue
-                if has_sink:
-                    t_idx = tick + elapsed
-                    charged_ids.update(
-                        sink_rids[int(sink_offsets[t_idx]):int(sink_offsets[t_idx + 1])].tolist()
-                    )
-                if air_cost + sum(pos_units_list[r] for r in charged_ids) == value:
-                    path.extend(cells[end] for _, end, _, _ in sequence)
-                    tick += elapsed
-                    witness_charged = {pos_rows[r] for r in charged_ids}
-                    winning_di = dest_entries[d_idx][0]
-                    found = True
-                    break
-            _require(found, "witness_reconstruction_failed")
-            break
-
-        candidate = Route(flight, root[0], 0, root[1], winning_di, tuple(path), 0.0)
-        route = graph.canonical_route(candidate, model)
-        need_escalation_probe = bool(forbidden_rows) and stage_index + 1 < len(suffix_depths)
-        endpoint_forbidden_hit = False
-        if route is not None:
-            if not route.claims.isdisjoint(forbidden_rows):
-                if need_escalation_probe:
-                    endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
-                route = None
-        elif need_escalation_probe:
-            endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
-        record["endpoint_forbidden_hit"] = endpoint_forbidden_hit
-        if route is not None:
-            retained = set(witness_charged)
-            _require(retained.isdisjoint(prefix_paid), "prefix_suffix_row_overlap")
-            retained.update(prefix_paid)
-            _require(retained.issubset(route.claims), "retained_rows_outside_canonical_claims")
-            omitted = sorted(
-                ((prices.get(row, 0.0), row) for row in route.claims - retained if prices.get(row, 0.0) > 0.0),
-                reverse=True,
+        def _reconstruct_witness(
+            cand_root: tuple[int, int | None],
+            cand_first: tuple[tuple[int, ...], int, int, frozenset[int]],
+            *,
+            strict: bool,
+        ) -> tuple[Route | None, int, set[RowKey], list[tuple[float, RowKey]], float, float, float] | None:
+            """Reconstruct and canonicalize one witness route from a DP prefix."""
+            prefix_nodes, tick, heading, prefix_paid_ids = cand_first
+            prefix_paid = (
+                frozenset(pos_rows[r] for r in prefix_paid_ids) if prefix_paid_ids else _EMPTY_FROZENSET
             )
-            claims_cost = math.fsum(prices.get(row, 0.0) for row in route.claims)
-            route_cost = route.physical_cost + claims_cost
-            _require(total_floor <= route_cost + 1e-8, "canonical_cost_below_floor")
+            node = prefix_nodes[-1]
+            path = [cells[i] for i in prefix_nodes]
+            witness_charged: set[RowKey] = set()
+            winning_di: int | None = None
+            while True:
+                _check_deadline(deadline)
+                value = int(table[tick, node, heading])
+                ties = []
+                for j, target in enumerate(targets[node]):
+                    next_tick = int(tick + durations[node, j])
+                    if target < 0 or not allowed[heading, j] or next_tick >= ticks:
+                        continue
+                    if has_blocked:
+                        b_idx = int(blocked_idx[node, j])
+                        if b_idx >= 0 and blocked_ticks[b_idx, tick] != 0:
+                            continue
+                    if int(table[next_tick, target, headings[j]]) + int(costs[node, j]) == value:
+                        static_tie = _static_edge_footprints(graph, dp_static, node, int(target), False, False)
+                        open_wall = static_tie is not None
+                        hits_forbidden = False
+                        if open_wall and has_forb_spaces:
+                            assert static_tie is not None
+                            t_offsets, t_space_ids = _edge_footprint_ids(
+                                dp_static, (node, int(target), False, False), static_tie[2],
+                            )
+                            if _any_priced_space_kernel(t_space_ids, forb_space_offsets):
+                                t_ds, t_step_ticks, _t_fps = static_tie
+                                t_ws, t_we = ds_windows_arrays(t_ds, t_step_ticks)
+                                hits_forbidden = _edge_tick_blocked_kernel(
+                                    t_ws, t_we, tick, t_offsets, t_space_ids,
+                                    forb_space_offsets, forb_space_steps,
+                                )
+                        ties.append((not open_wall, hits_forbidden, int(target), next_tick, int(headings[j])))
+                if ties:
+                    _blocked, _forb, node, tick, heading = min(ties)
+                    path.append(cells[node])
+                    continue
+                found = False
+                for d_idx, sequence in suffix_catalog[node]:
+                    if not allowed[heading, sequence[0][2]]:
+                        continue
+                    total_ticks = sum(int(durations[source, j]) for source, _, j, _ in sequence)
+                    if tick + total_ticks >= ticks:
+                        continue
+                    if sink_blocked is not None and sink_blocked[tick + total_ticks] != 0:
+                        continue
+                    elapsed = 0
+                    charged_ids: set[int] = set()
+                    air_cost = dest_fold_delta_units[d_idx]
+                    blocked_seq = False
+                    for source, end, j, is_last in sequence:
+                        series = claim_series(source, end, is_last)
+                        if strict:
+                            _require(series is not None, "missing_witness_series")
+                        elif series is None:
+                            blocked_seq = True
+                            break
+                        assert series is not None
+                        blk = claim_blocked_cache.get((source, end, is_last))
+                        if blk is not None and blk[tick + elapsed] != 0:
+                            blocked_seq = True
+                            break
+                        if series is not _EMPTY_CSR:
+                            s_off, s_rid = series
+                            t_idx = tick + elapsed
+                            charged_ids.update(s_rid[int(s_off[t_idx]):int(s_off[t_idx + 1])].tolist())
+                        elapsed += int(durations[source, j])
+                        air_cost += int(costs[source, j])
+                    if blocked_seq or tick + elapsed >= ticks:
+                        continue
+                    if has_sink:
+                        t_idx = tick + elapsed
+                        charged_ids.update(
+                            sink_rids[int(sink_offsets[t_idx]):int(sink_offsets[t_idx + 1])].tolist()
+                        )
+                    if air_cost + sum(pos_units_list[r] for r in charged_ids) == value:
+                        path.extend(cells[end] for _, end, _, _ in sequence)
+                        tick += elapsed
+                        witness_charged = {pos_rows[r] for r in charged_ids}
+                        winning_di = dest_entries[d_idx][0]
+                        found = True
+                        break
+                if strict:
+                    _require(found, "witness_reconstruction_failed")
+                elif not found:
+                    return None
+                break
+
+            candidate = Route(flight, cand_root[0], 0, cand_root[1], winning_di, tuple(path), 0.0)
+            route_out = graph.canonical_route(candidate, model)
+            if strict:
+                need_escalation_probe = bool(forbidden_rows) and stage_index + 1 < len(suffix_depths)
+                endpoint_forbidden_hit = False
+                if route_out is not None:
+                    if not route_out.claims.isdisjoint(forbidden_rows):
+                        if need_escalation_probe:
+                            endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
+                        route_out = None
+                elif need_escalation_probe:
+                    endpoint_forbidden_hit = not _endpoint_row_union(graph, candidate).isdisjoint(forbidden_rows)
+                record["endpoint_forbidden_hit"] = endpoint_forbidden_hit
+            elif route_out is not None and not route_out.claims.isdisjoint(forbidden_rows):
+                return None
+            if route_out is None:
+                return None, tick, witness_charged, [], math.inf, -math.inf, math.inf
+            retained = set(witness_charged)
+            if strict:
+                _require(retained.isdisjoint(prefix_paid), "prefix_suffix_row_overlap")
+            elif not retained.isdisjoint(prefix_paid):
+                return None
+            retained.update(prefix_paid)
+            if strict:
+                _require(retained.issubset(route_out.claims), "retained_rows_outside_canonical_claims")
+            elif not retained.issubset(route_out.claims):
+                return None
+            omitted_rows = (
+                sorted(
+                    ((prices.get(row, 0.0), row) for row in route_out.claims - retained if prices.get(row, 0.0) > 0.0),
+                    reverse=True,
+                )
+                if strict
+                else []
+            )
+            claims_cost = math.fsum(prices.get(row, 0.0) for row in route_out.claims)
+            route_cost = route_out.physical_cost + claims_cost
+            if strict:
+                _require(total_floor <= route_cost + 1e-8, "canonical_cost_below_floor")
+            elif total_floor > route_cost + 1e-8:
+                return None
             gain = margin - route_cost if math.isfinite(margin) else math.inf
-            if math.isfinite(margin):
-                _require(gain <= upper + 1e-8, "canonical_gain_exceeds_bound")
-            _require(graph.intent(route).volumes[-1].t_start == tick + base_tick, "arrival_clock_mismatch")
+            if strict:
+                if math.isfinite(margin):
+                    _require(gain <= upper + 1e-8, "canonical_gain_exceeds_bound")
+                _require(graph.intent(route_out).volumes[-1].t_start == tick + base_tick, "arrival_clock_mismatch")
+            elif math.isfinite(margin) and gain > upper + 1e-8:
+                return None
+            return route_out, tick, witness_charged, omitted_rows, route_cost, gain, claims_cost
+
+        primary_recon = _reconstruct_witness(root, winning_first, strict=True)
+        assert primary_recon is not None
+        route, _tick, _witness_charged, omitted, route_cost, gain, claims_cost = primary_recon
+        if route is not None:
             record.update(
                 omitted_rows=omitted,
                 canonical_cost=route_cost,
@@ -4828,6 +4906,67 @@ def _certificates_with_handoff(
                 canonical_physical=route.physical_cost,
                 canonical_claim_cost=claims_cost,
             )
+        if collect_extra_limit > 0 and prefix_links == 0:
+            # Also gather 2-hop outgoing branches from the best root so routes diverging after
+            # a shared first edge are represented alongside distinct first-edge exits.
+            w_prefix, w_nt, w_hdg, w_pos_ids = winning_first
+            w_dep, w_lane = root
+            w_node = w_prefix[-1]
+            w_edge_cost = int(costs[w_prefix[0], targets[w_prefix[0]].tolist().index(w_node)]) if len(w_prefix) >= 2 else 0
+            w_corr = int(
+                (ground_weight_frac * ((w_dep - fg.base_step) * 4) + air_base_frac[w_lane])
+                // scale
+            )
+            w_pos_units = sum(pos_units_list[r] for r in w_pos_ids) if w_pos_ids else 0
+            two_hop: list[tuple[float, int, int | None, tuple[tuple[int, ...], int, int, frozenset[int]]]] = []
+            for j2, tgt2 in enumerate(targets[w_node]):
+                if tgt2 < 0 or not allowed[w_hdg, j2]:
+                    continue
+                if has_blocked:
+                    b_idx2 = int(blocked_idx[w_node, j2])
+                    if b_idx2 >= 0 and blocked_ticks[b_idx2, w_nt] != 0:
+                        continue
+                nt2 = int(w_nt + durations[w_node, j2])
+                if nt2 >= ticks:
+                    continue
+                tval2 = int(table[nt2, tgt2, headings[j2]])
+                if tval2 >= INF:
+                    continue
+                if _static_edge_footprints(graph, dp_static, w_node, int(tgt2), False, False) is None:
+                    continue
+                lat2 = w_edge_cost + int(costs[w_node, j2]) + tval2 + w_pos_units + w_corr
+                if lat2 >= 2**52:
+                    continue
+                fl2 = math.nextafter(lat2 * quantum - rounding_guard, -math.inf)
+                if fl2 < margin:
+                    two_hop.append((
+                        fl2, w_dep, w_lane,
+                        ((*w_prefix, int(tgt2)), nt2, int(headings[j2]), w_pos_ids),
+                    ))
+            branch_candidates = sorted(extra_branches.values(), key=lambda item: item[0])
+            branch_candidates.extend(sorted(two_hop, key=lambda item: item[0])[:8])
+            branch_candidates.sort(key=lambda item: item[0])
+            extra_witnesses: list[Route] = []
+            seen_paths: set[tuple[int, int | None, tuple[Cell, ...]]] = (
+                {(route.departure_step, route.origin_lane_idx, route.cell_path)}
+                if route is not None
+                else set()
+            )
+            for _fl, b_dep, b_lane, b_first in branch_candidates[:collect_extra_limit]:
+                if (b_dep, b_lane) == root and b_first[0] == winning_first[0]:
+                    continue
+                if deadline is not None and time.perf_counter() >= deadline:
+                    break
+                recon = _reconstruct_witness((b_dep, b_lane), b_first, strict=False)
+                if recon is None or recon[0] is None:
+                    continue
+                extra_r = recon[0]
+                sig = (extra_r.departure_step, extra_r.origin_lane_idx, extra_r.cell_path)
+                if sig in seen_paths:
+                    continue
+                seen_paths.add(sig)
+                extra_witnesses.append(extra_r)
+            record["extra_routes"] = tuple(extra_witnesses)
         _check_deadline(deadline)
         yield record, route, captured_bound
 
@@ -4926,6 +5065,26 @@ def run_endpoint_dp_check(
     best_route: Route | None = None
     best_floor = -math.inf
     best_upper = math.inf
+    distinct_pool = (
+        SpatiallyDistinctPool(settings.max_routes, settings.max_spatial_overlap)
+        if settings.max_routes > 1
+        else None
+    )
+
+    def _consider_candidate(cand: Route | None) -> None:
+        if distinct_pool is None or cand is None or cand in known_routes:
+            return
+        if forbidden_rows and not cand.claims.isdisjoint(forbidden_rows):
+            return
+        c_cost = math.fsum(exact_prices.get(row, 0.0) for row in cand.claims)
+        total_c = cand.physical_cost + c_cost
+        eligible = (
+            (margin - total_c > settings.epsilon and settings.accepts(cand.physical_cost, c_cost))
+            if early_return
+            else (total_c < margin and settings.accepts(cand.physical_cost, c_cost))
+        )
+        if eligible:
+            distinct_pool.try_add(total_c, total_c, cand)
 
     def _upper_from_floor(floor_val: float) -> float:
         """Compute reduced-cost upper bound relative to target_cost when present."""
@@ -4949,6 +5108,7 @@ def run_endpoint_dp_check(
         )
         depths = (1, 2) if deep_supported else (1,)
         prefixes = (0, 2) if deep_supported else (0,)
+        extra_limit = 24 if settings.max_routes > 1 else 0
 
         gen = _certificates_with_handoff(
             graph,
@@ -4962,6 +5122,7 @@ def run_endpoint_dp_check(
             prefix_schedule=prefixes,
             retain_bound=opt.endpoint_dp_table_handoff,
             defer_bound=skip_bound_on_stop,
+            collect_extra_limit=extra_limit,
         )
         with closing(gen) as series:
             setup, _, _ = next(series)
@@ -4972,6 +5133,9 @@ def run_endpoint_dp_check(
             best_route = first_route
             best_floor = float(first["priced_cost_floor"])  # type: ignore[arg-type]
             best_upper = _upper_from_floor(best_floor)
+            _consider_candidate(first_route)
+            for extra_r in first.get("extra_routes", ()):  # type: ignore[union-attr]
+                _consider_candidate(extra_r)
 
             first_cost = float(first.get("canonical_cost", math.inf))  # type: ignore[arg-type]
             first_gain = (
@@ -5025,6 +5189,7 @@ def run_endpoint_dp_check(
                     if second_floor >= best_floor:
                         best_floor = second_floor
                         best_upper = _upper_from_floor(best_floor)
+                    _consider_candidate(refined_route)
                     if refined_route is not None:
                         refined_cost = float(second.get("canonical_cost", math.inf))  # type: ignore[arg-type]
                         if early_return:
@@ -5064,11 +5229,16 @@ def run_endpoint_dp_check(
                             and best_route is not None
                             and not opt.price_snap
                             and best_route_cost < float(incumbent_cost)
+                            and (
+                                distinct_pool is None
+                                or settings.extra_route_expansions == 0
+                                or len(distinct_pool) >= settings.max_routes
+                            )
                         ):
                             caller_will_stop = True
                     else:
                         active_best_non_er = min(float(incumbent_cost), best_route_cost)
-                        if (
+                        if (distinct_pool is None or len(distinct_pool) >= settings.max_routes) and (
                             (math.isfinite(active_best_non_er) and best_floor >= active_best_non_er - tol)
                             or (not math.isfinite(active_best_non_er) and best_floor == math.inf)
                         ):
@@ -5093,6 +5263,7 @@ def run_endpoint_dp_check(
             time.perf_counter() - started,
             two_end_used=two_end_used,
             declined_reason=str(exc) or type(exc).__name__,
+            extra_routes=distinct_pool.extras_excluding(best_route) if distinct_pool is not None else (),
         )
 
     return EndpointDPOutcome(
@@ -5104,4 +5275,5 @@ def run_endpoint_dp_check(
         time.perf_counter() - started,
         two_end_used=two_end_used,
         build_suffix_bound=deferred_bound,
+        extra_routes=distinct_pool.extras_excluding(best_route) if distinct_pool is not None else (),
     )

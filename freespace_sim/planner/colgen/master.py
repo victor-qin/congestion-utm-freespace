@@ -1332,6 +1332,7 @@ class RestrictedMaster:
         self.last_ip_trajectory: tuple[tuple[float, float, float], ...] = ()
         # Per-try outcomes of the last `round_heuristic` call; see there.
         self.last_round_stats: dict = {}
+        self.last_bc_round_stats: dict = {}
         self.last_ip_optimal: bool | None = None
         # Diagnostics for the eager path: how many rows it pre-materialized, and how many
         # separation rounds were still needed.  Rounds > 0 after an eager solve means the
@@ -2128,6 +2129,28 @@ class RestrictedMaster:
             for flight_id, col_idx in zip(self.flight_ids, best_sel, strict=True)
             if col_idx >= 0
         }
+
+    def bc_round_heuristic(
+        self,
+        x: Sequence[float],
+        rng: np.random.Generator,
+        n_tries: int | None = None,
+    ) -> dict[int, Column]:
+        """Run Balakrishnan & Chandran alpha-quantile LP rounding with 1/2-flight swap polish.
+
+        Parameters
+        ------------
+        - x (Sequence[float]): per-column LP weights aligned with the current pool.
+        - rng (np.random.Generator): generator used for randomized ``alpha`` restarts.
+        - n_tries (int | None): restart count; ``None`` uses ``params.n_heuristic_tries``.
+
+        Return
+        --------
+        - output (dict[int, Column]): best claim-feasible integer schedule found.
+        """
+        from .bc_rounding import bc_round_heuristic
+
+        return bc_round_heuristic(self, x, rng, n_tries=n_tries)
 
     def lns_heuristic(
         self,

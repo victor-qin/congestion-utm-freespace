@@ -3405,12 +3405,18 @@ def test_min_iterations_validation_and_enforcement(monkeypatch) -> None:
     # Backward-compatible unpickling of older ColGenParams state lacking trailing options.
     from dataclasses import fields
     legacy = ColGenParams()
-    state = [getattr(legacy, f.name) for f in fields(ColGenParams)[:-3]]
+    state = [getattr(legacy, f.name) for f in fields(ColGenParams)[:-12]]
     restored = object.__new__(ColGenParams)
     restored.__setstate__(state)
     assert restored.min_iterations == 1
     assert restored.zeta_work_stealing is None
     assert restored.zeta_async_settle is None
+    assert restored.zeta_detour_ladder_steps == 0
+    assert restored.zeta_multi_route_expansions == 256
+    assert restored.zeta_fix_and_price is False
+    assert restored.zeta_rounding_mode == "bc"
+    assert restored.zeta_pricing_gain_stop_init is None
+    assert restored.zeta_pricing_gain_stop_decay == 0.25
 
     # Solver enforcement: when R1 already satisfies a loose lp_gap while finding improving columns,
     # min_iterations=1 stops in round 1 with lp_gap whereas min_iterations=2 runs a second round;
@@ -3941,6 +3947,7 @@ def test_endpoint_dp_p2_and_terminal_label_fixes(queued_landing_case, monkeypatc
         handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
     )
     assert exact_ref.complete and exact_ref.column is not None
+    opt_handoff_cost = (free_params.M - pi_handoff) - exact_ref.reduced_cost
     handoff_rcs: list[float] = []
     for compiled in (False, True):
         c_opts = replace(
@@ -3981,6 +3988,21 @@ def test_endpoint_dp_p2_and_terminal_label_fixes(queued_landing_case, monkeypatc
         )
         assert ex_merged.reduced_cost == pytest.approx(exact_ref.reduced_cost, abs=1e-6)
         assert ex_merged.upper_bound >= exact_ref.reduced_cost - 1e-9
+
+        tight_hit = price_zeta(
+            h_graph, handoff_duals, free_params.M - (opt_handoff_cost + 0.25), free_params,
+            known_columns=(free_seed,),
+        )
+        assert tight_hit.endpoint_dp_handoffs == 1
+        assert tight_hit.reason == "improving_column"
+        assert tight_hit.reduced_cost == pytest.approx(0.25, abs=1e-6)
+
+        tight_miss = price_zeta(
+            h_graph, handoff_duals, free_params.M - (opt_handoff_cost - 0.25), free_params,
+            known_columns=(free_seed,),
+        )
+        assert tight_miss.endpoint_dp_handoffs == 1
+        assert tight_miss.complete and tight_miss.reason == "no_improvement"
     assert handoff_rcs[0] == pytest.approx(handoff_rcs[1], abs=1e-9)
 
     # On a congested destination, queued sink pre-pruning matches unpruned answers across backends.
@@ -5599,3 +5621,172 @@ def test_fcfs_endpoint_dp_whole_corridor_inbound_and_template_parity() -> None:
             st["cell"], st["context"], st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type]
             st["paid"], st["terminal"], st["first"], st["heading"],  # type: ignore[arg-type]
         ) <= res_cc_off.priced_cost + 1e-7
+
+
+def test_detour_micro_ladder_shift_parity_and_filtering() -> None:
+    """Idea 1a: shifted micro-ladders match canonical_column bit-for-bit and respect bounds/duals."""
+    from freespace_sim.planner.colgen.zeta import (
+        can_shift_column_steps,
+        synthesize_shifted_columns,
+    )
+
+    cfg = _cfg(dt_s=2.0, max_ground_delay_s=16.0, max_detour_factor=2.5, corridor_width_m=10.0, hover_radius_m=5.0)
+    fg, params = _graph(cfg, dest=(5, 0), overrun=2)
+    rows = network_mod.RowIndex()
+    opts = ZetaOptions(backend="reference", connection_mode="hex12", arrival_snap_s=1.0, speed_fraction=0.05)
+    graph = ZetaGraph(fg, cfg, rows, opts)
+    model = cost_model(cfg, params)
+
+    detour_raw = Column(1, 2, 0, None, None, ((0, 0), (1, 0), (2, 1), (4, 0), (5, 0)), 0.0)
+    anchor = graph.canonical_column(detour_raw, model)
+    assert anchor is not None
+    anchor_intent = graph.intent(anchor)
+    assert can_shift_column_steps(graph, anchor, anchor_intent, -2, 2)
+
+    # All ±1, ±2 shifts match full recanonicalization bit-for-bit on claims and cost.
+    shifted = synthesize_shifted_columns(graph, anchor, model, steps=2)
+    assert [c.departure_step - anchor.departure_step for c in shifted] == [-1, 1, -2, 2]
+    for col in shifted:
+        rebuilt = graph.canonical_column(replace(anchor, departure_step=col.departure_step), model)
+        assert col == rebuilt
+
+    # Respect base/latest departure bounds, forbidden rows, and improving_only reduced-cost filter.
+    base_col = graph.canonical_column(replace(anchor, departure_step=fg.base_step), model)
+    assert base_col is not None
+    assert [c.departure_step for c in synthesize_shifted_columns(graph, base_col, model, 2)] == [
+        fg.base_step + 1,
+        fg.base_step + 2,
+    ]
+    blocked_row = min(shifted[0].claims - anchor.claims)
+    unblocked = synthesize_shifted_columns(graph, anchor, model, steps=2, forbidden_rows={blocked_row})
+    assert unblocked == tuple(c for c in shifted if blocked_row not in c.claims)
+    assert shifted[0] not in unblocked and shifted[1] in unblocked
+
+    expensive_row = min(shifted[1].claims - anchor.claims - shifted[0].claims)
+    filtered = synthesize_shifted_columns(
+        graph,
+        anchor,
+        model,
+        steps=2,
+        duals={expensive_row: 500.0},
+        pi_f=params.M - anchor.delay_s - 50.0,
+        benefit=params.M,
+        epsilon=params.epsilon,
+        improving_only=True,
+    )
+    assert shifted[1] not in filtered
+    assert shifted[0] in filtered
+
+    # price_zeta synthesizes shifted micro-ladder columns when an improving primary route is found.
+    straight = graph.seed_columns(params)[0]
+    mid_straight = next(
+        row for row in straight.claims if row[0] == "cell" and row[1:3] not in ((0, 0), (5, 0))
+    )
+    priced = price_zeta(
+        graph,
+        {mid_straight: 120.0},
+        params.M - straight.delay_s - 50.0,
+        replace(params, zeta_detour_ladder_steps=2, zeta_pricing_gain_stop=0.0),
+        known_columns=graph.seed_columns(params),
+    )
+    assert priced.column is not None and priced.reduced_cost > params.epsilon
+    assert priced.shifted_columns
+    for col in priced.shifted_columns:
+        assert abs(col.departure_step - priced.column.departure_step) <= 2
+
+    # Non-dyadic dt_s cleanly falls back to graph.canonical_column and still matches exact claims.
+    cfg_nd = _cfg(dt_s=0.7, max_ground_delay_s=7.0, max_detour_factor=2.5, corridor_width_m=10.0, hover_radius_m=5.0)
+    fg_nd, params_nd = _graph(cfg_nd, dest=(4, 0), overrun=1)
+    g_nd = ZetaGraph(fg_nd, cfg_nd, rows, replace(opts, arrival_snap_s=0.0))
+    m_nd = cost_model(cfg_nd, params_nd)
+    anch_nd = g_nd.canonical_column(Column(1, 2, 0, None, None, ((0, 0), (1, 0), (2, 1), (4, 0)), 0.0), m_nd)
+    assert anch_nd is not None
+    assert not can_shift_column_steps(g_nd, anch_nd, g_nd.intent(anch_nd), -1, 1)
+    sh_nd = synthesize_shifted_columns(g_nd, anch_nd, m_nd, steps=1)
+    assert len(sh_nd) == 2
+    for col in sh_nd:
+        assert col == g_nd.canonical_column(replace(anch_nd, departure_step=col.departure_step), m_nd)
+
+
+@pytest.mark.parametrize("backend,compiled_loop", [("reference", False), ("compiled", True)])
+def test_multi_column_spatially_distinct_pricing(backend: str, compiled_loop: bool) -> None:
+    """Idea 1b: extract up to K spatially distinct improving routes while preserving valid upper bounds."""
+    from freespace_sim.planner.zeta.multi_route import route_interior_cells, route_spatial_key
+
+    if backend == "compiled":
+        pytest.importorskip("numba")
+    if compiled_loop:
+        pytest.importorskip("Cython")
+    cfg = _cfg(max_ground_delay_s=0.0, max_detour_factor=2.5)
+    fg, params = _graph(cfg, dest=(4, 0), overrun=2)
+    rows = network_mod.RowIndex()
+    opts = ZetaOptions(
+        backend=backend,
+        compiled_loop=compiled_loop,
+        connection_mode="hex12",
+        arrival_snap_s=1.0,
+        speed_fraction=0.05,
+        early_return=True,
+        forward_cruise=True,
+        price_snap=True,
+    )
+    graph = ZetaGraph(fg, cfg, rows, opts)
+    all_routes = _exhaustive_anyangle_columns(fg, cfg, params, rows, opts.connection_radius_m, opts)
+    known = graph.seed_columns(params)[0]
+    duals = {
+        row: 120.0
+        for row in known.claims
+        if row[0] == "cell" and row[1:3] not in (fg.origin_cell, fg.dest_cell)
+    }
+    pi_f = params.M - known.delay_s - 20.0
+    multi_params = replace(
+        params,
+        columns_per_flight=3,
+        zeta_spatial_overlap_max=0.65,
+        zeta_multi_route_expansions=1024,
+        zeta_pricing_gain_stop=0.0,
+    )
+    res = price_zeta(graph, duals, pi_f, multi_params, known_columns=(known,))
+    assert res.column is not None
+    assert len(res.extra_columns) >= 1
+    returned = (res.column, *res.extra_columns)
+    assert len(returned) <= 3
+    skeys = [route_spatial_key(col) for col in returned]
+    assert len(set(skeys)) == len(returned)
+    for idx, left in enumerate(returned):
+        rc_left = params.M - left.delay_s - math.fsum(duals.get(r, 0.0) for r in left.claims) - pi_f
+        assert rc_left > params.epsilon
+        ic_left = route_interior_cells(left)
+        for right in returned[idx + 1:]:
+            ic_right = route_interior_cells(right)
+            union = len(ic_left | ic_right)
+            assert union > 0 and (len(ic_left & ic_right) / union) <= 0.65 + 1e-9
+    optimum_rc = max(
+        params.M - c.delay_s - math.fsum(duals.get(r, 0.0) for r in c.claims) - pi_f
+        for c in all_routes
+    )
+    assert res.upper_bound >= optimum_rc - 1e-7
+
+    if compiled_loop:
+        # Also verify Endpoint DP witness extraction populates spatially distinct extra routes.
+        ep_graph, ep_params = _endpoint_dp_corridor_graph(
+            dest_q=16, max_ground_delay_s=8.0, overrun_hops=4, endpoint_dp_after=1,
+        )
+        ep_seed = ep_graph.seed_columns(ep_params)[0]
+        ep_duals = {
+            row: 120.0
+            for row in ep_seed.claims
+            if row[0] == "cell" and row[1:3] not in (ep_graph.fg.origin_cell, ep_graph.fg.dest_cell)
+        }
+        ep_res = price_zeta(
+            ep_graph,
+            ep_duals,
+            ep_params.M - ep_seed.delay_s - 40.0,
+            replace(ep_params, columns_per_flight=3, zeta_spatial_overlap_max=0.75, zeta_multi_route_expansions=256),
+            known_columns=(ep_seed,),
+        )
+        assert ep_res.endpoint_dp_checks == 1
+        assert ep_res.column is not None
+        assert len(ep_res.extra_columns) >= 1
+        ep_returned = (ep_res.column, *ep_res.extra_columns)
+        assert len({route_spatial_key(c) for c in ep_returned}) == len(ep_returned)

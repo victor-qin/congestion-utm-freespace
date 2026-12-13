@@ -39,6 +39,7 @@ from .history_guard import HistoryGuard
 from .price_floor import (
     prepare_price_floor, price_floor, snap_certificate, snap_prices, snapped_lower_bound,
 )
+from .multi_route import SpatiallyDistinctPool
 from .timing import edge_end_times
 from ..turn_rule import path_turns_valid
 from .turns import TurnClasses
@@ -262,6 +263,8 @@ class SearchResult:
     - endpoint_dp_handoffs (int): 1-leg SuffixTableBound handoffs wired into Zeta* on fallback.
     - endpoint_dp_s (float): elapsed seconds spent inside the Endpoint DP check (also included
       in cumulative ``bound_build_s``, just as ``bound_table_states`` includes Endpoint DP states).
+    - extra_routes (tuple[Route, ...]): additional spatially distinct improving routes when
+      ``settings.max_routes > 1``.
     """
 
     route: Route | None
@@ -316,6 +319,7 @@ class SearchResult:
     endpoint_dp_stops: int = 0
     endpoint_dp_handoffs: int = 0
     endpoint_dp_s: float = 0.0
+    extra_routes: tuple[Route, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1131,6 +1135,13 @@ def _search(
            if early_return and graph.options.target_cutoff else math.inf)
     limit = cut
     known_canonical: set[Route] = set()
+    distinct_pool = (
+        SpatiallyDistinctPool(settings.max_routes, settings.max_spatial_overlap)
+        if settings.max_routes > 1
+        else None
+    )
+    first_hit_expanded = -1
+    proven_optimal = False
     claim_prices: dict[frozenset[RowKey], float] = {}
     route_prices = graph.route_coverage.bind(prices) if graph.options.route_coverage_cache else None
     early_candidate_ready = False
@@ -1179,6 +1190,7 @@ def _search(
             complete, reason = snap_certificate(
                 complete, reason, raw, cost, upper, settings.target_cost,
                 improvement_tolerance, tol, reported_improves)
+        extra_routes = distinct_pool.extras_excluding(route) if distinct_pool is not None else ()
         return SearchResult(route, cost,
                                  (math.nextafter(raw - uncertainty, -math.inf)
                                   if uncertainty > 0 else raw), complete, reason,
@@ -1202,11 +1214,12 @@ def _search(
                                  heading_states=len(heading_states),
                                  snapped_rows=0 if snap is None else snap.rows,
                                  snapped_positive_mass=0.0 if snap is None else snap.positive_mass,
-                                 snapped_negative_mass=0.0 if snap is None else snap.negative_mass)
+                                 snapped_negative_mass=0.0 if snap is None else snap.negative_mass,
+                                 extra_routes=extra_routes)
 
     def accept(column: Route, *, known: bool = False) -> None:
         """Validate supplied or discovered incumbents before using their cutoff."""
-        nonlocal best, incumbent, early_candidate_ready, limit
+        nonlocal best, incumbent, early_candidate_ready, limit, first_hit_expanded
         nonlocal reported, reported_cost, reported_improves
         canonical = graph.canonical_route(column, model)
         if canonical is None or not canonical.claims.isdisjoint(forbidden_rows):
@@ -1227,24 +1240,67 @@ def _search(
                 exact_cost = math.fsum(exact_prices.get(row, 0.0) for row in canonical.claims)
                 exact_claim_prices[canonical.claims] = exact_cost
             exact_value = canonical.physical_cost + exact_cost
+            improves = (pricing_margin - exact_value > settings.epsilon
+                        and settings.accepts(canonical.physical_cost, exact_cost))
+            if distinct_pool is not None and not known and canonical not in known_canonical:
+                eligible = (improves if (early_return or settings.target_cost is not None)
+                            else settings.accepts(canonical.physical_cost, exact_cost))
+                if eligible:
+                    if first_hit_expanded < 0:
+                        first_hit_expanded = expanded
+                    distinct_pool.try_add(exact_value, value, canonical)
             if exact_value < reported_cost:
                 reported, reported_cost = canonical, exact_value
-                reported_improves = (pricing_margin - exact_value > settings.epsilon
-                                     and settings.accepts(canonical.physical_cost, exact_cost))
-                early_candidate_ready = (early_return and reported_improves
-                                         and canonical not in known_canonical)
+                reported_improves = improves
+                if distinct_pool is None:
+                    early_candidate_ready = (early_return and reported_improves
+                                             and canonical not in known_canonical)
+            if distinct_pool is None:
+                if value < best:
+                    best, incumbent = value, canonical
+                    limit = min(best, cut)
+            else:
+                if value < best:
+                    best, incumbent = value, canonical
+                if known:
+                    limit = min(limit, min(best, cut))
+                elif len(distinct_pool) >= settings.max_routes:
+                    limit = min(limit, distinct_pool.kth_snapped_cost())
+                if early_return and not known and reported_improves and (
+                    len(distinct_pool) >= settings.max_routes or settings.extra_route_expansions == 0
+                ):
+                    early_candidate_ready = True
+            return
+        if distinct_pool is None:
             if value < best:
                 best, incumbent = value, canonical
                 limit = min(best, cut)
+                # Both associations must pass epsilon, or the driver could reject an early exit.
+                early_candidate_ready = (early_return
+                                         and canonical not in known_canonical
+                                         and (settings.target_cost or 0.0) - best > settings.epsilon
+                                         and settings.accepts(canonical.physical_cost, dual_cost))
             return
+        improves_dual = ((settings.target_cost or 0.0) - value > settings.epsilon
+                         and settings.accepts(canonical.physical_cost, dual_cost))
+        if not known and canonical not in known_canonical:
+            eligible = (improves_dual if (early_return or settings.target_cost is not None)
+                        else settings.accepts(canonical.physical_cost, dual_cost))
+            if eligible:
+                if first_hit_expanded < 0:
+                    first_hit_expanded = expanded
+                distinct_pool.try_add(value, value, canonical)
         if value < best:
             best, incumbent = value, canonical
-            limit = min(best, cut)
-            # Both associations must pass epsilon, or the driver could reject an early exit.
-            early_candidate_ready = (early_return
-                                     and canonical not in known_canonical
-                                     and (settings.target_cost or 0.0) - best > settings.epsilon
-                                     and settings.accepts(canonical.physical_cost, dual_cost))
+        if known:
+            limit = min(limit, min(best, cut))
+        elif len(distinct_pool) >= settings.max_routes:
+            limit = min(limit, distinct_pool.kth_snapped_cost())
+        if early_return and not known and canonical not in known_canonical and (
+            len(distinct_pool) >= settings.max_routes or settings.extra_route_expansions == 0
+        ) and ((settings.target_cost or 0.0) - best > settings.epsilon
+               and settings.accepts(incumbent.physical_cost, claim_prices[incumbent.claims])):
+            early_candidate_ready = True
 
     def bound(label: _Label, node: Cell | None = None, length: float | None = None) -> float:
         """Lower-bound every completion, including all possible unpaid negative credit."""
@@ -1415,7 +1471,12 @@ def _search(
     while queue:
         floor = queue.floor()
         if floor >= best - tol:
-            return finish(True, "optimal", min(best, floor))
+            if (distinct_pool is None or len(distinct_pool) >= settings.max_routes
+                    or floor >= limit - tol
+                    or (early_return and first_hit_expanded >= 0
+                        and expanded - first_hit_expanded >= settings.extra_route_expansions)):
+                return finish(True, "optimal", min(best, floor))
+            proven_optimal = True
         if floor >= limit:
             # Every remaining prefix reaches the pricing target (target_cutoff).
             break
@@ -1429,16 +1490,24 @@ def _search(
         if early_return and certified_upper <= improvement_tolerance:
             return finish(True, "no_improvement", floor)
         if early_candidate_ready:
-            return finish(False, "improving_column", floor)
+            return finish(proven_optimal, "optimal" if proven_optimal else "improving_column",
+                          best if proven_optimal else floor)
+        if (distinct_pool is not None and early_return and first_hit_expanded >= 0
+                and expanded - first_hit_expanded >= settings.extra_route_expansions):
+            return finish(proven_optimal, "optimal" if proven_optimal else "improving_column",
+                          best if proven_optimal else floor)
         if early_return and certified_upper < gain_stop:
-            return finish(False, "gain_bound", floor)
+            return finish(proven_optimal, "optimal" if proven_optimal else "gain_bound",
+                          best if proven_optimal else floor)
         if deadline is not None and time.perf_counter() >= deadline:
-            return finish(False, "deadline", floor)
+            return finish(proven_optimal, "optimal" if proven_optimal else "deadline",
+                          best if proven_optimal else floor)
         if ((graph.options.max_expansions is not None
              and expanded >= graph.options.max_expansions)
                 or (graph.options.max_labels is not None
                     and generated >= graph.options.max_labels)):
-            return finish(False, "search_cap", floor)
+            return finish(proven_optimal, "optimal" if proven_optimal else "search_cap",
+                          best if proven_optimal else floor)
         entry = queue.pop(floor, limit)
         if isinstance(entry, _Scan):
             successor_pops += 1
@@ -1499,6 +1568,8 @@ def _search(
         # Complete each expansion before honoring a cap: every remaining child stays in the heap.
         for target in legal:
             extend(label, target)
+    if proven_optimal:
+        return finish(True, "optimal", best)
     if best > limit:
         # Exhausted below the target: nothing improves, but the incumbent is not proven optimal.
         return finish(True, "no_improvement", limit)

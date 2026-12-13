@@ -30,6 +30,7 @@ from .history_guard import HistoryGuard
 from .price_floor import (
     prepare_price_floor, price_floor, snap_certificate, snap_prices, snapped_lower_bound,
 )
+from .multi_route import SpatiallyDistinctPool
 from .kernel import (
     apply_timed_edge, build_successor_scan, evaluate_edge, partition_expired,
     prepare_timed_edge, prepare_windowed_edge, write_label,
@@ -227,6 +228,13 @@ def search_compact(
     limit: float = cut
     incumbent = None
     known_canonical: set[Route] = set()
+    distinct_pool = (
+        SpatiallyDistinctPool(settings.max_routes, settings.max_spatial_overlap)
+        if settings.max_routes > 1
+        else None
+    )
+    first_hit_expanded: cython.Py_ssize_t = -1
+    proven_optimal: bool = False
     claim_prices: dict[frozenset[RowKey], float] = {}
     if graph.options.compiled_route_coverage:
         if _native_loop and _compiled_coverage_type is not None:
@@ -428,6 +436,7 @@ def search_compact(
             (0 if completion_bounds is None else completion_bounds.table_states)
             + endpoint_dp_states
         )
+        extra_routes = distinct_pool.extras_excluding(route) if distinct_pool is not None else ()
         return SearchResult(route, cost, lower, complete, reason,
                                  expanded, generated, time.perf_counter() - started,
                                  edge_evaluations, successor_pops,
@@ -460,7 +469,8 @@ def search_compact(
                                  endpoint_dp_checks=endpoint_dp_checks,
                                  endpoint_dp_stops=endpoint_dp_stops,
                                  endpoint_dp_handoffs=endpoint_dp_handoffs,
-                                 endpoint_dp_s=endpoint_dp_s)
+                                 endpoint_dp_s=endpoint_dp_s,
+                                 extra_routes=extra_routes)
 
     def accept(
         column: Route,
@@ -471,7 +481,7 @@ def search_compact(
         label: int = -1,
     ) -> None:
         """Use only canonical full-volume coefficients to update the feasible cutoff."""
-        nonlocal best, incumbent, early_candidate_ready, limit
+        nonlocal best, incumbent, early_candidate_ready, limit, first_hit_expanded
         nonlocal reported, reported_cost, reported_improves
         canonical = column if already_canonical else graph.canonical_route(column, model)
         if canonical is None or not canonical.claims.isdisjoint(forbidden_rows):
@@ -504,13 +514,33 @@ def search_compact(
                 return
             if queued and label >= 0:
                 checked_terminals.add(label)
+            if distinct_pool is not None and not known and canonical not in known_canonical:
+                eligible = (improves if (early_return or settings.target_cost is not None)
+                            else settings.accepts(canonical.physical_cost, exact_cost))
+                if eligible:
+                    if first_hit_expanded < 0:
+                        first_hit_expanded = expanded
+                    distinct_pool.try_add(exact_value, value, canonical)
             if exact_value < reported_cost:
                 reported, reported_cost, reported_improves = canonical, exact_value, improves
-                early_candidate_ready = (early_return and reported_improves
-                                         and canonical not in known_canonical)
-            if value < best:
-                best, incumbent = value, canonical
-                limit = min(best, cut)
+                if distinct_pool is None:
+                    early_candidate_ready = (early_return and reported_improves
+                                             and canonical not in known_canonical)
+            if distinct_pool is None:
+                if value < best:
+                    best, incumbent = value, canonical
+                    limit = min(best, cut)
+            else:
+                if value < best:
+                    best, incumbent = value, canonical
+                if known:
+                    limit = min(limit, min(best, cut))
+                elif len(distinct_pool) >= settings.max_routes:
+                    limit = min(limit, distinct_pool.kth_snapped_cost())
+                if early_return and not known and reported_improves and (
+                    len(distinct_pool) >= settings.max_routes or settings.extra_route_expansions == 0
+                ):
+                    early_candidate_ready = True
             return
         beats_target = (early_return and canonical not in known_canonical
                         and pricing_margin - value > settings.epsilon)
@@ -519,11 +549,33 @@ def search_compact(
             return
         if queued and label >= 0:
             checked_terminals.add(label)
+        if distinct_pool is None:
+            if value < best:
+                # Both associations must pass epsilon, or the driver could reject an early exit.
+                best, incumbent = value, canonical
+                limit = min(best, cut)
+                early_candidate_ready = improves
+            return
+        improves_dual = (pricing_margin - value > settings.epsilon
+                         and settings.accepts(canonical.physical_cost, dual_cost))
+        if not known and canonical not in known_canonical:
+            eligible = (improves_dual if (early_return or settings.target_cost is not None)
+                        else settings.accepts(canonical.physical_cost, dual_cost))
+            if eligible:
+                if first_hit_expanded < 0:
+                    first_hit_expanded = expanded
+                distinct_pool.try_add(value, value, canonical)
         if value < best:
-            # Both associations must pass epsilon, or the driver could reject an early exit.
             best, incumbent = value, canonical
-            limit = min(best, cut)
-            early_candidate_ready = improves
+        if known:
+            limit = min(limit, min(best, cut))
+        elif len(distinct_pool) >= settings.max_routes:
+            limit = min(limit, distinct_pool.kth_snapped_cost())
+        if early_return and not known and canonical not in known_canonical and (
+            len(distinct_pool) >= settings.max_routes or settings.extra_route_expansions == 0
+        ) and (pricing_margin - best > settings.epsilon
+               and settings.accepts(incumbent.physical_cost, claim_prices[incumbent.claims])):
+            early_candidate_ready = True
 
     def bound(context: int, length: float, remaining: float, positive: float) -> float:
         """Use the reference's admissible geometric and all-negative-credit relaxation."""
@@ -560,7 +612,9 @@ def search_compact(
                 checked_terminals.add(label)
             return
         paid = set(paid_arrays[labels.int_view[3, label]])
-        if math.isfinite(best) or (snap is not None and math.isfinite(reported_cost)):
+        if distinct_pool is None and (
+            math.isfinite(best) or (snap is not None and math.isfinite(reported_cost))
+        ):
             sink_added = (
                 math.fsum(float(table.positive[rid]) for rid in sink_live_pos if rid not in paid)
                 if sink_live_pos
@@ -1190,7 +1244,12 @@ def search_compact(
                 nqueue.floor() if queue_is_native else queue.floor()
             )
             if floor >= best - tol:
-                return finish(True, "optimal", min(best, floor))
+                if (distinct_pool is None or len(distinct_pool) >= settings.max_routes
+                        or floor >= limit - tol
+                        or (early_return and first_hit_expanded >= 0
+                            and expanded - first_hit_expanded >= settings.extra_route_expansions)):
+                    return finish(True, "optimal", min(best, floor))
+                proven_optimal = True
             if floor >= limit:
                 # Every remaining prefix reaches the pricing target (target_cutoff).
                 break
@@ -1204,16 +1263,24 @@ def search_compact(
             if early_return and certified_upper <= improvement_tolerance:
                 return finish(True, "no_improvement", floor)
             if early_candidate_ready:
-                return finish(False, "improving_column", floor)
+                return finish(proven_optimal, "optimal" if proven_optimal else "improving_column",
+                              best if proven_optimal else floor)
+            if (distinct_pool is not None and early_return and first_hit_expanded >= 0
+                    and expanded - first_hit_expanded >= settings.extra_route_expansions):
+                return finish(proven_optimal, "optimal" if proven_optimal else "improving_column",
+                              best if proven_optimal else floor)
             if early_return and certified_upper < gain_stop:
-                return finish(False, "gain_bound", floor)
+                return finish(proven_optimal, "optimal" if proven_optimal else "gain_bound",
+                              best if proven_optimal else floor)
             if deadline is not None and time.perf_counter() >= deadline:
-                return finish(False, "deadline", floor)
+                return finish(proven_optimal, "optimal" if proven_optimal else "deadline",
+                              best if proven_optimal else floor)
             if ((graph.options.max_expansions is not None
                  and expanded >= graph.options.max_expansions)
                     or (graph.options.max_labels is not None
                         and generated >= graph.options.max_labels)):
-                return finish(False, "search_cap", floor)
+                return finish(proven_optimal, "optimal" if proven_optimal else "search_cap",
+                              best if proven_optimal else floor)
             if endpoint_dp_at >= 0 and expanded >= endpoint_dp_at:
                 endpoint_dp_at = -1
                 from .endpoint_dp import run_endpoint_dp_check
@@ -1227,9 +1294,12 @@ def search_compact(
                 bound_build_s += dp_outcome.elapsed_s
                 endpoint_dp_states += dp_outcome.table_states
                 if deadline is not None and time.perf_counter() >= deadline:
-                    return finish(False, "deadline", floor)
+                    return finish(proven_optimal, "optimal" if proven_optimal else "deadline",
+                                  best if proven_optimal else floor)
                 if dp_outcome.route is not None:
                     accept(dp_outcome.route, already_canonical=True)
+                for dp_extra in dp_outcome.extra_routes:
+                    accept(dp_extra, already_canonical=True)
                 active_route, active_cost = (incumbent, best) if snap is None else (reported, reported_cost)
                 if math.isfinite(dp_outcome.cost_floor):
                     if dp_outcome.cost_floor > active_cost + 1e-8:
@@ -1256,15 +1326,22 @@ def search_compact(
                             return finish(True, "no_improvement", floor)
                         if early_candidate_ready:
                             endpoint_dp_stops += 1
-                            return finish(False, "improving_column", floor)
+                            return finish(proven_optimal, "optimal" if proven_optimal else "improving_column",
+                                          best if proven_optimal else floor)
                         if dp_upper < gain_stop:
                             endpoint_dp_stops += 1
-                            return finish(False, "gain_bound", floor)
+                            return finish(proven_optimal, "optimal" if proven_optimal else "gain_bound",
+                                          best if proven_optimal else floor)
                     elif early_candidate_ready:
                         endpoint_dp_stops += 1
-                        return finish(False, "improving_column", floor)
+                        return finish(proven_optimal, "optimal" if proven_optimal else "improving_column",
+                                      best if proven_optimal else floor)
                 else:
-                    if active_route is not None and endpoint_dp_floor >= active_cost - tol:
+                    if (
+                        (distinct_pool is None or len(distinct_pool) >= settings.max_routes)
+                        and active_route is not None
+                        and endpoint_dp_floor >= active_cost - tol
+                    ):
                         endpoint_dp_stops += 1
                         return finish(True, "optimal", floor)
                     if active_route is None and endpoint_dp_floor == math.inf:
@@ -1279,7 +1356,8 @@ def search_compact(
                     if deadline is not None and time.perf_counter() >= deadline:
                         handoff_builder = None
                         handoff_bound = None
-                        return finish(False, "deadline", floor)
+                        return finish(proven_optimal, "optimal" if proven_optimal else "deadline",
+                                      best if proven_optimal else floor)
                 handoff_builder = None
                 if handoff_bound is not None:
                     endpoint_dp_handoffs += 1
@@ -1318,23 +1396,30 @@ def search_compact(
             if labels.int_view[5, label]:
                 if label not in checked_terminals:
                     check_destination(label)
-                    if forward_dp and early_candidate_ready:
-                        return finish(False, "improving_column", frontier.floor)
+                if forward_dp and early_candidate_ready:
+                    return finish(proven_optimal, "optimal" if proven_optimal else "improving_column",
+                                  best if proven_optimal else frontier.floor)
                 continue
             if lazy:
                 schedule(label, 0)
             else:
                 for entry in targets(label):
                     expand(label, entry)
+        if proven_optimal:
+            return finish(True, "optimal", best)
         if best > limit:
             # Exhausted below the target: nothing improves, but the incumbent is not proven optimal.
             return finish(True, "no_improvement", limit)
         return finish(True, "optimal" if incumbent else "infeasible", best)
     except _QueuedDestinationStop as stopped:
         # The pre-pop minimum covers the active edge's second role and any unscanned siblings.
+        if proven_optimal and str(stopped) == "improving_column":
+            return finish(True, "optimal", best)
         return finish(False, str(stopped), floor)
     except ForwardLimit as stopped:
         # The active parent covers every child omitted by an interrupted successor batch.
+        if proven_optimal:
+            return finish(True, "optimal", best)
         return finish(False, str(stopped), min(active_floor, frontier.floor))
     finally:
         # Cython closure environments retain helpers that point back to the whole search.

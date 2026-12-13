@@ -300,6 +300,29 @@ class ColGenParams:
     # GC settlement with parent LP solving in solve_zeta while staying synchronous
     # when ZetaPricingPool is constructed directly.
     zeta_async_settle: bool | None = None
+    # Idea 1a: half-width H >= 0 of departure-step micro-ladder shifts synthesized around
+    # each newly priced improving spatial route (0 disables).
+    zeta_detour_ladder_steps: int = 0
+    # Idea 1a: retain only shifted rungs whose reduced cost exceeds epsilon under current duals.
+    zeta_detour_ladder_improving_only: bool = False
+    # Idea 1b: maximum interior 2D hex-cell Jaccard overlap between distinct spatial routes
+    # returned in one flight's pricing call when `columns_per_flight > 1`.
+    zeta_spatial_overlap_max: float = 0.65
+    # Idea 1b: maximum extra A* expansions after the first improving route when extracting
+    # multiple spatially distinct routes under `early_return=True`.
+    zeta_multi_route_expansions: int = 256
+    # Idea 2a: run one post-LP Fix-and-Price diving sweep on unfixed fractional flights
+    # before pre-IP rounding and final MIP.
+    zeta_fix_and_price: bool = False
+    # Idea 2a: primal LP weight threshold for tentatively fixing near-integral columns.
+    zeta_fix_threshold: float = 0.95
+    # Idea 2b: pre-IP LP rounding algorithm ("legacy" or "bc").
+    zeta_rounding_mode: str = "bc"
+    # Idea 3: optional Round-1 gain_stop threshold decaying by `zeta_pricing_gain_stop_decay`
+    # per round down to `zeta_pricing_gain_stop`. None keeps constant `zeta_pricing_gain_stop`.
+    zeta_pricing_gain_stop_init: float | None = None
+    # Idea 3: per-round multiplicative decay factor in (0, 1] for `zeta_pricing_gain_stop_init`.
+    zeta_pricing_gain_stop_decay: float = 0.25
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -689,3 +712,44 @@ class ColGenParams:
             raise ValueError("zeta_pricing_gain_stop must be nonnegative")
         if not 0.0 <= self.epsilon < 0.5:
             raise ValueError("epsilon must be in [0, 0.5)")
+        for name in ("zeta_detour_ladder_improving_only", "zeta_fix_and_price"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be a boolean")
+        for name in ("zeta_detour_ladder_steps", "zeta_multi_route_expansions"):
+            value = getattr(self, name)
+            if isinstance(value, bool):
+                raise TypeError(f"{name} must be an integer")
+            try:
+                normalized_int = operator.index(value)
+            except TypeError as exc:
+                raise TypeError(f"{name} must be an integer") from exc
+            if normalized_int < 0:
+                raise ValueError(f"{name} must be non-negative")
+            object.__setattr__(self, name, normalized_int)
+        for name in ("zeta_spatial_overlap_max", "zeta_fix_threshold", "zeta_pricing_gain_stop_decay"):
+            value = getattr(self, name)
+            if isinstance(value, bool):
+                raise TypeError(f"{name} must be a real number")
+            try:
+                normalized_flt = float(value)
+            except (TypeError, ValueError) as exc:
+                raise TypeError(f"{name} must be a real number") from exc
+            if not math.isfinite(normalized_flt) or not (0.0 < normalized_flt <= 1.0):
+                raise ValueError(f"{name} must be finite and in (0, 1]")
+            object.__setattr__(self, name, normalized_flt)
+        if not isinstance(self.zeta_rounding_mode, str):
+            raise TypeError("zeta_rounding_mode must be a string")
+        rounding_mode = self.zeta_rounding_mode.lower()
+        if rounding_mode not in {"legacy", "bc"}:
+            raise ValueError("zeta_rounding_mode must be 'legacy' or 'bc'")
+        object.__setattr__(self, "zeta_rounding_mode", rounding_mode)
+        if self.zeta_pricing_gain_stop_init is not None:
+            if isinstance(self.zeta_pricing_gain_stop_init, bool):
+                raise TypeError("zeta_pricing_gain_stop_init must be a real number or None")
+            try:
+                gain_init = float(self.zeta_pricing_gain_stop_init)
+            except (TypeError, ValueError) as exc:
+                raise TypeError("zeta_pricing_gain_stop_init must be a real number or None") from exc
+            if not math.isfinite(gain_init) or gain_init < 0.0:
+                raise ValueError("zeta_pricing_gain_stop_init must be finite and non-negative")
+            object.__setattr__(self, "zeta_pricing_gain_stop_init", gain_init)

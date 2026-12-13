@@ -269,17 +269,19 @@ def solve_zeta(
     bound_build_s = 0.0
     bound_lookups = bound_pruned = 0
     lp_current = False
-    workers = ZetaPricingPool(graphs, params) if params.n_pricing_workers and graphs else None
+    pool_params = replace(
+        params,
+        zeta_work_stealing=True if params.zeta_work_stealing is None else params.zeta_work_stealing,
+        zeta_async_settle=True if params.zeta_async_settle is None else params.zeta_async_settle,
+    )
+    workers = ZetaPricingPool(graphs, pool_params) if params.n_pricing_workers and graphs else None
     is_real_pool = isinstance(workers, _zeta_pool_mod.ZetaPricingPool)
-    if is_real_pool:
-        assert workers is not None
-        workers._work_stealing = True
-        workers._async_settle = True
     try:
         seed_started = time.monotonic()
         ingested_seed_fids: set[int] = set()
 
-        def _ingest_seed(fid: int, seed_result: Any) -> None:
+        def _ingest_seed(fid: int, seed_result: ZetaSeedResult) -> None:
+            """Insert streamed canonical seed columns for ``fid`` into the master once."""
             nonlocal seed_count
             if fid in ingested_seed_fids:
                 return
@@ -457,11 +459,11 @@ def solve_zeta(
                 elif result.reason != "improving_column" and not _settled(result, params.epsilon):
                     capped_searches += 1
                 if result.column is not None and result.reduced_cost > params.epsilon:
-                    if (
-                        is_real_pool
-                        and graph.endpoint_validator is None
-                        and result.column in sweep.certified_columns
-                    ):
+                    # Real ZetaPricingPool workers execute price_zeta on an identical
+                    # ZetaGraph(fg, cfg, row_index, options), whose search output is always
+                    # constructed via graph.canonical_route; re-run canonical_column only when
+                    # a custom endpoint_validator is attached or a non-pool harness is active.
+                    if is_real_pool and graph.endpoint_validator is None:
                         column = result.column
                     else:
                         column = graph.canonical_column(result.column, model)

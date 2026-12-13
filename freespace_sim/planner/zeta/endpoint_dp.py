@@ -251,6 +251,9 @@ def _numpy_exact_indexed_sum(
     """
     Replicate NumPy's 1D block-128 8-lane pairwise sum on ``prices[paid]`` bit-for-bit.
 
+    Uses zero heap allocation for ``n <= 128`` and fixed-size explicit post-order stacks
+    of 4 small arrays when ``n > 128``.
+
     Parameters
     ------------
     - prices (np.ndarray): float64 dense price table indexed by row ID.
@@ -1724,8 +1727,6 @@ class SuffixTableBound:
     _ctx_ground: np.ndarray | None = None
     _ctx_lane_fold: np.ndarray | None = None
     _ctx_exact_fold: np.ndarray | None = None
-    _bound_cells_len: int = -1
-    _bound_contexts_len: int = -1
 
     def bind(
         self,
@@ -1792,8 +1793,6 @@ class SuffixTableBound:
         self._ctx_ground = None
         self._ctx_lane_fold = None
         self._ctx_exact_fold = None
-        self._bound_cells_len = -1
-        self._bound_contexts_len = -1
         self._bound_ready = True
 
     def bind_search_tables(
@@ -1820,7 +1819,6 @@ class SuffixTableBound:
             dtype=np.int32,
             count=len(cells),
         )
-        self._bound_cells_len = len(cells)
         cell_to_node = {cell: idx for idx, cell in enumerate(cells)}
         n_ctx = len(contexts)
         ctx_valid = np.zeros(n_ctx, dtype=np.uint8)
@@ -1847,7 +1845,6 @@ class SuffixTableBound:
         self._ctx_ground = ctx_ground
         self._ctx_lane_fold = ctx_lane_fold
         self._ctx_exact_fold = ctx_exact_fold
-        self._bound_contexts_len = n_ctx
 
     def floor_indexed(
         self,
@@ -2393,7 +2390,9 @@ def _certificates_with_handoff(
             return None
         ds, step_ticks, footprints = static_edge
         win_starts, win_stops = ds_windows_arrays(ds, step_ticks)
-        part_offsets, part_space_ids = _edge_footprint_ids(dp_static, key, footprints)
+        part_offsets, part_space_ids = _edge_footprint_ids(
+            dp_static, (source, end, False, is_last), footprints,
+        )
         if n_priced_sids == 0 or not _any_priced_space_kernel(part_space_ids, space_row_offsets):
             claim_series_cache[key] = _EMPTY_CSR
             return _EMPTY_CSR

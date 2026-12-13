@@ -2900,12 +2900,97 @@ def test_endpoint_dp_suffix_table_no_double_counting_and_price_snap_admissibilit
     neg, err = prepare_price_floor(search_prices.values())
     bound.bind(row_table.rows, search_prices, neg, err, tol=1e-7)
 
+    # Verify _numpy_exact_indexed_sum against float(prices[paid].sum()) across block-128 / 8-lane edges.
+    from freespace_sim.planner.zeta.endpoint_dp import INF, _numpy_exact_indexed_sum
+
+    rng_sum = np.random.default_rng(17)
+    base_prices = np.empty(600, dtype=np.float64)
+    for i in range(600):
+        base_prices[i] = (-0.0 if i % 2 else 0.0) if i % 5 == 0 else float(rng_sum.uniform(1e-12, 1e6))
+    for n_items in (0, 1, 7, 8, 9, 15, 16, 127, 128, 129, 255, 256, 257, 513):
+        perm_ids = np.asarray(rng_sum.choice(600, size=n_items, replace=False), dtype=np.int64)
+        got_s = float(_numpy_exact_indexed_sum(base_prices, perm_ids, 0, n_items))
+        exp_s = float(base_prices[perm_ids].sum())
+        assert got_s == exp_s and math.copysign(1.0, got_s) == math.copysign(1.0, exp_s), n_items
+
+    def _ref_py_floor_ids(cell, ctx_t, stamp, length, pos_paid, paid, terminal, first, heading):
+        """Independent pure-Python reference matching main's pre-Stage-4 SuffixTableBound.floor_ids."""
+        dep, oi, di, goal, ground, fold_m = ctx_t
+        lane_fold = bound.lane_fold_m.get(oi)
+        exact_fold = bound.pair_fold_m.get((oi, di, goal))
+        if exact_fold is None or lane_fold is None or fold_m is None or dep > bound.last_departure:
+            return -math.inf
+        if not (math.isfinite(stamp) and math.isfinite(length) and math.isfinite(pos_paid)):
+            return -math.inf
+        r_stamp = round(stamp)
+        if abs(stamp - r_stamp) > 1e-9:
+            return -math.inf
+        tick = int(r_stamp) - bound.base_tick
+        if tick < 0 or tick >= bound.ticks:
+            return -math.inf
+        if terminal:
+            if cell != goal:
+                return -math.inf
+            raw_units = int(bound.sink_units[tick])
+            withheld = bound._withheld_sink_units
+            row_prices = bound._sink_row_prices
+            active_fold = exact_fold
+        else:
+            dp_node = bound.cell_ids.get(cell)
+            if dp_node is None:
+                return -math.inf
+            if first:
+                first_arr = bound.first_step_table.get(dp_node)
+                raw_units = (
+                    int(first_arr[tick]) if first_arr is not None else int(bound.table[tick, dp_node].min())
+                )
+            else:
+                dp_h = heading - 1
+                if dp_h < 0 or dp_h >= bound.n_headings:
+                    return -math.inf
+                raw_units = int(bound.table[tick, dp_node, dp_h])
+            withheld = bound._withheld_suffix_units
+            row_prices = bound._suffix_row_prices
+            active_fold = lane_fold
+        if raw_units >= INF:
+            return math.inf if length <= bound.max_length + 1e-7 else -math.inf
+        eff_units = raw_units - withheld if raw_units > withheld else 0
+        if len(paid) == 0:
+            interior_pos = pos_paid if pos_paid > 0.0 else 0.0
+        else:
+            ov = float(row_prices[paid].sum())
+            if ov <= 0.0:
+                interior_pos = pos_paid if pos_paid > 0.0 else 0.0
+            else:
+                ov_up = ov + (len(paid) + 2) * math.ulp(ov)
+                interior_pos = (
+                    max(0.0, math.nextafter(pos_paid - ov_up, -math.inf)) if pos_paid > ov_up else 0.0
+                )
+        s1 = math.nextafter(length + active_fold, -math.inf)
+        delta_m = math.nextafter(s1 - bound.reference, -math.inf)
+        coeff = bound.coeff_pos if delta_m >= 0.0 else bound.coeff_neg
+        air_off = math.nextafter(coeff * delta_m, -math.inf)
+        rem_val = math.nextafter(eff_units * bound.quantum, -math.inf)
+        total = math.nextafter(ground + air_off, -math.inf)
+        total = math.nextafter(total + rem_val, -math.inf)
+        total = math.nextafter(total + interior_pos, -math.inf)
+        total = math.nextafter(total + bound._negative, -math.inf)
+        total = math.nextafter(total - bound._combined_guard, -math.inf)
+        return total if math.isfinite(total) else -math.inf
+
     snapped_cost = seed.delay_s + math.fsum(search_prices.get(r, 0.0) for r in seed.claims)
     exact_cost = seed.delay_s + math.fsum(exact_prices.get(r, 0.0) for r in seed.claims)
     states = _replay_prefix_states(graph, seed, search_prices, row_table)
     assert row_table.ids[r_early] not in set(states[-2]["paid"].tolist())  # type: ignore[union-attr]
     assert row_table.ids[r_pre_final] in set(states[-2]["paid"].tolist())  # type: ignore[union-attr]
     assert row_table.ids[r_final_hover] in set(states[-1]["paid"].tolist())  # type: ignore[union-attr]
+
+    extra_cells = tuple(dict.fromkeys(
+        [*(s["cell"] for s in states), states[0]["context"][3], (999, 999)]  # type: ignore[index]
+    ))
+    extra_contexts = [states[0]["context"]]  # type: ignore[list-item]
+    bound.bind_search_tables(extra_cells, extra_contexts)  # type: ignore[arg-type]
+    cell_idx = {c: i for i, c in enumerate(extra_cells)}
 
     floors = [
         bound.floor_ids(
@@ -2914,6 +2999,35 @@ def test_endpoint_dp_suffix_table_no_double_counting_and_price_snap_admissibilit
         )
         for s in states
     ]
+    for s, fl in zip(states, floors, strict=True):
+        ref = _ref_py_floor_ids(
+            s["cell"], s["context"], s["stamp"], s["length"], s["positive"],
+            s["paid"], s["terminal"], s["first"], s["heading"],
+        )
+        flt = bound.floor_indexed(
+            cell_idx[s["cell"]], 0, s["stamp"], s["length"], s["positive"],  # type: ignore[arg-type,index]
+            s["paid"], s["terminal"], s["first"], s["heading"],  # type: ignore[arg-type]
+        )
+        assert fl == ref and flt == ref
+    # Exercise out-of-scope, off-goal terminal, bad heading, and non-integer stamp parity.
+    s0 = states[0]
+    for bad_cell, bad_stamp, bad_term, bad_first, bad_hdg in (
+        ((999, 999), s0["stamp"], False, False, s0["heading"]),
+        (s0["cell"], float(bound.base_tick - 5), False, True, 0),
+        (s0["cell"], float(s0["stamp"]) + 0.25, False, True, 0),  # type: ignore[operator]
+        (s0["cell"], s0["stamp"], True, False, 0),
+        (s0["cell"], s0["stamp"], False, False, -1),
+    ):
+        assert bound.floor_ids(
+            bad_cell, s0["context"], bad_stamp, s0["length"], s0["positive"],  # type: ignore[arg-type]
+            s0["paid"], bad_term, bad_first, bad_hdg,  # type: ignore[arg-type]
+        ) == _ref_py_floor_ids(
+            bad_cell, s0["context"], bad_stamp, s0["length"], s0["positive"],
+            s0["paid"], bad_term, bad_first, bad_hdg,
+        ) == bound.floor_indexed(
+            cell_idx.get(bad_cell, -1), 0, bad_stamp, s0["length"], s0["positive"],  # type: ignore[arg-type]
+            s0["paid"], bad_term, bad_first, bad_hdg,  # type: ignore[arg-type]
+        )
     for idx, fl in enumerate(floors):
         assert fl <= snapped_cost, f"Overshot snapped_cost at step {idx}: {fl} > {snapped_cost}"
         assert fl <= exact_cost
@@ -3217,16 +3331,22 @@ def test_min_iterations_validation_and_enforcement(monkeypatch) -> None:
         ColGenParams(min_iterations=0)
     with pytest.raises(ValueError, match="min_iterations"):
         ColGenParams(min_iterations=5, max_iterations=4)
+    with pytest.raises(TypeError, match="zeta_work_stealing"):
+        ColGenParams(zeta_work_stealing="yes")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="zeta_async_settle"):
+        ColGenParams(zeta_async_settle=1)  # type: ignore[arg-type]
     p = ColGenParams(min_iterations=2, max_iterations=4)
     assert p.min_iterations == 2 and p.max_iterations == 4
 
-    # Backward-compatible unpickling of older ColGenParams state lacking min_iterations.
+    # Backward-compatible unpickling of older ColGenParams state lacking trailing options.
     from dataclasses import fields
     legacy = ColGenParams()
-    state = [getattr(legacy, f.name) for f in fields(ColGenParams)[:-1]]
+    state = [getattr(legacy, f.name) for f in fields(ColGenParams)[:-3]]
     restored = object.__new__(ColGenParams)
     restored.__setstate__(state)
     assert restored.min_iterations == 1
+    assert restored.zeta_work_stealing is None
+    assert restored.zeta_async_settle is None
 
     # Solver enforcement: when R1 already satisfies a loose lp_gap while finding improving columns,
     # min_iterations=1 stops in round 1 with lp_gap whereas min_iterations=2 runs a second round;

@@ -120,7 +120,18 @@ class _WireSeedResult:
     base_graph_certified: tuple[bool, ...] = ()
 
     def unpack_with_certified(self) -> tuple[ZetaSeedResult, tuple[bool, ...]]:
-        """Reconstruct ``ZetaSeedResult`` paired with per-column ``graph`` authority flags."""
+        """Reconstruct ``ZetaSeedResult`` paired with per-column ``graph`` authority flags.
+
+        Parameters
+        ------------
+        - none: reads immutable wire fields on self.
+
+        Return
+        --------
+        - output (tuple[ZetaSeedResult, tuple[bool, ...]]): reconstructed seed result and
+          per-column booleans indicating whether the worker canonicalized each entry under
+          the flight's primary search ``ZetaGraph`` (vs wider-radius ``supplied_graph``).
+        """
         columns: list[Column] = []
         certified: list[bool] = []
         shifted_claims_cache: dict[tuple[int, int], frozenset[RowKey]] = {}
@@ -166,7 +177,16 @@ class _WireSeedResult:
 
 @dataclass(frozen=True, slots=True)
 class _WireKnownColumns:
-    """Compact IPC payload for certified known columns avoiding thief recanonicalization."""
+    """Compact IPC payload for certified known columns avoiding thief recanonicalization.
+
+    Attributes
+    ------------
+    - seed_wire (_WireSeedResult | None): compact seed-ladder wire representation when the
+      receiving worker starts from the flight's cached seed prefix.
+    - extra_columns (tuple[Column, ...]): non-seed or unsent delta columns shipped directly.
+    - extra_certified (tuple[bool, ...]): per-entry flag indicating whether the column was
+      previously canonicalized by a worker on the same search ``ZetaGraph``.
+    """
 
     seed_wire: _WireSeedResult | None
     extra_columns: tuple[Column, ...]
@@ -479,7 +499,6 @@ class ZetaSweepResult:
     flight_records: tuple[dict[str, Any], ...] = ()
     worker_peak_rss_bytes: dict[int, int] = field(default_factory=dict)
     failure_detail: str | None = None
-    certified_columns: frozenset[Column] = field(default_factory=frozenset, repr=False, compare=False)
 
     @property
     def termination_reason(self) -> str | None:
@@ -686,7 +705,20 @@ def _load_known_columns(
     model: Any,
     existing: list[Column] | None,
 ) -> list[Column]:
-    """Unpack compact ``_WireKnownColumns`` payloads and pre-populate verified ``_canonical`` hits."""
+    """Unpack compact ``_WireKnownColumns`` payloads and pre-populate verified ``_canonical`` hits.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): target flight graph whose ``_canonical`` cache is warmed for certified hits.
+    - columns (Any): raw ``Column`` sequence or ``_WireKnownColumns`` IPC delta/replace payload.
+    - extend (bool): True when ``columns`` appends to ``existing``; False replaces the list.
+    - model (Any): active ``CostModel`` keying ``graph._canonical`` entries.
+    - existing (list[Column] | None): caller's previously loaded known-column buffer.
+
+    Return
+    --------
+    - output (list[Column]): complete known-column list ready for ``price_zeta``.
+    """
     if isinstance(columns, _WireKnownColumns):
         unpacked: list[Column] = []
         canon = graph._canonical
@@ -779,6 +811,7 @@ def _worker_main(
             keep_fids: AbstractSet[int],
             full_settle: bool,
         ) -> tuple[bool, bool]:
+            """Run one seed or pricing task, apply LRU cache eviction, and reply over IPC."""
             nonlocal cached_model
             measure_cache = budget.limit is not None and budget.limit > 0
             rss_before = _current_rss_bytes() if measure_cache else 0
@@ -830,9 +863,9 @@ def _worker_main(
                 return
             msg_tag = message[0]
             if msg_tag == "ws_start":
-                if len(message) != 9:
+                if len(message) != 8:
                     raise RuntimeError("worker received invalid ws_start message")
-                _, epoch, op, duals_blob, first_item, forbidden, deadline, drops, _async = message
+                _, epoch, op, duals_blob, first_item, forbidden, deadline, drops = message
                 if op not in ("sweep", "seed"):
                     raise RuntimeError("worker received invalid ws_start operation")
                 if previous_epoch is not None and (
@@ -848,10 +881,10 @@ def _worker_main(
                 duals = pickle.loads(duals_blob) if op == "sweep" else {}
                 extra_drops: tuple[int, ...] = ()
                 if first_item is not None:
-                    fid, f_dual, cols, ext, defn = first_item
+                    fid, f_dual, cols, ext, defn, keep_fids = first_item
                     stop_now, full_settle = _execute_task(
                         op, epoch, fid, f_dual, cols, ext, defn, duals,
-                        forbidden, deadline, frozenset(), full_settle,
+                        forbidden, deadline, keep_fids, full_settle,
                     )
                     if stop_now:
                         return
@@ -863,10 +896,10 @@ def _worker_main(
                         if ntag == "ws_more":
                             if len(next_msg) != 3 or next_msg[1] != epoch:
                                 raise RuntimeError("worker received invalid ws_more message")
-                            fid, f_dual, cols, ext, defn = next_msg[2]
+                            fid, f_dual, cols, ext, defn, keep_fids = next_msg[2]
                             stop_now, full_settle = _execute_task(
                                 op, epoch, fid, f_dual, cols, ext, defn, duals,
-                                forbidden, deadline, frozenset(), full_settle,
+                                forbidden, deadline, keep_fids, full_settle,
                             )
                             if stop_now:
                                 return
@@ -894,12 +927,9 @@ def _worker_main(
                 conn.send(("settled", epoch, worker))
                 continue
 
-            if len(message) == 8:
-                tag, epoch, duals_blob, tasks, definitions, forbidden, deadline, drops = message
-            elif len(message) == 9:
-                tag, epoch, duals_blob, tasks, definitions, forbidden, deadline, drops, _async = message
-            else:
+            if len(message) != 8:
                 raise RuntimeError("worker received an invalid message tuple")
+            tag, epoch, duals_blob, tasks, definitions, forbidden, deadline, drops = message
             if tag not in ("sweep", "seed") or any(
                 task[0] not in graphs and task[0] not in definitions for task in tasks
             ):
@@ -947,6 +977,9 @@ class ZetaPricingPool:
     - n_workers (int): requested worker count capped to the number of flights.
     - graphs_released (int): flight graphs workers released under
       ``ColGenParams.zeta_worker_cache_bytes``; each is rebuilt on its next sweep.
+    - setup_s (float): cumulative worker startup seconds, retained after close.
+    - close_s (float): cumulative teardown seconds, retained after close.
+    - worker_peak_rss_bytes (dict[int, int]): observed worker lifetime RSS peaks by worker.
     """
 
     def __init__(
@@ -955,7 +988,7 @@ class ZetaPricingPool:
         params: ColGenParams,
         *,
         work_stealing: bool | None = None,
-        async_settle: bool = False,
+        async_settle: bool | None = None,
     ) -> None:
         """Prepare ownership and cold graph definitions without starting workers.
 
@@ -964,9 +997,9 @@ class ZetaPricingPool:
         - graphs (Mapping[int, ZetaGraph]): fixed route domains indexed by flight ID.
         - params (ColGenParams): includes a positive ``n_pricing_workers`` setting.
         - work_stealing (bool | None): enable affinity-first tail work-stealing; ``None``
-          inherits ``params.pricing_work_stealing``.
-        - async_settle (bool): return results before worker GC settlement completes, hiding
-          worker ``_settle_worker_heap`` latency behind parent LP solving.
+          inherits ``params.zeta_work_stealing`` (or ``params.pricing_work_stealing``).
+        - async_settle (bool | None): return results before worker GC settlement completes;
+          ``None`` inherits ``params.zeta_async_settle`` (default ``False``).
 
         Return
         --------
@@ -974,10 +1007,14 @@ class ZetaPricingPool:
         """
         if params.n_pricing_workers <= 0:
             raise ValueError("ZetaPricingPool needs at least one requested worker")
-        self._work_stealing = (
-            bool(params.pricing_work_stealing) if work_stealing is None else bool(work_stealing)
+        default_ws = (
+            params.pricing_work_stealing
+            if params.zeta_work_stealing is None
+            else params.zeta_work_stealing
         )
-        self._async_settle = bool(async_settle)
+        self._work_stealing = bool(default_ws) if work_stealing is None else bool(work_stealing)
+        default_async = False if params.zeta_async_settle is None else params.zeta_async_settle
+        self._async_settle = bool(default_async) if async_settle is None else bool(async_settle)
         self._flight_ids = tuple(sorted(graphs))
         if any(fid != graphs[fid].fg.request.flight_id for fid in self._flight_ids):
             raise ValueError("graph keys must match their request flight IDs")
@@ -1000,7 +1037,7 @@ class ZetaPricingPool:
         self._drops: list[set[int]] = [set() for _ in range(self._n_workers)]
         self._seed_wires: dict[int, _WireSeedResult] = {}
         self._seed_unpacked: dict[int, tuple[Column, ...]] = {}
-        self._certified_columns: set[Column] = set()
+        self._worker_canonical_columns: set[Column] = set()
         self._pending_settle: tuple[tuple[str, int], set[int]] | None = None
         # Latest measured pricing sweep seconds per flight (seed times excluded so R1 reuses seeded graphs/columns).
         self._cost: dict[int, float] = {}
@@ -1084,19 +1121,34 @@ class ZetaPricingPool:
     def _ws_column_payload(
         self, worker: int, fid: int, columns: Sequence[Column],
     ) -> tuple[Any, bool]:
-        """Build compact extend/replace payload reusing wired seed metadata and certified columns."""
+        """Build compact extend/replace payload reusing wired seed metadata and canonical columns.
+
+        Parameters
+        ------------
+        - worker (int): destination worker index about to price ``fid``.
+        - fid (int): flight ID whose known columns are prepared.
+        - columns (Sequence[Column]): caller's complete current known-column list for ``fid``.
+
+        Return
+        --------
+        - output (tuple[Any, bool]): ``(payload, extend)`` where ``payload`` may be a plain tuple
+          or ``_WireKnownColumns`` carrying worker-canonical certificates when beneficial.
+        """
         current = tuple(columns)
         sent = self._shipped[worker].get(fid)
         self._shipped[worker][fid] = current
-        certified = self._certified_columns
+        worker_canonical = self._worker_canonical_columns
         if sent is not None and len(sent) <= len(current) and all(
             old is new for old, new in zip(sent, current)
         ):
             extra = current[len(sent):]
             if not extra:
                 return (), True
-            if certified:
-                return _WireKnownColumns(None, extra, tuple(c in certified for c in extra)), True
+            if worker_canonical:
+                return (
+                    _WireKnownColumns(None, extra, tuple(c in worker_canonical for c in extra)),
+                    True,
+                )
             return extra, True
         seed_cols = self._seed_unpacked.get(fid)
         if seed_cols is not None and len(current) >= len(seed_cols) and all(
@@ -1107,41 +1159,59 @@ class ZetaPricingPool:
                 _WireKnownColumns(
                     self._seed_wires[fid],
                     extra,
-                    tuple(c in certified for c in extra),
+                    tuple(c in worker_canonical for c in extra),
                 ),
                 False,
             )
-        if certified and any(c in certified for c in current):
-            return _WireKnownColumns(None, current, tuple(c in certified for c in current)), False
+        if worker_canonical and any(c in worker_canonical for c in current):
+            return (
+                _WireKnownColumns(None, current, tuple(c in worker_canonical for c in current)),
+                False,
+            )
         return current, False
 
-    def await_settle(self, deadline: float | None = None) -> None:
-        """Drain background ``_settle_worker_heap`` acknowledgements from the previous epoch."""
+    def _drain_pending_settle(self, deadline: float | None = None) -> None:
+        """Drain active worker ``settled`` replies without closing the pool on failure."""
         pending = self._pending_settle
         if pending is None:
             return
         epoch, waiting = pending
+        while waiting:
+            messages, dead = self._collect(deadline, waiting)
+            for worker, message in messages:
+                if len(message) < 3 or message[1:3] != (epoch, worker):
+                    raise _PoolFailure("protocol_error", "stale or misrouted worker settle message")
+                tag = message[0]
+                if tag == "settled" and len(message) == 3 and worker in waiting:
+                    waiting.remove(worker)
+                elif tag == "error":
+                    raise _PoolFailure("worker_error", str(message[-1]))
+                elif tag == "deadline":
+                    self._rss[worker] = max(self._rss.get(worker, 0), int(message[3]))
+                    raise _PoolFailure("deadline", "worker reached the pricing deadline")
+                else:
+                    raise _PoolFailure("protocol_error", "unexpected worker message during settle")
+            if dead:
+                raise _PoolFailure("worker_lost", f"workers exited during settle: {sorted(dead)}")
+            if waiting and deadline is not None and time.perf_counter() >= deadline:
+                raise _PoolFailure("deadline", "deadline expired waiting for worker cleanup")
+        self._pending_settle = None
+
+    def await_settle(self, deadline: float | None = None) -> None:
+        """Drain background ``_settle_worker_heap`` acknowledgements from the previous epoch.
+
+        Parameters
+        ------------
+        - deadline (float | None): optional absolute ``time.perf_counter()`` cutoff.
+
+        Return
+        --------
+        - output (None): poisons and closes the pool before re-raising on error/timeout.
+        """
+        if self._pending_settle is None:
+            return
         try:
-            while waiting:
-                messages, dead = self._collect(deadline, waiting)
-                for worker, message in messages:
-                    if len(message) < 3 or message[1:3] != (epoch, worker):
-                        raise _PoolFailure("protocol_error", "stale or misrouted worker settle message")
-                    tag = message[0]
-                    if tag == "settled" and len(message) == 3 and worker in waiting:
-                        waiting.remove(worker)
-                    elif tag == "error":
-                        raise _PoolFailure("worker_error", str(message[-1]))
-                    elif tag == "deadline":
-                        self._rss[worker] = max(self._rss.get(worker, 0), int(message[3]))
-                        raise _PoolFailure("deadline", "worker reached the pricing deadline")
-                    else:
-                        raise _PoolFailure("protocol_error", "unexpected worker message during settle")
-                if dead:
-                    raise _PoolFailure("worker_lost", f"workers exited during settle: {sorted(dead)}")
-                if waiting and deadline is not None and time.perf_counter() >= deadline:
-                    raise _PoolFailure("deadline", "deadline expired waiting for worker cleanup")
-            self._pending_settle = None
+            self._drain_pending_settle(deadline)
         except _PoolFailure as exc:
             self._pending_settle = None
             self._poisoned = f"{exc.code}: {exc}"
@@ -1399,7 +1469,6 @@ class ZetaPricingPool:
                 self.await_settle(deadline)
             except _PoolFailure as exc:
                 failure, detail = exc.code, str(exc)
-                ordered = tuple(sorted(results))
                 result_type = ZetaSeedSweepResult if operation == "seed" else ZetaSweepResult
                 return result_type(
                     (), False, failure, setup_s, time.perf_counter() - started,
@@ -1433,6 +1502,7 @@ class ZetaPricingPool:
                 ]
 
                 def _pop_next_flight(worker_idx: int) -> int | None:
+                    """Pop ``worker_idx``'s next local flight or steal from the busiest queue."""
                     if queues[worker_idx]:
                         next_fid = queues[worker_idx].popleft()
                         queue_loads[worker_idx] -= self._cost.get(next_fid, default_cost)
@@ -1458,6 +1528,7 @@ class ZetaPricingPool:
                     return next_fid
 
                 def _make_item(worker_idx: int, fid_val: int) -> tuple[Any, ...]:
+                    """Pack one work-stealing flight task including local queue eviction hints."""
                     if operation == "sweep":
                         col_payload, extend = self._ws_column_payload(
                             worker_idx, fid_val, columns.get(fid_val, ()),
@@ -1466,7 +1537,12 @@ class ZetaPricingPool:
                         col_payload, extend = tuple(columns.get(fid_val, ())), False
                     defn = None if fid_val in self._loaded[worker_idx] else self._definitions[fid_val]
                     self._loaded[worker_idx].add(fid_val)
-                    return (fid_val, flight_duals[fid_val], col_payload, extend, defn)
+                    keep_fids = (
+                        frozenset(queues[worker_idx])
+                        if self._params.zeta_worker_cache_bytes is not None
+                        else ()
+                    )
+                    return (fid_val, flight_duals[fid_val], col_payload, extend, defn, keep_fids)
 
                 for channel in self._channels or ():
                     if deadline is not None and time.perf_counter() >= deadline:
@@ -1478,7 +1554,7 @@ class ZetaPricingPool:
                     try:
                         channel.conn.send((
                             "ws_start", epoch, operation, duals_blob, first_item,
-                            forbidden, deadline, drops, self._async_settle,
+                            forbidden, deadline, drops,
                         ))
                         if first_item is None:
                             channel.conn.send(("ws_end", epoch, ()))
@@ -1507,20 +1583,15 @@ class ZetaPricingPool:
                     try:
                         # Every worker is idle in recv at this point; never enqueue to a busy
                         # worker whose result pipe may be full while the parent is sending.
-                        if self._async_settle:
-                            channel.conn.send((operation, epoch, duals_blob, tasks, definitions,
-                                               forbidden, deadline, drops, True))
-                        else:
-                            channel.conn.send((operation, epoch, duals_blob, tasks, definitions,
-                                               forbidden, deadline, drops))
+                        channel.conn.send((operation, epoch, duals_blob, tasks, definitions,
+                                           forbidden, deadline, drops))
                     except (OSError, EOFError) as exc:
                         raise _PoolFailure("worker_lost", f"worker {worker}: {exc}") from exc
                     self._loaded[worker].update(owned)
                     self._drops[worker].clear()
 
             while pending if self._async_settle else unsettled:
-                wait_workers = unsettled if self._async_settle else unsettled
-                messages, dead = self._collect(deadline, wait_workers)
+                messages, dead = self._collect(deadline, unsettled)
                 for worker, message in messages:
                     if len(message) < 3 or message[1:3] != (epoch, worker):
                         raise _PoolFailure("protocol_error", "stale or misrouted worker message")
@@ -1591,7 +1662,7 @@ class ZetaPricingPool:
                         self._seed_unpacked[fid] = result.columns
                         for col, is_cert in zip(result.columns, cert_flags, strict=True):
                             if is_cert:
-                                self._certified_columns.add(col)
+                                self._worker_canonical_columns.add(col)
                     else:
                         result = raw_result
                     expected_type = ZetaSeedResult if operation == "seed" else ZetaPricingResult
@@ -1619,7 +1690,7 @@ class ZetaPricingPool:
                     elif operation == "sweep":
                         self._cost[fid] = float(task_s)
                         if result.column is not None:
-                            self._certified_columns.add(result.column)
+                            self._worker_canonical_columns.add(result.column)
                     records[fid] = {
                         "flight_id": fid, "worker": worker,
                         "pid": self._channels[worker].pid, "task_s": float(task_s),
@@ -1653,14 +1724,7 @@ class ZetaPricingPool:
                 ):
                     raise _PoolFailure("deadline", "deadline expired waiting for pricing or cleanup")
             if self._work_stealing:
-                for channel in self._channels or ():
-                    if channel.index not in worker_ended:
-                        extra = tuple(sorted(deferred_drops[channel.index]))
-                        try:
-                            channel.conn.send(("ws_end", epoch, extra))
-                            worker_ended.add(channel.index)
-                        except (OSError, EOFError) as exc:
-                            raise _PoolFailure("worker_lost", f"worker {channel.index}: {exc}") from exc
+                assert len(worker_ended) == self._n_workers
                 if operation == "seed":
                     self._owned = tuple(
                         tuple(fid for fid in self._flight_ids if self._worker_of[fid] == w)
@@ -1688,7 +1752,6 @@ class ZetaPricingPool:
                 time.perf_counter() - started,
                 math.fsum(records[fid]["task_s"] for fid in ordered),
                 tuple(records[fid] for fid in ordered), dict(self._rss), detail,
-                frozenset(self._certified_columns),
             )
         return ZetaSweepResult(
             tuple((fid, results[fid]) for fid in ordered),  # type: ignore[misc]
@@ -1696,53 +1759,62 @@ class ZetaPricingPool:
             time.perf_counter() - started,
             math.fsum(records[fid]["task_s"] for fid in ordered),
             tuple(records[fid] for fid in ordered), dict(self._rss), detail,
-            frozenset(self._certified_columns),
         )
 
     def close(self) -> None:
         """Stop idle workers, then kill and reap within two shared grace windows."""
+        if self._channels is None and self._pending_settle is None:
+            self._poisoned = self._poisoned or "closed"
+            return
         started = time.perf_counter()
         graceful = self._poisoned is None and not self._busy
-        if graceful and self._pending_settle is not None:
-            try:
-                self.await_settle(time.perf_counter() + _GRACEFUL_STOP_S)
-            except BaseException:
-                graceful = False
         self._poisoned = self._poisoned or "closed"
-        self._pending_settle = None
         channels = self._channels or ()
         self._channels = None
-        # A failed/interrupted send may have filled a worker's input pipe. Only a fully
-        # returned healthy sweep proves that stop can be sent without blocking teardown.
-        if graceful:
+        try:
+            if graceful and self._pending_settle is not None:
+                try:
+                    self._drain_pending_settle(time.perf_counter() + _GRACEFUL_STOP_S)
+                except Exception:
+                    graceful = False
+                except BaseException:
+                    graceful = False
+                    raise
+                finally:
+                    self._pending_settle = None
+            self._pending_settle = None
+        finally:
+            # A failed/interrupted send may have filled a worker's input pipe. Only a fully
+            # returned healthy sweep proves that stop can be sent without blocking teardown.
+            if graceful:
+                for channel in channels:
+                    try:
+                        channel.conn.send(("stop",))
+                    except (OSError, ValueError):
+                        pass
+                graceful_until = time.monotonic() + _GRACEFUL_STOP_S
+                for channel in channels:
+                    try:
+                        if channel.proc.pid is not None:
+                            channel.proc.join(max(0.0, graceful_until - time.monotonic()))
+                    except Exception:
+                        pass
             for channel in channels:
                 try:
-                    channel.conn.send(("stop",))
-                except (OSError, ValueError):
+                    if channel.proc.pid is not None and channel.proc.is_alive():
+                        channel.proc.kill()
+                except Exception:
                     pass
-            graceful_until = time.monotonic() + _GRACEFUL_STOP_S
+            kill_until = time.monotonic() + _KILL_JOIN_S
             for channel in channels:
                 try:
                     if channel.proc.pid is not None:
-                        channel.proc.join(max(0.0, graceful_until - time.monotonic()))
+                        channel.proc.join(max(0.0, kill_until - time.monotonic()))
                 except Exception:
                     pass
-        for channel in channels:
-            try:
-                if channel.proc.pid is not None and channel.proc.is_alive():
-                    channel.proc.kill()
-            except Exception:
-                pass
-        kill_until = time.monotonic() + _KILL_JOIN_S
-        for channel in channels:
-            try:
-                if channel.proc.pid is not None:
-                    channel.proc.join(max(0.0, kill_until - time.monotonic()))
-            except Exception:
-                pass
-            finally:
-                channel.conn.close()
-        self._close_s += time.perf_counter() - started
+                finally:
+                    channel.conn.close()
+            self._close_s += time.perf_counter() - started
 
     def __enter__(self) -> ZetaPricingPool:
         """Return this lazy pool; the first sweep owns startup timing."""

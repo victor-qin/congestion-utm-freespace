@@ -290,6 +290,14 @@ class ColGenParams:
     # Minimum pricing rounds executed before `lp_gap` early stopping takes effect
     # (exact convergence with zero improving columns still terminates immediately).
     min_iterations: int = 1
+    # Zeta pricing pool work-stealing override. None (default) enables affinity-first
+    # tail work-stealing in solve_zeta while inheriting pricing_work_stealing when
+    # ZetaPricingPool is constructed directly.
+    zeta_work_stealing: bool | None = None
+    # Zeta pricing pool async heap-settle override. None (default) overlaps worker
+    # GC settlement with parent LP solving in solve_zeta while staying synchronous
+    # when ZetaPricingPool is constructed directly.
+    zeta_async_settle: bool | None = None
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -450,6 +458,10 @@ class ColGenParams:
                 raise TypeError(f"{name} must be a boolean")
         if self.min_norm_duals is not None and not isinstance(self.min_norm_duals, bool):
             raise TypeError("min_norm_duals must be a boolean or None")
+        for opt_bool in ("zeta_work_stealing", "zeta_async_settle"):
+            val = getattr(self, opt_bool)
+            if val is not None and not isinstance(val, bool):
+                raise TypeError(f"{opt_bool} must be a boolean or None")
         budget = self.zeta_worker_cache_bytes
         if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int)
                                    or budget < 0):

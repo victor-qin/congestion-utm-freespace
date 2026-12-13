@@ -1038,11 +1038,17 @@ _EMPTY_F64 = np.empty(0, dtype=np.float64)
 
 
 class _RowBucket(list):
-    """List of column indices claiming one row while recording its dense CSR row id."""
+    """List of column indices claiming one row while recording its dense CSR row id.
+
+    Attributes
+    ------------
+    - rid (int): dense CSR row index assigned when this row becomes bindable.
+    """
 
     __slots__ = ("rid",)
 
     def __init__(self, first_index: int, rid: int) -> None:
+        """Initialize a single-element bucket tracking column ``first_index`` and dense row ``rid``."""
         super().__init__((first_index,))
         self.rid = rid
 

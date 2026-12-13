@@ -1938,6 +1938,8 @@ class _EndpointDPStatic:
     - ds_windows_cache (dict): incremental per-clock `(starts, stops)` int32 window arrays keyed by `ds`.
     - sink_period_cache (tuple[np.ndarray, np.ndarray] | None): cached sink reservation windows per tick.
     - orig_period_cache (tuple[np.ndarray, np.ndarray] | None): cached origin reservation windows per step.
+    - in_corridor (np.ndarray): uint8 corridor-membership bitmap per DP cell on fast-standard topology.
+    - wall_xy_boxes (np.ndarray | None): float64[M, 4] corridor-local static wall and exit-disk XY boxes.
     """
 
     cells: tuple[Cell, ...]
@@ -2004,6 +2006,8 @@ class _EndpointDPStatic:
     fast_m_ticks: np.ndarray = field(default_factory=lambda: _EMPTY_I32)
     fast_m_len0: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
     fast_m_len1: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
+    in_corridor: np.ndarray = field(default_factory=lambda: _EMPTY_U8)
+    wall_xy_boxes: np.ndarray | None = None
 
 
 _FOOTPRINT_TEMPLATE_CACHE: OrderedDict[
@@ -2284,6 +2288,8 @@ def _dp_options_key(graph: ZetaGraph) -> tuple[object, ...]:
         opt.leg_cache,
         float(graph.cfg.dt_s),
         float(graph.cfg.time_buffer_s),
+        "point" in graph.__dict__,
+        "neighbors" in graph.__dict__,
     )
 
 
@@ -2457,6 +2463,8 @@ def _build_static_dp(
     fast_m_ticks = _EMPTY_I32
     fast_m_len0 = np.empty(0, dtype=np.float64)
     fast_m_len1 = np.empty(0, dtype=np.float64)
+    in_corridor_arr = _EMPTY_U8
+    wall_xy_boxes: np.ndarray | None = None
 
     if use_fast_static:
         _check_deadline(deadline)
@@ -2563,6 +2571,55 @@ def _build_static_dp(
             subpart_limit = max(2 * edge_limit, math.ceil((graph.max_length + 1e-7) / min_subpart))
             dest_nodes_arr = np.asarray([dest_node for _, _, dest_node in dest_entries], dtype=np.int32)
             min_ticks_to_goal = _reverse_dp_min_ticks_kernel(preds_arr, durations, dest_nodes_arr)
+            in_corridor_arr = in_corridor
+            max_xy = max(
+                float(np.max(np.abs(xs_arr))) if xs_arr.size else 0.0,
+                float(np.max(np.abs(ys_arr))) if ys_arr.size else 0.0,
+                abs(level_z),
+                1.0,
+            )
+            coord_ulp = 16.0 * math.ulp(max_xy)
+            wall_pad = abs(float(cfg.corridor_width_m)) + 1.0 + coord_ulp
+            z_pad = 0.5 * abs(float(cfg.corridor_height_m)) + 1.0 + coord_ulp
+            wall_bounds = getattr(fg._wall_index, "all_bounds", None)
+            if wall_bounds is not None and xs_arr.size > 0:
+                cx_min = float(xs_arr.min()) - wall_pad
+                cx_max = float(xs_arr.max()) + wall_pad
+                cy_min = float(ys_arr.min()) - wall_pad
+                cy_max = float(ys_arr.max()) + wall_pad
+                z_lo_c = level_z - z_pad
+                z_hi_c = level_z + z_pad
+                obs_list: list[tuple[float, float, float, float]] = []
+                for _w_vol, bnd in wall_bounds:
+                    wx0, wy0, wz0, wx1, wy1, wz1 = (
+                        float(bnd[0]), float(bnd[1]), float(bnd[2]),
+                        float(bnd[3]), float(bnd[4]), float(bnd[5]),
+                    )
+                    if (
+                        wz1 >= z_lo_c and wz0 <= z_hi_c
+                        and wx1 >= cx_min and wx0 <= cx_max
+                        and wy1 >= cy_min and wy0 <= cy_max
+                    ):
+                        obs_list.append((wx0, wy0, wx1, wy1))
+                for center, term in (
+                    (fg.request.origin, fg.origin_terminal),
+                    (fg.request.dest, fg.dest_terminal),
+                ):
+                    if term is not None:
+                        r_ex = float(exit_radius(term, cfg)) + coord_ulp
+                        ox0 = float(center[0]) - r_ex
+                        oy0 = float(center[1]) - r_ex
+                        ox1 = float(center[0]) + r_ex
+                        oy1 = float(center[1]) + r_ex
+                        if ox1 >= cx_min and ox0 <= cx_max and oy1 >= cy_min and oy0 <= cy_max:
+                            obs_list.append((ox0, oy0, ox1, oy1))
+                wall_xy_boxes = (
+                    np.asarray(obs_list, dtype=np.float64)
+                    if obs_list
+                    else np.empty((0, 4), dtype=np.float64)
+                )
+            elif wall_bounds is not None:
+                wall_xy_boxes = np.empty((0, 4), dtype=np.float64)
             fast_standard_edges = True
 
     if not fast_standard_edges:
@@ -2830,6 +2887,8 @@ def _build_static_dp(
         fast_m_ticks=fast_m_ticks,
         fast_m_len0=fast_m_len0,
         fast_m_len1=fast_m_len1,
+        in_corridor=in_corridor_arr,
+        wall_xy_boxes=wall_xy_boxes,
     )
     graph._endpoint_dp_static = (key, result)  # type: ignore[attr-defined]
     return result
@@ -3943,16 +4002,88 @@ def _certificates_with_handoff(
                     base_tick,
                     ticks,
                 )
-                for u_i, j_i in np.argwhere(blocked_idx >= 0):
-                    u_int = int(u_i)
-                    j_int = int(j_i)
-                    if (
-                        _static_edge_footprints(
-                            graph, dp_static, u_int, int(targets[u_int, j_int]), False, False,
-                        )
-                        is None
-                    ):
-                        blocked_idx[u_int, j_int] = -1
+                flagged = np.argwhere(blocked_idx >= 0)
+                if flagged.shape[0] > 0:
+                    from .search import ZetaGraph as _ZetaGraph
+
+                    can_prefilter_walls = (
+                        type(graph) is _ZetaGraph
+                        and dp_static.wall_xy_boxes is not None
+                        and dp_static.in_corridor.shape[0] == n_cells_cnt
+                        and "point" not in graph.__dict__
+                        and "neighbors" not in graph.__dict__
+                        and "parts" not in graph.__dict__
+                        and "_hits_static_wall" not in graph.__dict__
+                        and "_cuts_own_disk" not in graph.__dict__
+                    )
+                    if can_prefilter_walls:
+                        u_arr = flagged[:, 0]
+                        j_arr = flagged[:, 1]
+                        v_arr = targets[u_arr, j_arr]
+                        outside_corr = dp_static.in_corridor[u_arr] == 0
+                        if np.any(outside_corr):
+                            blocked_idx[u_arr[outside_corr], j_arr[outside_corr]] = -1
+                        in_corr_pos = np.flatnonzero(~outside_corr)
+                        w_boxes = dp_static.wall_xy_boxes
+                        assert w_boxes is not None
+                        if w_boxes.shape[0] > 0 and in_corr_pos.shape[0] > 0:
+                            uc = u_arr[in_corr_pos]
+                            jc = j_arr[in_corr_pos]
+                            vc = v_arr[in_corr_pos]
+                            xs_all = dp_static.xs
+                            ys_all = dp_static.ys
+                            max_xy = max(
+                                float(np.max(np.abs(xs_all))) if xs_all.size else 0.0,
+                                float(np.max(np.abs(ys_all))) if ys_all.size else 0.0,
+                                abs(level_z),
+                                1.0,
+                            )
+                            wall_pad = abs(float(cfg.corridor_width_m)) + 1.0 + 16.0 * math.ulp(max_xy)
+                            ax_c = xs_all[uc]
+                            ay_c = ys_all[uc]
+                            bx_c = xs_all[vc]
+                            by_c = ys_all[vc]
+                            ex0 = np.minimum(ax_c, bx_c) - wall_pad
+                            ex1 = np.maximum(ax_c, bx_c) + wall_pad
+                            ey0 = np.minimum(ay_c, by_c) - wall_pad
+                            ey1 = np.maximum(ay_c, by_c) + wall_pad
+                            wx0 = w_boxes[:, 0]
+                            wy0 = w_boxes[:, 1]
+                            wx1 = w_boxes[:, 2]
+                            wy1 = w_boxes[:, 3]
+                            chunk = max(256, 500_000 // int(w_boxes.shape[0]))
+                            n_cand = int(uc.shape[0])
+                            for start_c in range(0, n_cand, chunk):
+                                end_c = min(n_cand, start_c + chunk)
+                                hit = np.any(
+                                    (ex1[start_c:end_c, None] >= wx0[None, :])
+                                    & (ex0[start_c:end_c, None] <= wx1[None, :])
+                                    & (ey1[start_c:end_c, None] >= wy0[None, :])
+                                    & (ey0[start_c:end_c, None] <= wy1[None, :]),
+                                    axis=1,
+                                )
+                                for rel_i in np.flatnonzero(hit):
+                                    sub_i = start_c + int(rel_i)
+                                    u_int = int(uc[sub_i])
+                                    j_int = int(jc[sub_i])
+                                    if (
+                                        _static_edge_footprints(
+                                            graph, dp_static, u_int, int(vc[sub_i]), False, False,
+                                        )
+                                        is None
+                                    ):
+                                        blocked_idx[u_int, j_int] = -1
+                    else:
+                        for u_i, j_i in flagged:
+                            u_int = int(u_i)
+                            j_int = int(j_i)
+                            if (
+                                _static_edge_footprints(
+                                    graph, dp_static, u_int, int(targets[u_int, j_int]), False, False,
+                                )
+                                is None
+                            ):
+                                blocked_idx[u_int, j_int] = -1
                 if not np.any(blocked_idx >= 0):
                     blocked_ticks = np.zeros((0, ticks), dtype=np.uint8)
             need_general_scan = (not all_templates_safe) or (dp_static.n_nonstandard_timing > 0)

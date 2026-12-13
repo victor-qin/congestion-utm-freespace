@@ -5411,6 +5411,42 @@ def test_fcfs_endpoint_dp_whole_corridor_inbound_and_template_parity() -> None:
     wall_gen = run_endpoint_dp_check(general_hybrid_graph, {}, settings, wall_forb, incumbent_cost=math.inf)
     assert wall_fast.suffix_bound is not None and wall_gen.suffix_bound is not None
     assert np.array_equal(wall_fast.suffix_bound.table, wall_gen.suffix_bound.table)
+    assert wall_fast.cost_floor == wall_gen.cost_floor
+
+    # Combined near-terminal walled cells + open mid-corridor blocked cells on fresh graphs
+    # exercises the XY obstacle AABB prefilter alongside both walled and open edges.
+    wall_mid_forb = wall_forb | mid_only_forbidden
+    fresh_fast = ZetaGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
+    fresh_gen = ZetaGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
+    orig_fresh_neighbors = fresh_gen.neighbors
+    fresh_gen.neighbors = lambda cell: orig_fresh_neighbors(cell)
+    wm_fast = run_endpoint_dp_check(fresh_fast, {}, settings, wall_mid_forb, incumbent_cost=math.inf)
+    wm_gen = run_endpoint_dp_check(fresh_gen, {}, settings, wall_mid_forb, incumbent_cost=math.inf)
+    assert wm_fast.suffix_bound is not None and wm_gen.suffix_bound is not None
+    assert np.array_equal(wm_fast.suffix_bound.table, wm_gen.suffix_bound.table)
+    assert wm_fast.cost_floor == wm_gen.cost_floor
+
+    # Monkeypatching `parts` on a ZetaGraph instance away from walls/terminals must disable the
+    # obstacle prefilter and fall back to checking flagged interior edges directly.
+    block_u, block_v = seed0.cell_path[10], seed0.cell_path[11]
+    assert fresh_fast.parts(block_u, block_v, False, False) is not None
+    orig_fast_parts = fresh_fast.parts
+    orig_gen_parts = fresh_gen.parts
+    fresh_fast.parts = (  # type: ignore[method-assign]
+        lambda src, dst, first, last: (
+            None if (src == block_u and dst == block_v and not first and not last) else orig_fast_parts(src, dst, first, last)
+        )
+    )
+    fresh_gen.parts = (  # type: ignore[method-assign]
+        lambda src, dst, first, last: (
+            None if (src == block_u and dst == block_v and not first and not last) else orig_gen_parts(src, dst, first, last)
+        )
+    )
+    ov_fast = run_endpoint_dp_check(fresh_fast, {}, settings, mid_only_forbidden, incumbent_cost=math.inf)
+    ov_gen = run_endpoint_dp_check(fresh_gen, {}, settings, mid_only_forbidden, incumbent_cost=math.inf)
+    assert ov_fast.suffix_bound is not None and ov_gen.suffix_bound is not None
+    assert np.array_equal(ov_fast.suffix_bound.table, ov_gen.suffix_bound.table)
+    assert ov_fast.cost_floor == ov_gen.cost_floor
 
     # Findings 3 & 4 regression: pure-Python `state_index._NativeSuffixBound.floor_at` handles
     # positive `paid` overlaps cleanly and `_NativeClosestFirstQueue` honors `priority.TIE_BAND`.

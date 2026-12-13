@@ -899,12 +899,16 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
 
         wire_sent: dict[int, list[tuple[int, object]]] = {0: [], 1: []}
         keep_fids_sent: dict[int, list[object]] = {0: [], 1: []}
+        stops_sent: list[int] = []
+        saved_procs = [ch.proc for ch in (pool._channels or ())]
         for channel in pool._channels or ():
             orig_send = channel.conn.send
             w_idx = channel.index
 
             def _record(msg, *, _send=orig_send, _w=w_idx):
-                if msg[0] in ("ws_start", "ws_more"):
+                if msg == ("stop",):
+                    stops_sent.append(_w)
+                elif msg[0] in ("ws_start", "ws_more"):
                     item = msg[4] if msg[0] == "ws_start" else msg[2]
                     if item is not None:
                         wire_sent[_w].append((item[0], item[2]))
@@ -938,17 +942,48 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
         stolen_wire = {fid: payload for fid, payload in wire_sent[1] if fid in stolen_fids}
         assert stolen_wire and all(isinstance(p, _WireKnownColumns) for p in stolen_wire.values())
         assert any(isinstance(k, frozenset) and len(k) > 0 for k in keep_fids_sent[0])
+        r1_rec_by_fid = {r["flight_id"]: r for r in r1.flight_records}
+        for sfid in stolen_fids:
+            assert pool._move_cost[sfid] > 0.0
+            assert 0.0 <= pool._cost[sfid] < r1_rec_by_fid[sfid]["task_s"]
 
-        # Stolen flights retain tampered known column handling safely via worker-canonical tracking.
+        # Stolen flights retain tampered known column handling safely via worker-canonical tracking,
+        # while worker-certified columns preserve their non-empty claims under non-zero R2 duals.
         expected_r1 = tuple(
             (fid, price_zeta(graphs[fid], duals, flight_duals[fid], params, known_columns=known[fid]))
             for fid in sorted(graphs)
         )
-        tampered = replace(known[stolen_fids[0]][0], delay_s=0.0, claims=frozenset())
+        r1_by_fid = dict(r1.results)
+        for fid, res in r1.results:
+            if res.column is not None:
+                pool._worker_canonical_columns.add(res.column)
+        target_sfid = stolen_fids[0]
+        cert_extra = r1_by_fid[target_sfid].column
+        if cert_extra is None:
+            cert_extra = known[target_sfid][-1]
+            pool._worker_canonical_columns.add(cert_extra)
+        assert cert_extra in pool._worker_canonical_columns and cert_extra.claims
+        known[target_sfid].append(cert_extra)
+        tampered = replace(known[target_sfid][0], delay_s=0.0, claims=frozenset({sample_row}))
         assert tampered not in pool._worker_canonical_columns
-        known[stolen_fids[0]].append(tampered)
-        r2 = pool.run_sweep({}, flight_duals, known)
+        known[target_sfid].append(tampered)
+        cert_row = next(iter(cert_extra.claims))
+        r2_duals = {cert_row: 6.0}
+        wire_sent[0].clear()
+        wire_sent[1].clear()
+        r2 = pool.run_sweep(r2_duals, flight_duals, known)
         assert r2.complete and r2.failure is None
+        r2_target_payloads = [
+            p for w_items in wire_sent.values() for fid, p in w_items
+            if fid == target_sfid and isinstance(p, _WireKnownColumns)
+        ]
+        assert r2_target_payloads
+        for p in r2_target_payloads:
+            for col, is_cert in zip(p.extra_columns, p.extra_certified, strict=True):
+                if is_cert:
+                    assert col.claims
+                else:
+                    assert not col.claims
 
         timers = {"wall_s", "bound_build_s", "topology_setup_s", "incumbent_setup_s", "endpoint_dp_s"}
 
@@ -962,7 +997,7 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
             })) for fid, res in res_tuple)
 
         expected_r2 = tuple(
-            (fid, price_zeta(graphs[fid], {}, flight_duals[fid], params, known_columns=known[fid]))
+            (fid, price_zeta(graphs[fid], r2_duals, flight_duals[fid], params, known_columns=known[fid]))
             for fid in sorted(graphs)
         )
         assert _strip(r1.results) == _strip(expected_r1)
@@ -972,8 +1007,10 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
                 assert res.column in pool._worker_canonical_columns
         assert pool._pending_settle is not None
 
-    # Exiting the context manager closes cleanly while _pending_settle is pending; repeated close is idempotent.
+    # Exiting the context manager drains _pending_settle and closes gracefully; repeated close is idempotent.
     assert pool._pending_settle is None
+    assert sorted(stops_sent) == [0, 1]
+    assert all(p.exitcode == 0 for p in saved_procs)
     close_s_once = pool.close_s
     assert close_s_once > 0.0
     pool.close()
@@ -1229,12 +1266,50 @@ def test_zeta_multi_host_pool_rebalances_skews_clocks_and_detects_remote_death(m
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
 
-    # Multi-host work-stealing + async-settle also anchors relative deadlines across skewed hosts.
-    ws_known = {fid: list(columns[:1]) for fid, columns in seeds.items()}
-    with ZetaPricingPool(graphs, params, work_stealing=True, async_settle=True) as ws_pool:
+    # Multi-host work-stealing + async-settle: cross-host steal over TCP, skewed clocks,
+    # cold-steal build_s separation, certified claim retention, graceful close, and remote death.
+    from freespace_sim.planner.colgen.zeta_pool import _WireKnownColumns
+
+    monkeypatch.setenv("COLGEN_WORKER_HOSTS", "host0,host1")
+    ws_params = replace(params, n_pricing_workers=2)
+    seeds_4 = {fid: tuple(graph.seed_columns(ws_params)) for fid, graph in graphs_4.items()}
+    ws_fduals = {fid: 5.0 for fid in graphs_4}
+    with ZetaPricingPool(graphs_4, ws_params, work_stealing=True, async_settle=True) as ws_pool:
+        assert ws_pool.worker_host == {0: "host0", 1: "host1"}
         ws_seeded = ws_pool.run_seed_sweep({})
         assert ws_seeded.complete and ws_seeded.failure is None
         ws_pids = [ch.pid for ch in ws_pool._channels]
+        local_ws_proc = ws_pool._channels[0].proc
+        ws_known = {fid: list(res.columns) for fid, res in ws_seeded.results}
+        ws_owners_seed = {r["flight_id"]: r["worker"] for r in ws_seeded.flight_records}
+        ws_wire: dict[int, list[tuple[int, object]]] = {0: [], 1: []}
+        ws_stops: list[int] = []
+        for ch in ws_pool._channels:
+            orig_s = ch.conn.send
+            w_i = ch.index
+
+            def _rec_ws(msg, *, _s=orig_s, _w=w_i):
+                if msg == ("stop",):
+                    ws_stops.append(_w)
+                elif msg[0] in ("ws_start", "ws_more"):
+                    item = msg[4] if msg[0] == "ws_start" else msg[2]
+                    if item is not None:
+                        ws_wire[_w].append((item[0], item[2]))
+                return _s(msg)
+
+            monkeypatch.setattr(ch.conn, "send", _rec_ws)
+
+        orig_ws_collect = ws_pool._collect
+        steal_gate = [True]
+
+        def _hold_local_w0(deadline, workers):
+            if steal_gate[0] and 0 in workers and 1 in workers and len(ws_wire[1]) < 3:
+                return orig_ws_collect(deadline, {w for w in workers if w != 0})
+            return orig_ws_collect(deadline, workers)
+
+        monkeypatch.setattr(ws_pool, "_collect", _hold_local_w0)
+        ws_row = next(iter(ws_known[3][0].claims))
+        ws_duals = {ws_row: 4.0}
         with monkeypatch.context() as skew_patch:
             real_perf = time.perf_counter
             skew_patch.setattr(
@@ -1245,16 +1320,69 @@ def test_zeta_multi_host_pool_rebalances_skews_clocks_and_detects_remote_death(m
                     sleep=time.sleep,
                 ),
             )
-            ws_sweep = ws_pool.run_sweep(
-                {}, {3: 0.0, 9: 0.0, 12: 0.0}, ws_known,
+            ws_r1 = ws_pool.run_sweep(
+                ws_duals, ws_fduals, ws_known,
                 deadline=zeta_pool.time.perf_counter() + 30.0,
             )
-        assert ws_sweep.complete and ws_sweep.failure is None
-        expected_ws = tuple(
-            (fid, price_zeta(graphs[fid], {}, 0.0, params, known_columns=ws_known[fid]))
-            for fid in sorted(graphs)
+        steal_gate[0] = False
+        assert ws_r1.complete and ws_r1.failure is None
+        assert ws_pool._pending_settle is not None
+        ws_owners_r1 = {r["flight_id"]: r["worker"] for r in ws_r1.flight_records}
+        remote_stolen = [
+            fid for fid in sorted(graphs_4)
+            if ws_owners_seed[fid] == 0 and ws_owners_r1[fid] == 1
+        ]
+        assert remote_stolen, "expected remote host1 worker to steal from host0 over TCP"
+        r1_recs = {r["flight_id"]: r for r in ws_r1.flight_records}
+        for sfid in remote_stolen:
+            assert ws_pool._move_cost[sfid] > 0.0
+            assert 0.0 <= ws_pool._cost[sfid] < r1_recs[sfid]["task_s"]
+        assert any(
+            isinstance(payload, _WireKnownColumns)
+            for fid, payload in ws_wire[1] if fid in remote_stolen
         )
-        assert untimed(ws_sweep.results) == untimed(expected_ws)
+        expected_ws_r1 = tuple(
+            (fid, price_zeta(graphs_4[fid], ws_duals, ws_fduals[fid], ws_params, known_columns=ws_known[fid]))
+            for fid in sorted(graphs_4)
+        )
+        assert untimed(ws_r1.results) == untimed(expected_ws_r1)
+
+        # Round 2 with non-zero duals on a certified column + uncertified column over TCP.
+        sfid0 = remote_stolen[0]
+        cert_col = dict(ws_r1.results)[sfid0].column or ws_known[sfid0][-1]
+        ws_pool._worker_canonical_columns.add(cert_col)
+        ws_known[sfid0].append(cert_col)
+        uncert_col = replace(seeds_4[sfid0][-1], delay_s=123.0)
+        assert uncert_col.claims and uncert_col not in ws_pool._worker_canonical_columns
+        ws_known[sfid0].append(uncert_col)
+        r2_ws_duals = {next(iter(cert_col.claims)): 5.0}
+        ws_r2 = ws_pool.run_sweep(r2_ws_duals, ws_fduals, ws_known)
+        assert ws_r2.complete and ws_r2.failure is None
+        expected_ws_r2 = tuple(
+            (fid, price_zeta(graphs_4[fid], r2_ws_duals, ws_fduals[fid], ws_params, known_columns=ws_known[fid]))
+            for fid in sorted(graphs_4)
+        )
+        assert untimed(ws_r2.results) == untimed(expected_ws_r2)
+        assert ws_pool._pending_settle is not None
+
+    assert ws_pool._pending_settle is None
+    assert sorted(ws_stops) == [0, 1]
+    assert local_ws_proc.exitcode == 0
     for pid in ws_pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    # Remote worker death while async_settle is pending fails fast on the next work-stealing call.
+    ws_kill_known = {fid: list(cols[:1]) for fid, cols in seeds_4.items()}
+    with ZetaPricingPool(graphs_4, ws_params, work_stealing=True, async_settle=True) as ws_kill_pool:
+        ok_sweep = ws_kill_pool.run_sweep({}, ws_fduals, ws_kill_known)
+        assert ok_sweep.complete and ok_sweep.failure is None
+        kill_pids = [ch.pid for ch in ws_kill_pool._channels]
+        os.kill(kill_pids[1], signal.SIGKILL)
+        t_kill = time.monotonic()
+        failed_ws = ws_kill_pool.run_sweep({}, ws_fduals, ws_kill_known, deadline=time.perf_counter() + 30.0)
+        assert time.monotonic() - t_kill < 10.0
+        assert not failed_ws.complete and failed_ws.failure == "worker_lost"
+    for pid in kill_pids:
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)

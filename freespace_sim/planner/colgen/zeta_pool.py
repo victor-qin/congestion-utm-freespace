@@ -849,10 +849,16 @@ def _worker_main(
             if deadline is not None and started >= deadline:
                 conn.send(("deadline", cur_epoch, worker, _peak_rss_bytes()))
                 return True, full_settle
-            if flight_id not in graphs:
+            was_cold = flight_id not in graphs
+            build_s = 0.0
+            if was_cold:
                 if definition is None:
                     raise RuntimeError(f"worker missing graph definition for flight {flight_id}")
+                build_started = time.perf_counter()
                 graphs[flight_id] = ZetaGraph(*definition)
+                if op != "seed":
+                    graphs[flight_id].prepare(deadline)
+                build_s = time.perf_counter() - build_started
             graph_obj = graphs[flight_id]
             if cached_model is None:
                 cached_model = cost_model(graph_obj.cfg, params)
@@ -864,16 +870,26 @@ def _worker_main(
                 wire_or_result: Any = wire_result
                 hit_deadline = seed_result.reason == "deadline"
             else:
+                had_topology = hasattr(graph_obj, "_forward_topology")
+                load_started = time.perf_counter()
                 known_by_flight[flight_id] = _load_known_columns(
                     graph_obj, columns, extend, cached_model, known_by_flight.get(flight_id),
                 )
+                if was_cold:
+                    build_s += time.perf_counter() - load_started
                 wire_or_result = price_zeta(
                     graph_obj, duals, flight_dual, params,
                     known_columns=known_by_flight[flight_id], forbidden_rows=forbidden,
                     deadline=deadline,
                 )
+                if was_cold:
+                    if not had_topology and hasattr(graph_obj, "_forward_topology"):
+                        build_s += float(wire_or_result.topology_setup_s)
+                    if not isinstance(columns, _WireKnownColumns):
+                        build_s += float(wire_or_result.incumbent_setup_s)
                 hit_deadline = wire_or_result.reason == "deadline"
             task_s = time.perf_counter() - started
+            build_s = min(max(0.0, build_s), task_s)
             released: tuple[int, ...] = ()
             if budget.limit is not None:
                 budget.charge(flight_id, _current_rss_bytes() - rss_before if measure_cache else 0)
@@ -882,7 +898,7 @@ def _worker_main(
                 graphs.pop(victim, None)
             full_settle = full_settle or bool(released)
             conn.send(("result", cur_epoch, worker, flight_id, wire_or_result,
-                       task_s, _peak_rss_bytes(), released))
+                       task_s, build_s, _peak_rss_bytes(), released))
             if hit_deadline:
                 return True, full_settle
             return False, full_settle
@@ -1794,9 +1810,9 @@ class ZetaPricingPool:
                         self._rss[worker] = max(self._rss.get(worker, 0), int(message[3]))
                         failure, detail = "deadline", "worker reached the pricing deadline"
                         continue
-                    if tag != "result" or len(message) != 8:
+                    if tag != "result" or len(message) != 9:
                         raise _PoolFailure("protocol_error", "invalid pricing result message")
-                    _, _, _, fid, raw_result, task_s, rss, released = message
+                    _, _, _, fid, raw_result, task_s, build_s, rss, released = message
                     if self._work_stealing:
                         if any(
                             victim not in self._loaded[worker]
@@ -1863,11 +1879,11 @@ class ZetaPricingPool:
                                 ordered_idx += 1
                     elif operation == "sweep":
                         measured_s = float(task_s)
-                        prev_warm = self._cost.get(fid)
-                        if fid in cold_dispatched and prev_warm is not None:
-                            if measured_s > prev_warm:
-                                self._move_cost[fid] = measured_s - prev_warm
-                            self._cost[fid] = min(measured_s, prev_warm)
+                        cold_s = float(build_s)
+                        if fid in cold_dispatched:
+                            self._cost[fid] = max(0.0, measured_s - cold_s)
+                            if cold_s > 0.0:
+                                self._move_cost[fid] = cold_s
                         else:
                             self._cost[fid] = measured_s
                         if result.column is not None:
@@ -1950,10 +1966,6 @@ class ZetaPricingPool:
         started = time.perf_counter()
         graceful = self._poisoned is None and not self._busy
         self._poisoned = self._poisoned or "closed"
-        channels = self._channels or ()
-        self._channels = None
-        host_group = self._host_group
-        self._host_group = None
         try:
             if graceful and self._pending_settle is not None:
                 try:
@@ -1967,39 +1979,48 @@ class ZetaPricingPool:
                     self._pending_settle = None
             self._pending_settle = None
         finally:
-            # A failed/interrupted send may have filled a worker's input pipe. Only a fully
-            # returned healthy sweep proves that stop can be sent without blocking teardown.
-            if graceful:
+            channels = self._channels or ()
+            self._channels = None
+            host_group = self._host_group
+            self._host_group = None
+            try:
+                # A failed/interrupted send may have filled a worker's input pipe. Only a fully
+                # returned healthy sweep proves that stop can be sent without blocking teardown.
+                if graceful:
+                    for channel in channels:
+                        try:
+                            channel.conn.send(("stop",))
+                        except (OSError, ValueError):
+                            pass
+                    graceful_until = time.monotonic() + _GRACEFUL_STOP_S
+                    for channel in channels:
+                        try:
+                            if channel.proc.pid is not None:
+                                channel.proc.join(max(0.0, graceful_until - time.monotonic()))
+                        except Exception:
+                            pass
                 for channel in channels:
                     try:
-                        channel.conn.send(("stop",))
-                    except (OSError, ValueError):
+                        if channel.proc.pid is not None and channel.proc.is_alive():
+                            channel.proc.kill()
+                    except Exception:
                         pass
-                graceful_until = time.monotonic() + _GRACEFUL_STOP_S
+                kill_until = time.monotonic() + _KILL_JOIN_S
                 for channel in channels:
                     try:
                         if channel.proc.pid is not None:
-                            channel.proc.join(max(0.0, graceful_until - time.monotonic()))
+                            channel.proc.join(max(0.0, kill_until - time.monotonic()))
                     except Exception:
                         pass
-            for channel in channels:
-                try:
-                    if channel.proc.pid is not None and channel.proc.is_alive():
-                        channel.proc.kill()
-                except Exception:
-                    pass
-            kill_until = time.monotonic() + _KILL_JOIN_S
-            for channel in channels:
-                try:
-                    if channel.proc.pid is not None:
-                        channel.proc.join(max(0.0, kill_until - time.monotonic()))
-                except Exception:
-                    pass
-                finally:
-                    channel.conn.close()
-            if host_group is not None:
-                host_group.close(graceful=graceful, grace_s=_GRACEFUL_STOP_S, kill_s=_KILL_JOIN_S)
-            self._close_s += time.perf_counter() - started
+                    finally:
+                        try:
+                            channel.conn.close()
+                        except Exception:
+                            pass
+            finally:
+                if host_group is not None:
+                    host_group.close(graceful=graceful, grace_s=_GRACEFUL_STOP_S, kill_s=_KILL_JOIN_S)
+                self._close_s += time.perf_counter() - started
 
     def __enter__(self) -> ZetaPricingPool:
         """Return this lazy pool; the first sweep owns startup timing."""

@@ -2960,6 +2960,53 @@ def test_solve_freezes_its_heap_for_the_loop_and_restores_gc_on_every_exit(
         assert restored()
         ColGenSolver().solve([], cfg, (), params)
         assert restored()
+
+        if initial_routes == "nominal":
+            from freespace_sim.planner.colgen import zeta_solver
+            from freespace_sim.planner.colgen.zeta import ZetaOptions
+
+            z_build = zeta_solver.build_flight_graph
+            z_select = zeta_solver._select_pricing_duals
+            z_setup: list[bool] = []
+            z_loop: list[tuple[bool, bool, bool]] = []
+            z_garbage = Cycle()
+            z_garbage.self = z_garbage
+            z_garbage_alive = weakref.ref(z_garbage)
+            del z_garbage
+
+            def z_spy_build(*args, **kwargs):
+                z_setup.append(gc.isenabled())
+                return z_build(*args, **kwargs)
+
+            raise_in_z_loop = [False]
+
+            def z_spy_select(*args, **kwargs):
+                z_loop.append((
+                    gc.get_freeze_count() > frozen_on_entry,
+                    gc.isenabled(),
+                    z_garbage_alive() is None,
+                ))
+                if raise_in_z_loop[0]:
+                    raise Stop
+                return z_select(*args, **kwargs)
+
+            monkeypatch.setattr(zeta_solver, "build_flight_graph", z_spy_build)
+            monkeypatch.setattr(zeta_solver, "_select_pricing_duals", z_spy_select)
+            z_params = replace(params, n_pricing_workers=1, seed_ladder_steps=1)
+            z_opts = ZetaOptions(leg_cache=False, persistent_timing_cache=False)
+            zeta_solver.solve_zeta(requests, cfg, (), z_params, options=z_opts)
+            assert z_setup == [False]
+            assert z_loop and set(z_loop) == {(True, collecting, True)}
+            assert restored()
+            raise_in_z_loop[0] = True
+            with pytest.raises(Stop):
+                zeta_solver.solve_zeta(requests, cfg, (), z_params, options=z_opts)
+            assert restored()
+            raise_in_z_loop[0] = False
+            zeta_solver.solve_zeta(requests, cfg, (), replace(z_params, time_limit_s=1e-6), options=z_opts)
+            assert restored()
+            zeta_solver.solve_zeta([], cfg, (), z_params, options=z_opts)
+            assert restored()
     finally:
         (gc.enable if was_collecting else gc.disable)()
 

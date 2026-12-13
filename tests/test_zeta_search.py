@@ -3822,6 +3822,60 @@ def test_endpoint_dp_p2_and_terminal_label_fixes(queued_landing_case, monkeypatc
     assert free_imp_nodp.reduced_cost >= 5.0 - 1e-6
     assert free_imp_dp.reduced_cost == pytest.approx(free_imp_nodp.reduced_cost, abs=1e-2)
 
+    # Interior congestion forces an in-search 1-heading SuffixTableBound handoff (endpoint_dp_handoffs == 1)
+    # across both Python and compiled search loops, plus exact-optimum parity under early_return=False.
+    from freespace_sim.planner.zeta.endpoint_dp import _endpoint_row_union
+
+    free_seed_route = Route(
+        free_seed.flight_id, free_seed.departure_step, free_seed.level,
+        free_seed.origin_lane_idx, free_seed.dest_lane_idx, free_seed.cell_path,
+        free_seed.delay_s, free_seed.claims,
+    )
+    free_interior = sorted(free_seed.claims - _endpoint_row_union(free_graph, free_seed_route))
+    assert free_interior
+    handoff_duals = {r: 80.0 for r in free_interior}
+    pi_handoff = free_params.M - (free_seed.delay_s + 20.0)
+    handoff_ref = price_zeta(
+        ZetaGraph(free_fg, base_graph.cfg, base_graph.row_index, replace(free_opts, endpoint_dp_check=False)),
+        handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
+    )
+    exact_ref = price_zeta(
+        ZetaGraph(
+            free_fg, base_graph.cfg, base_graph.row_index,
+            replace(free_opts, endpoint_dp_check=False, early_return=False),
+        ),
+        handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
+    )
+    assert exact_ref.complete and exact_ref.column is not None
+    handoff_rcs: list[float] = []
+    for compiled in (False, True):
+        c_opts = replace(
+            free_opts,
+            compiled_loop=compiled,
+            compiled_history=compiled,
+            route_coverage_cache=compiled,
+            compiled_route_coverage=compiled,
+            native_state_index=compiled,
+        )
+        h_graph = ZetaGraph(free_fg, base_graph.cfg, base_graph.row_index, c_opts)
+        h_res = price_zeta(
+            h_graph, handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
+        )
+        assert h_res.endpoint_dp_checks == 1 and h_res.endpoint_dp_handoffs == 1
+        assert h_res.bound_lookups > 0 and h_res.reason == "improving_column"
+        assert h_res.column is not None and handoff_ref.column is not None
+        handoff_rcs.append(h_res.reduced_cost)
+
+        ex_graph = ZetaGraph(
+            free_fg, base_graph.cfg, base_graph.row_index, replace(c_opts, early_return=False),
+        )
+        ex_res = price_zeta(
+            ex_graph, handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
+        )
+        assert ex_res.complete and ex_res.reduced_cost == pytest.approx(exact_ref.reduced_cost, abs=1e-6)
+        assert ex_res.upper_bound == pytest.approx(exact_ref.upper_bound, abs=1e-6)
+    assert handoff_rcs[0] == pytest.approx(handoff_rcs[1], abs=1e-9)
+
     # On a congested destination, queued sink pre-pruning matches unpruned answers across backends.
     late_clear = max(q_routes, key=lambda c: c.departure_step)
     early_sink_rows = (

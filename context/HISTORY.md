@@ -16,10 +16,10 @@ Durable record of mistakes likely to recur between PRs. Format follows the `CONT
   node's RAM by its per-node worker count (`n_nodes`) rather than total cross-node workers, raise
   `RLIMIT_NOFILE`, and strip `Column.claims` only from uncertified/non-cached Parent->Worker tasks
   (never from certified `_WireKnownColumns` entries that pre-populate `ZetaGraph._canonical`). In
-  owner-rebalanced persistent pools (`ZetaPricingPool._rebalance`), preserve the previous warm search
-  cost across cold dispatches (recording excess `task_s - prev_warm` as the flight's cold-rebuild move
-  penalty rather than letting cold `ZetaGraph`/bound/topology setup inflate `self._cost[fid]`), and
-  charge that destination cold-rebuild penalty before moving a flight; otherwise moved flights bounce
+  owner-rebalanced persistent pools (`ZetaPricingPool._rebalance`), time cold `ZetaGraph`/prepare/setup
+  directly on the worker as `build_s` (recording `self._move_cost[fid] = build_s` and
+  `self._cost[fid] = task_s - build_s` rather than letting cold graph rebuilds inflate `self._cost[fid]`),
+  and charge that destination cold-rebuild penalty before moving a flight; otherwise moved flights bounce
   and every `0.02 s` tail flight past `_REBALANCE_SLACK` is evicted en masse into 150+ cold graph
   rebuilds per round. Files: `freespace_sim/planner/colgen/{worker_hosts,zeta_pool,pricing_pool}.py`,
   `experiments/{supercloud,colgen_full_cohort}.py`.

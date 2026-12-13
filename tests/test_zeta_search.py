@@ -3695,6 +3695,228 @@ def test_endpoint_dp_p2_and_terminal_label_fixes(queued_landing_case, monkeypatc
         )
         assert ov_res.reason == "search_cap" and ov_res.upper_bound == pytest.approx(5e-4, abs=1e-9)
 
+    # 7. Unconstrained turns (turn_below_90=False) + positive origin terminal pad duals + sink pre-pruning.
+    from freespace_sim.planner.zeta.compact import _RowTable
+    from freespace_sim.planner.zeta.model import Route
+    from freespace_sim.planner.zeta.price_floor import prepare_price_floor
+
+    free_params = replace(base_params, turn_below_90=False)
+    free_opts = replace(
+        base_graph.options,
+        turn_below_90=False,
+        endpoint_dp_check=True,
+        endpoint_dp_after=2,
+        endpoint_dp_table_handoff=True,
+        queue_destination_check=True,
+    )
+    free_fg = build_flight_graph(
+        base_graph.fg.request,
+        base_graph.cfg,
+        [(base_graph.fg.request.origin, base_graph.fg.request.origin_terminal)],
+        free_params,
+    )
+    free_graph = ZetaGraph(free_fg, base_graph.cfg, base_graph.row_index, free_opts)
+    free_seed = free_graph.seed_columns(free_params)[0]
+    orig_term_row = next(r for r in sorted(free_seed.claims) if r.kind == "term")
+    sink_hover_row = next(
+        r for r in sorted(free_graph.rows(free_graph.intent(free_seed).volumes[-1])) if r.kind == "cell"
+    )
+    free_duals = {
+        orig_term_row: 0.25,
+        **{
+            RowKey(("cell", sink_hover_row[1], sink_hover_row[2], sink_hover_row[3], sink_hover_row.step + k)): 25.0
+            for k in range(-6, 12)
+        },
+    }
+    free_dp = run_endpoint_dp_check(
+        free_graph,
+        free_duals,
+        SearchSettings(base_model, free_params.epsilon, free_seed.delay_s + 1.0, gain_stop=0.001),
+        known_routes=(Route(
+            free_seed.flight_id, free_seed.departure_step, free_seed.level,
+            free_seed.origin_lane_idx, free_seed.dest_lane_idx, free_seed.cell_path,
+            free_seed.delay_s, free_seed.claims,
+        ),),
+    )
+    assert free_dp.declined_reason is None
+    assert free_dp.suffix_bound is not None and free_dp.suffix_bound.n_headings == 1
+    assert free_dp.suffix_bound.unconstrained_turns is True
+    free_bound = free_dp.suffix_bound
+    free_table = _RowTable(free_duals, frozenset())
+    free_neg, free_err = prepare_price_floor(free_duals.values())
+    free_bound.bind(free_table.rows, free_duals, free_neg, free_err, tol=1e-7)
+    free_states = _replay_prefix_states(free_graph, free_seed, free_duals, free_table)
+    free_cells = tuple(dict.fromkeys(
+        [*(s["cell"] for s in free_states), free_states[0]["context"][3]]  # type: ignore[index]
+    ))
+    free_bound.bind_search_tables(free_cells, [free_states[0]["context"]])  # type: ignore[arg-type,list-item]
+    free_cell_idx = {c: i for i, c in enumerate(free_cells)}
+    free_true_cost = free_seed.delay_s + math.fsum(free_duals.get(r, 0.0) for r in free_seed.claims)
+    non_first_checked = 0
+    for st in free_states:
+        hdg = 0
+        fl_id = free_bound.floor_ids(
+            st["cell"], st["context"], st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type]
+            st["paid"], st["terminal"], st["first"], hdg,  # type: ignore[arg-type]
+        )
+        fl_ix = free_bound.floor_indexed(
+            free_cell_idx[st["cell"]], 0, st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type,index]
+            st["paid"], st["terminal"], st["first"], hdg,  # type: ignore[arg-type]
+        )
+        assert math.isfinite(fl_id) and fl_id == fl_ix and fl_id <= free_true_cost
+        if not st["first"] and not st["terminal"]:
+            non_first_checked += 1
+            assert free_bound.floor_ids(
+                st["cell"], st["context"], st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type]
+                st["paid"], False, False, 1,  # type: ignore[arg-type]
+            ) == -math.inf
+            assert free_bound.floor_indexed(
+                free_cell_idx[st["cell"]], 0, st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type,index]
+                st["paid"], False, False, 1,  # type: ignore[arg-type]
+            ) == -math.inf
+    assert non_first_checked >= 1
+
+    free_no_dp_graph = ZetaGraph(
+        free_fg, base_graph.cfg, base_graph.row_index, replace(free_opts, endpoint_dp_check=False),
+    )
+    free_with_dp = price_zeta(
+        free_graph, free_duals, free_params.M - (free_seed.delay_s + 1.0), free_params,
+        known_columns=(free_seed,),
+    )
+    free_without_dp = price_zeta(
+        free_no_dp_graph, free_duals, free_params.M - (free_seed.delay_s + 1.0), free_params,
+        known_columns=(free_seed,),
+    )
+    assert free_with_dp.complete and free_with_dp.reason == "no_improvement"
+    assert free_with_dp.endpoint_dp_stops == 1
+    assert free_without_dp.complete and free_without_dp.reason == "no_improvement"
+
+    # Answer equivalence on an improving unconstrained-turn search where early arrivals are priced out.
+    free_late = free_graph.canonical_column(
+        replace(free_seed, departure_step=free_seed.departure_step + 3), base_model,
+    )
+    assert free_late is not None
+    hover_late = free_graph.intent(free_late).volumes[-1]
+    h_cell = next(r for r in sorted(free_graph.rows(hover_late)) if r.kind == "cell")
+    min_late_step = min(
+        r.step for r in free_late.claims if r.kind == "cell" and r[1:4] == h_cell[1:4]
+    )
+    improve_duals = {
+        orig_term_row: 0.25,
+        **{
+            RowKey(("cell", h_cell[1], h_cell[2], h_cell[3], step_idx)): 50.0
+            for step_idx in range(max(0, min_late_step - 25), min_late_step)
+        },
+    }
+    pi_free_improve = free_params.M - (free_late.delay_s + 5.0)
+    free_imp_dp = price_zeta(
+        free_graph, improve_duals, pi_free_improve, free_params, known_columns=(free_seed,),
+    )
+    free_imp_nodp = price_zeta(
+        free_no_dp_graph, improve_duals, pi_free_improve, free_params, known_columns=(free_seed,),
+    )
+    assert free_imp_dp.endpoint_dp_checks == 1 and free_imp_dp.reason == "improving_column"
+    assert free_imp_nodp.reason == "improving_column"
+    assert free_imp_dp.column is not None and free_imp_nodp.column is not None
+    assert free_imp_dp.reduced_cost >= 5.0 - 1e-6
+    assert free_imp_nodp.reduced_cost >= 5.0 - 1e-6
+    assert free_imp_dp.reduced_cost == pytest.approx(free_imp_nodp.reduced_cost, abs=1e-2)
+
+    # Interior congestion forces an in-search 1-heading SuffixTableBound handoff (endpoint_dp_handoffs == 1)
+    # across both Python and compiled search loops, plus exact-optimum parity under early_return=False.
+    from freespace_sim.planner.zeta.endpoint_dp import _endpoint_row_union
+
+    free_seed_route = Route(
+        free_seed.flight_id, free_seed.departure_step, free_seed.level,
+        free_seed.origin_lane_idx, free_seed.dest_lane_idx, free_seed.cell_path,
+        free_seed.delay_s, free_seed.claims,
+    )
+    free_interior = sorted(free_seed.claims - _endpoint_row_union(free_graph, free_seed_route))
+    assert free_interior
+    handoff_duals = {r: 80.0 for r in free_interior}
+    pi_handoff = free_params.M - (free_seed.delay_s + 20.0)
+    handoff_ref = price_zeta(
+        ZetaGraph(free_fg, base_graph.cfg, base_graph.row_index, replace(free_opts, endpoint_dp_check=False)),
+        handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
+    )
+    exact_ref = price_zeta(
+        ZetaGraph(
+            free_fg, base_graph.cfg, base_graph.row_index,
+            replace(free_opts, endpoint_dp_check=False, early_return=False),
+        ),
+        handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
+    )
+    assert exact_ref.complete and exact_ref.column is not None
+    handoff_rcs: list[float] = []
+    for compiled in (False, True):
+        c_opts = replace(
+            free_opts,
+            compiled_loop=compiled,
+            compiled_history=compiled,
+            route_coverage_cache=compiled,
+            compiled_route_coverage=compiled,
+            native_state_index=compiled,
+        )
+        h_graph = ZetaGraph(free_fg, base_graph.cfg, base_graph.row_index, c_opts)
+        h_res = price_zeta(
+            h_graph, handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
+        )
+        assert h_res.endpoint_dp_checks == 1 and h_res.endpoint_dp_handoffs == 1
+        assert h_res.bound_lookups > 0 and h_res.reason == "improving_column"
+        assert h_res.column is not None and handoff_ref.column is not None
+        handoff_rcs.append(h_res.reduced_cost)
+
+        ex_graph = ZetaGraph(
+            free_fg, base_graph.cfg, base_graph.row_index, replace(c_opts, early_return=False),
+        )
+        ex_res = price_zeta(
+            ex_graph, handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
+        )
+        assert ex_res.complete and ex_res.reduced_cost == pytest.approx(exact_ref.reduced_cost, abs=1e-6)
+        assert ex_res.upper_bound == pytest.approx(exact_ref.upper_bound, abs=1e-6)
+    assert handoff_rcs[0] == pytest.approx(handoff_rcs[1], abs=1e-9)
+
+    # On a congested destination, queued sink pre-pruning matches unpruned answers across backends.
+    late_clear = max(q_routes, key=lambda c: c.departure_step)
+    early_sink_rows = (
+        q_graph.rows(q_graph.intent(nominal).volumes[-1])
+        - q_graph.rows(q_graph.intent(late_clear).volumes[-1])
+    )
+    assert early_sink_rows
+    sink_only_prices = {row: 25.0 for row in early_sink_rows}
+    ref_sink_graph = ZetaGraph(
+        q_graph.fg, q_graph.cfg, q_graph.row_index,
+        replace(q_graph.options, queue_destination_check=False, early_return=False),
+    )
+    ref_sink_opt = price_zeta(ref_sink_graph, sink_only_prices, q_params.M, q_params)
+    assert ref_sink_opt.complete and ref_sink_opt.column is not None
+    for compiled in (False, True):
+        sink_opts = replace(
+            q_graph.options,
+            queue_destination_check=True,
+            lazy_successors=False,
+            compiled_loop=compiled,
+            compiled_history=compiled,
+            route_coverage_cache=compiled,
+            compiled_route_coverage=compiled,
+            native_state_index=compiled,
+        )
+        sink_graph = ZetaGraph(q_graph.fg, q_graph.cfg, q_graph.row_index, sink_opts)
+        sink_pruned_res = price_zeta(
+            sink_graph, sink_only_prices, q_params.M - late_clear.delay_s, q_params,
+            known_columns=(late_clear,),
+        )
+        assert sink_pruned_res.complete and sink_pruned_res.reason == "no_improvement"
+        assert sink_pruned_res.queued_destination_checks >= 2
+
+        sink_opt_graph = ZetaGraph(
+            q_graph.fg, q_graph.cfg, q_graph.row_index, replace(sink_opts, early_return=False),
+        )
+        sink_opt_res = price_zeta(sink_opt_graph, sink_only_prices, q_params.M, q_params)
+        assert sink_opt_res.complete and sink_opt_res.column == ref_sink_opt.column
+        assert sink_opt_res.reduced_cost == pytest.approx(ref_sink_opt.reduced_cost, abs=1e-6)
+        assert sink_opt_res.upper_bound == pytest.approx(ref_sink_opt.upper_bound, abs=1e-6)
+
 
 @pytest.mark.parametrize(
     "connection_mode,connection_radius_m",

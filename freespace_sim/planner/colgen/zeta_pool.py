@@ -37,13 +37,25 @@ from .objective import cost_model
 from .params import ColGenParams
 from .pricing_pool import _worker_assignment
 from .translate import Column
+from .worker_hosts import (
+    REMOTE_DRAIN_WAIT_S,
+    RemoteHostGroup,
+    WorkerHostError,
+    WorkerHostTimeout,
+    allocated_worker_hosts,
+    ensure_nofile_limit,
+    mark_process_dead,
+    split_workers_across_hosts,
+    workers_per_host_counts,
+)
 from .zeta import ZetaGraph, ZetaPricingResult, _route, price_zeta
 
 _GRACEFUL_STOP_S = 0.5
 _KILL_JOIN_S = 5.0
 # A flight leaves its current owner only when keeping it would exceed the balanced load by
-# this factor; moving costs the new owner a cold graph and cache build.
+# this factor and moving it beats paying the destination worker's cold graph rebuild.
 _REBALANCE_SLACK = 1.05
+_DEFAULT_MOVE_COST_S = 0.25
 # Measured worker memory (.agent/zeta-runtime-main-20261120/README.md, "Safety cap"), all
 # rounded up: peak resident growth of one best-first search per stored label (2.9-3.9 KB,
 # linear from 100k to 4M labels), an idle worker (118 MB) and one priced flight graph kept
@@ -96,6 +108,11 @@ def _shift_claims(claims: frozenset[RowKey], delta_steps: int) -> frozenset[RowK
         )
         for row in claims
     )
+
+
+def _strip_column_claims(column: Column) -> Column:
+    """Drop heavy reservation claims when shipping column keys to pricing workers."""
+    return replace(column, claims=frozenset()) if column.claims else column
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,32 +639,45 @@ def search_label_cap(memory_bytes: int) -> int:
 
 def search_memory_bytes(
     memory_limit_bytes: int, n_workers: int, n_flights: int, *,
-    parent_reserve_bytes: int,
+    parent_reserve_bytes: int, n_nodes: int = 1,
 ) -> int:
-    """Size one pricing search's memory from a worker's share of the machine.
+    """Size one pricing search's memory from a worker's share of its node.
 
     Every worker may run one search at a time, so the plannable memory (``_MEMORY_HEADROOM``
-    of the limit) minus the parent's reserve is split evenly; each share first pays for the
-    worker's idle footprint and an equal share of all flight graphs, and the remainder is the
-    search's. Ownership can be uneven after rebalancing; this reserves graph memory across
-    the whole pool. Cache eviction never increases this budget: RSS-delta charges are a
-    retention heuristic, not a bound on live objects or active-search geometry.
+    of one node's limit) minus that node's reserve (``parent_reserve_bytes`` on node 0,
+    ``WORKER_BASE_BYTES`` for the peer supervisor on peer nodes) is split evenly over the
+    workers on that node; each share first pays for the worker's idle footprint and an equal
+    share of all flight graphs, and the remainder is the search's. Ownership can be uneven
+    after rebalancing; this reserves graph memory across the whole pool. Cache eviction never
+    increases this budget: RSS-delta charges are a retention heuristic, not a bound on live
+    objects or active-search geometry.
 
     Parameters
     ------------
-    - memory_limit_bytes (int): memory this solve may use (job allocation or machine RAM).
-    - n_workers (int): pricing worker processes; 0 prices in the parent, as one worker.
-    - n_flights (int): flights in the solve, spread evenly over the workers.
-    - parent_reserve_bytes (int): the parent's own peak (master LP, graphs, IP solver).
+    - memory_limit_bytes (int): memory limit of one node (job allocation or machine RAM).
+    - n_workers (int): total pricing worker processes across all nodes; 0 counts as one.
+    - n_flights (int): flights in the solve, spread evenly over all workers.
+    - parent_reserve_bytes (int): the parent's own peak on node 0 (master LP, graphs, IP solver).
+    - n_nodes (int): number of allocated worker nodes (default 1).
 
     Return
     --------
     - output (int): positive byte budget for ``ColGenParams.zeta_search_memory_bytes``.
     """
+    nodes = int(n_nodes)
+    if nodes < 1:
+        raise ValueError("n_nodes must be >= 1")
     workers = max(1, int(n_workers))
+    counts = workers_per_host_counts(workers, nodes)
     owned = math.ceil(max(0, int(n_flights)) / workers)
     graphs = owned * GRAPH_RESIDENT_BYTES
-    share = (_MEMORY_HEADROOM * memory_limit_bytes - parent_reserve_bytes) / workers
+    share = (_MEMORY_HEADROOM * memory_limit_bytes - parent_reserve_bytes) / counts[0]
+    if len(counts) > 1:
+        peer_share = min(
+            (_MEMORY_HEADROOM * memory_limit_bytes - WORKER_BASE_BYTES) / count
+            for count in counts[1:]
+        )
+        share = min(share, peer_share)
     search = int(share - WORKER_BASE_BYTES - graphs)
     if search < SEARCH_BYTES_PER_LABEL * 10_000:
         raise ValueError(
@@ -819,10 +849,16 @@ def _worker_main(
             if deadline is not None and started >= deadline:
                 conn.send(("deadline", cur_epoch, worker, _peak_rss_bytes()))
                 return True, full_settle
-            if flight_id not in graphs:
+            was_cold = flight_id not in graphs
+            build_s = 0.0
+            if was_cold:
                 if definition is None:
                     raise RuntimeError(f"worker missing graph definition for flight {flight_id}")
+                build_started = time.perf_counter()
                 graphs[flight_id] = ZetaGraph(*definition)
+                if op != "seed":
+                    graphs[flight_id].prepare(deadline)
+                build_s = time.perf_counter() - build_started
             graph_obj = graphs[flight_id]
             if cached_model is None:
                 cached_model = cost_model(graph_obj.cfg, params)
@@ -834,16 +870,26 @@ def _worker_main(
                 wire_or_result: Any = wire_result
                 hit_deadline = seed_result.reason == "deadline"
             else:
+                had_topology = hasattr(graph_obj, "_forward_topology")
+                load_started = time.perf_counter()
                 known_by_flight[flight_id] = _load_known_columns(
                     graph_obj, columns, extend, cached_model, known_by_flight.get(flight_id),
                 )
+                if was_cold:
+                    build_s += time.perf_counter() - load_started
                 wire_or_result = price_zeta(
                     graph_obj, duals, flight_dual, params,
                     known_columns=known_by_flight[flight_id], forbidden_rows=forbidden,
                     deadline=deadline,
                 )
+                if was_cold:
+                    if not had_topology and hasattr(graph_obj, "_forward_topology"):
+                        build_s += float(wire_or_result.topology_setup_s)
+                    if not isinstance(columns, _WireKnownColumns):
+                        build_s += float(wire_or_result.incumbent_setup_s)
                 hit_deadline = wire_or_result.reason == "deadline"
             task_s = time.perf_counter() - started
+            build_s = min(max(0.0, build_s), task_s)
             released: tuple[int, ...] = ()
             if budget.limit is not None:
                 budget.charge(flight_id, _current_rss_bytes() - rss_before if measure_cache else 0)
@@ -852,7 +898,7 @@ def _worker_main(
                 graphs.pop(victim, None)
             full_settle = full_settle or bool(released)
             conn.send(("result", cur_epoch, worker, flight_id, wire_or_result,
-                       task_s, _peak_rss_bytes(), released))
+                       task_s, build_s, _peak_rss_bytes(), released))
             if hit_deadline:
                 return True, full_settle
             return False, full_settle
@@ -865,7 +911,10 @@ def _worker_main(
             if msg_tag == "ws_start":
                 if len(message) != 8:
                     raise RuntimeError("worker received invalid ws_start message")
-                _, epoch, op, duals_blob, first_item, forbidden, deadline, drops = message
+                _, epoch, op, duals_blob, first_item, forbidden, remaining_s, drops = message
+                deadline = (
+                    None if remaining_s is None else time.perf_counter() + float(remaining_s)
+                )
                 if op not in ("sweep", "seed"):
                     raise RuntimeError("worker received invalid ws_start operation")
                 if previous_epoch is not None and (
@@ -929,7 +978,8 @@ def _worker_main(
 
             if len(message) != 8:
                 raise RuntimeError("worker received an invalid message tuple")
-            tag, epoch, duals_blob, tasks, definitions, forbidden, deadline, drops = message
+            tag, epoch, duals_blob, tasks, definitions, forbidden, remaining_s, drops = message
+            deadline = None if remaining_s is None else time.perf_counter() + float(remaining_s)
             if tag not in ("sweep", "seed") or any(
                 task[0] not in graphs and task[0] not in definitions for task in tasks
             ):
@@ -1024,6 +1074,15 @@ class ZetaPricingPool:
         }
         self._params = params
         self._n_workers = min(params.n_pricing_workers, len(graphs))
+        self._host_plan = (
+            split_workers_across_hosts(self._n_workers, allocated_worker_hosts())
+            if self._n_workers > 0
+            else ()
+        )
+        self._worker_host = {
+            worker: host for host, indices in self._host_plan for worker in indices
+        }
+        self._host_group: RemoteHostGroup | None = None
         self._worker_of = _worker_assignment(self._flight_ids, self._n_workers)
         self._owned = tuple(
             tuple(fid for fid in self._flight_ids if self._worker_of[fid] == worker)
@@ -1039,8 +1098,10 @@ class ZetaPricingPool:
         self._seed_unpacked: dict[int, tuple[Column, ...]] = {}
         self._worker_canonical_columns: set[Column] = set()
         self._pending_settle: tuple[tuple[str, int], set[int]] | None = None
-        # Latest measured pricing sweep seconds per flight (seed times excluded so R1 reuses seeded graphs/columns).
+        # Latest warm pricing search seconds and measured cold-rebuild overhead per flight
+        # (seed times excluded so R1 reuses seeded graphs and columns).
         self._cost: dict[int, float] = {}
+        self._move_cost: dict[int, float] = {}
         self.graphs_released = 0
         self._rss: dict[int, int] = {}
         self._uid = uuid.uuid4().hex
@@ -1056,17 +1117,23 @@ class ZetaPricingPool:
         return dict(self._worker_of)
 
     def _rebalance(self) -> None:
-        """Repack owners longest-first from measured task times, keeping owners that fit.
+        """Repack owners longest-first from warm search times, accounting for cold-rebuild cost.
 
-        Flights are visited heaviest first. Each stays with its current owner unless that
-        would push the owner past the balanced load (the larger of mean load and heaviest
-        task) times ``_REBALANCE_SLACK``; otherwise it goes to the least-loaded worker.
-        Moved flights are released by their old owner and rebuilt cold by the new one, so
-        results are unchanged: only which process prices a flight changes.
+        Flights are visited heaviest first. Each stays with its current owner unless keeping it
+        would push the owner past the balanced load (the larger of mean load and heaviest task)
+        times ``_REBALANCE_SLACK`` and moving it to the least-loaded worker—including that
+        destination worker's cold graph-rebuild penalty—reduces the resulting load. Moved
+        flights are released by their old owner and rebuilt cold by the new one, so results are
+        unchanged: only which process prices a flight changes.
         """
         if self._n_workers <= 1 or not self._cost:
             return
         default = math.fsum(self._cost.values()) / len(self._cost)
+        default_move = (
+            math.fsum(self._move_cost.values()) / len(self._move_cost)
+            if self._move_cost
+            else _DEFAULT_MOVE_COST_S
+        )
         cost = {fid: self._cost.get(fid, default) for fid in self._flight_ids}
         target = max(math.fsum(cost.values()) / self._n_workers, max(cost.values()))
         loads = [0.0] * self._n_workers
@@ -1074,8 +1141,15 @@ class ZetaPricingPool:
         order = sorted(self._flight_ids, key=lambda fid: (-cost[fid], fid))
         for fid in order:
             worker = self._worker_of[fid]
-            if loads[worker] + cost[fid] > target * _REBALANCE_SLACK:
-                worker = min(range(self._n_workers), key=lambda index: (loads[index], index))
+            stay_load = loads[worker] + cost[fid]
+            if stay_load > target * _REBALANCE_SLACK:
+                move_penalty = self._move_cost.get(fid, default_move)
+                candidate = min(range(self._n_workers), key=lambda index: (loads[index], index))
+                if candidate != worker and loads[candidate] + cost[fid] + move_penalty < stay_load:
+                    worker = candidate
+                    loads[worker] += cost[fid] + move_penalty
+                    assignment[fid] = worker
+                    continue
             loads[worker] += cost[fid]
             assignment[fid] = worker
         for fid, worker in assignment.items():
@@ -1115,8 +1189,8 @@ class ZetaPricingPool:
         if sent is not None and len(sent) <= len(current) and all(
             old is new for old, new in zip(sent, current)
         ):
-            return current[len(sent):], True
-        return current, False
+            return tuple(_strip_column_claims(col) for col in current[len(sent):]), True
+        return tuple(_strip_column_claims(col) for col in current), False
 
     def _ws_column_payload(
         self, worker: int, fid: int, columns: Sequence[Column],
@@ -1146,10 +1220,17 @@ class ZetaPricingPool:
                 return (), True
             if worker_canonical:
                 return (
-                    _WireKnownColumns(None, extra, tuple(c in worker_canonical for c in extra)),
+                    _WireKnownColumns(
+                        None,
+                        tuple(
+                            c if c in worker_canonical else _strip_column_claims(c)
+                            for c in extra
+                        ),
+                        tuple(c in worker_canonical for c in extra),
+                    ),
                     True,
                 )
-            return extra, True
+            return tuple(_strip_column_claims(c) for c in extra), True
         seed_cols = self._seed_unpacked.get(fid)
         if seed_cols is not None and len(current) >= len(seed_cols) and all(
             old is new for old, new in zip(seed_cols, current)
@@ -1158,17 +1239,27 @@ class ZetaPricingPool:
             return (
                 _WireKnownColumns(
                     self._seed_wires[fid],
-                    extra,
+                    tuple(
+                        c if c in worker_canonical else _strip_column_claims(c)
+                        for c in extra
+                    ),
                     tuple(c in worker_canonical for c in extra),
                 ),
                 False,
             )
         if worker_canonical and any(c in worker_canonical for c in current):
             return (
-                _WireKnownColumns(None, current, tuple(c in worker_canonical for c in current)),
+                _WireKnownColumns(
+                    None,
+                    tuple(
+                        c if c in worker_canonical else _strip_column_claims(c)
+                        for c in current
+                    ),
+                    tuple(c in worker_canonical for c in current),
+                ),
                 False,
             )
-        return current, False
+        return tuple(_strip_column_claims(c) for c in current), False
 
     def _drain_pending_settle(self, deadline: float | None = None) -> None:
         """Drain active worker ``settled`` replies without closing the pool on failure."""
@@ -1239,6 +1330,16 @@ class ZetaPricingPool:
         return self._close_s
 
     @property
+    def worker_host(self) -> dict[int, str]:
+        """Return a copy mapping each worker index to its assigned hostname."""
+        return dict(self._worker_host)
+
+    @property
+    def host_worker_counts(self) -> dict[str, int]:
+        """Return assigned worker counts keyed by host in allocation order."""
+        return {host: len(indices) for host, indices in self._host_plan}
+
+    @property
     def worker_peak_rss_bytes(self) -> dict[int, int]:
         """Return observed worker lifetime RSS peaks, retained after close."""
         return dict(self._rss)
@@ -1260,6 +1361,7 @@ class ZetaPricingPool:
             raise ValueError("deadline must be finite")
         if self._channels is not None:
             return 0.0
+        ensure_nofile_limit()
         started = time.perf_counter()
         self._channels = []
         ctx = mp.get_context("spawn")
@@ -1293,22 +1395,60 @@ class ZetaPricingPool:
                 _check_startup_deadline()
                 from ..zeta.endpoint_dp import warm_endpoint_dp
                 warm_endpoint_dp()
-            for worker in range(self._n_workers):
-                _check_startup_deadline()
-                parent_conn, child_conn = ctx.Pipe()
-                worker_args: tuple[Any, ...] = (
-                    child_conn, worker, self._params, native_artifact, warm_ep_dp, warm_hub
-                )
-                proc = ctx.Process(
-                    target=_worker_main, args=worker_args,
-                    daemon=True,
-                )
-                channel = _WorkerChannel(worker, proc, parent_conn)
-                self._channels.append(channel)
+            def _spawn_local_workers(indices: Sequence[int]) -> None:
+                """Spawn local ``_worker_main`` processes on Node 0 for ``indices``."""
+                for worker in indices:
+                    _check_startup_deadline()
+                    parent_conn, child_conn = ctx.Pipe()
+                    worker_args: tuple[Any, ...] = (
+                        child_conn, worker, self._params, native_artifact, warm_ep_dp, warm_hub,
+                    )
+                    proc = ctx.Process(
+                        target=_worker_main, args=worker_args,
+                        daemon=True,
+                    )
+                    channel = _WorkerChannel(worker, proc, parent_conn)
+                    self._channels.append(channel)
+                    try:
+                        proc.start()
+                    finally:
+                        child_conn.close()
+
+            if len(self._host_plan) <= 1:
+                _spawn_local_workers(range(self._n_workers))
+            else:
+                spec_by_peer = {
+                    rank: {
+                        "kind": "zeta",
+                        "target": _worker_main,
+                        "params": self._params,
+                        "native_artifact": native_artifact,
+                        "warm_endpoint_dp": warm_ep_dp,
+                        "warm_hub": warm_hub,
+                        "worker_indices": indices,
+                    }
+                    for rank, (_host, indices) in enumerate(self._host_plan[1:])
+                }
+                host_group = RemoteHostGroup(self._host_plan[1:])
+                self._host_group = host_group
                 try:
-                    proc.start()
-                finally:
-                    child_conn.close()
+                    host_group.start_daemons(
+                        spec_by_peer, head_host=self._host_plan[0][0],
+                        deadline=deadline, clock=lambda: time.perf_counter(),
+                    )
+                    _spawn_local_workers(self._host_plan[0][1])
+                    remote_channels = host_group.accept_workers(
+                        deadline=deadline, clock=lambda: time.perf_counter(),
+                    )
+                except WorkerHostTimeout as exc:
+                    raise _PoolFailure("deadline", str(exc)) from exc
+                except WorkerHostError as exc:
+                    raise _PoolFailure("worker_lost", str(exc)) from exc
+                for worker, (conn, remote_proc) in remote_channels.items():
+                    self._channels.append(
+                        _WorkerChannel(worker, remote_proc, conn, pid=remote_proc.pid)
+                    )
+                self._channels.sort(key=lambda ch: ch.index)
             pending = set(range(self._n_workers))
             while pending:
                 messages, dead = self._collect(deadline, pending)
@@ -1350,26 +1490,54 @@ class ZetaPricingPool:
         - output (tuple): received worker/message pairs and observed dead worker indices.
         """
         channels = self._channels or []
-        waitables: dict[Any, tuple[_WorkerChannel, bool]] = {}
+        ctrl_dead: set[int] = set()
+        if self._host_group is not None:
+            ctrl_dead = self._host_group.poll_events() & set(workers)
+        waitables: dict[Any, tuple[_WorkerChannel | None, bool]] = {}
         for worker in workers:
             channel = channels[worker]
             waitables[channel.conn] = (channel, True)
-            waitables[channel.proc.sentinel] = (channel, False)
+            if channel.proc.sentinel is not None:
+                waitables[channel.proc.sentinel] = (channel, False)
+        ctrl_conns = (
+            set(self._host_group.control_connections())
+            if self._host_group is not None else set()
+        )
+        for ctrl_conn in ctrl_conns:
+            waitables[ctrl_conn] = (None, False)
         remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
+        if ctrl_dead:
+            remaining = 0.0
         ready = mp_connection.wait(list(waitables), remaining)
+        if self._host_group is not None and any(conn in ready for conn in ctrl_conns):
+            ctrl_dead |= (self._host_group.poll_events() & set(workers))
         messages: list[tuple[int, tuple[Any, ...]]] = []
-        dead: set[int] = set()
+        dead: set[int] = set(ctrl_dead)
+        drain_until: float | None = None
+        if ctrl_dead:
+            drain_until = time.perf_counter() + REMOTE_DRAIN_WAIT_S
+            if deadline is not None:
+                drain_until = min(drain_until, deadline)
         # Drain pipes before handling sentinels: a dying worker may have returned a result.
         for worker in sorted(workers):
             channel = channels[worker]
-            if channel.conn not in ready and channel.proc.sentinel not in ready:
+            sentinel_fired = (
+                channel.proc.sentinel is not None and channel.proc.sentinel in ready
+            )
+            if channel.conn not in ready and not sentinel_fired and worker not in ctrl_dead:
                 continue
             try:
-                while channel.conn.poll():
+                while channel.conn.poll(
+                    max(0.0, drain_until - time.perf_counter())
+                    if (worker in ctrl_dead and drain_until is not None)
+                    else 0.0
+                ):
                     messages.append((worker, channel.conn.recv()))
             except (EOFError, OSError):
+                mark_process_dead(channel.proc)
                 dead.add(worker)
-            if channel.proc.sentinel in ready:
+            if sentinel_fired or worker in ctrl_dead:
+                mark_process_dead(channel.proc)
                 dead.add(worker)
         return messages, dead
 
@@ -1483,6 +1651,7 @@ class ZetaPricingPool:
             epoch = (self._uid, next(self._epochs))
             pending = set(self._flight_ids)
             unsettled = set(range(self._n_workers))
+            cold_dispatched: set[int] = set()
             self._busy = True
             ordered_idx = 0
             ordered_fids = self._flight_ids
@@ -1534,8 +1703,13 @@ class ZetaPricingPool:
                             worker_idx, fid_val, columns.get(fid_val, ()),
                         )
                     else:
-                        col_payload, extend = tuple(columns.get(fid_val, ())), False
+                        col_payload, extend = (
+                            tuple(_strip_column_claims(col) for col in columns.get(fid_val, ())),
+                            False,
+                        )
                     defn = None if fid_val in self._loaded[worker_idx] else self._definitions[fid_val]
+                    if defn is not None:
+                        cold_dispatched.add(fid_val)
                     self._loaded[worker_idx].add(fid_val)
                     keep_fids = (
                         frozenset(queues[worker_idx])
@@ -1552,9 +1726,13 @@ class ZetaPricingPool:
                     first_item = None if first_fid is None else _make_item(worker, first_fid)
                     drops = tuple(sorted(self._drops[worker]))
                     try:
+                        # Send remaining seconds rather than raw monotonic clocks across hosts.
+                        remaining_s = (
+                            None if deadline is None else max(0.0, deadline - time.perf_counter())
+                        )
                         channel.conn.send((
                             "ws_start", epoch, operation, duals_blob, first_item,
-                            forbidden, deadline, drops,
+                            forbidden, remaining_s, drops,
                         ))
                         if first_item is None:
                             channel.conn.send(("ws_end", epoch, ()))
@@ -1575,16 +1753,28 @@ class ZetaPricingPool:
                             for fid in owned
                         )
                     else:
-                        tasks = tuple((fid, flight_duals[fid], tuple(columns.get(fid, ())), False)
-                                      for fid in owned)
+                        tasks = tuple(
+                            (
+                                fid,
+                                flight_duals[fid],
+                                tuple(_strip_column_claims(col) for col in columns.get(fid, ())),
+                                False,
+                            )
+                            for fid in owned
+                        )
                     definitions = {fid: self._definitions[fid] for fid in owned
                                    if fid not in self._loaded[worker]}
+                    cold_dispatched.update(definitions)
                     drops = tuple(sorted(self._drops[worker]))
                     try:
                         # Every worker is idle in recv at this point; never enqueue to a busy
                         # worker whose result pipe may be full while the parent is sending.
+                        # Send remaining seconds rather than raw monotonic clocks across hosts.
+                        remaining_s = (
+                            None if deadline is None else max(0.0, deadline - time.perf_counter())
+                        )
                         channel.conn.send((operation, epoch, duals_blob, tasks, definitions,
-                                           forbidden, deadline, drops))
+                                           forbidden, remaining_s, drops))
                     except (OSError, EOFError) as exc:
                         raise _PoolFailure("worker_lost", f"worker {worker}: {exc}") from exc
                     self._loaded[worker].update(owned)
@@ -1620,9 +1810,9 @@ class ZetaPricingPool:
                         self._rss[worker] = max(self._rss.get(worker, 0), int(message[3]))
                         failure, detail = "deadline", "worker reached the pricing deadline"
                         continue
-                    if tag != "result" or len(message) != 8:
+                    if tag != "result" or len(message) != 9:
                         raise _PoolFailure("protocol_error", "invalid pricing result message")
-                    _, _, _, fid, raw_result, task_s, rss, released = message
+                    _, _, _, fid, raw_result, task_s, build_s, rss, released = message
                     if self._work_stealing:
                         if any(
                             victim not in self._loaded[worker]
@@ -1688,7 +1878,14 @@ class ZetaPricingPool:
                                 on_ordered_seed(ready_fid, results[ready_fid])  # type: ignore[arg-type]
                                 ordered_idx += 1
                     elif operation == "sweep":
-                        self._cost[fid] = float(task_s)
+                        measured_s = float(task_s)
+                        cold_s = float(build_s)
+                        if fid in cold_dispatched:
+                            self._cost[fid] = max(0.0, measured_s - cold_s)
+                            if cold_s > 0.0:
+                                self._move_cost[fid] = cold_s
+                        else:
+                            self._cost[fid] = measured_s
                         if result.column is not None:
                             self._worker_canonical_columns.add(result.column)
                     records[fid] = {
@@ -1763,14 +1960,12 @@ class ZetaPricingPool:
 
     def close(self) -> None:
         """Stop idle workers, then kill and reap within two shared grace windows."""
-        if self._channels is None and self._pending_settle is None:
+        if self._channels is None and self._pending_settle is None and self._host_group is None:
             self._poisoned = self._poisoned or "closed"
             return
         started = time.perf_counter()
         graceful = self._poisoned is None and not self._busy
         self._poisoned = self._poisoned or "closed"
-        channels = self._channels or ()
-        self._channels = None
         try:
             if graceful and self._pending_settle is not None:
                 try:
@@ -1784,37 +1979,48 @@ class ZetaPricingPool:
                     self._pending_settle = None
             self._pending_settle = None
         finally:
-            # A failed/interrupted send may have filled a worker's input pipe. Only a fully
-            # returned healthy sweep proves that stop can be sent without blocking teardown.
-            if graceful:
+            channels = self._channels or ()
+            self._channels = None
+            host_group = self._host_group
+            self._host_group = None
+            try:
+                # A failed/interrupted send may have filled a worker's input pipe. Only a fully
+                # returned healthy sweep proves that stop can be sent without blocking teardown.
+                if graceful:
+                    for channel in channels:
+                        try:
+                            channel.conn.send(("stop",))
+                        except (OSError, ValueError):
+                            pass
+                    graceful_until = time.monotonic() + _GRACEFUL_STOP_S
+                    for channel in channels:
+                        try:
+                            if channel.proc.pid is not None:
+                                channel.proc.join(max(0.0, graceful_until - time.monotonic()))
+                        except Exception:
+                            pass
                 for channel in channels:
                     try:
-                        channel.conn.send(("stop",))
-                    except (OSError, ValueError):
+                        if channel.proc.pid is not None and channel.proc.is_alive():
+                            channel.proc.kill()
+                    except Exception:
                         pass
-                graceful_until = time.monotonic() + _GRACEFUL_STOP_S
+                kill_until = time.monotonic() + _KILL_JOIN_S
                 for channel in channels:
                     try:
                         if channel.proc.pid is not None:
-                            channel.proc.join(max(0.0, graceful_until - time.monotonic()))
+                            channel.proc.join(max(0.0, kill_until - time.monotonic()))
                     except Exception:
                         pass
-            for channel in channels:
-                try:
-                    if channel.proc.pid is not None and channel.proc.is_alive():
-                        channel.proc.kill()
-                except Exception:
-                    pass
-            kill_until = time.monotonic() + _KILL_JOIN_S
-            for channel in channels:
-                try:
-                    if channel.proc.pid is not None:
-                        channel.proc.join(max(0.0, kill_until - time.monotonic()))
-                except Exception:
-                    pass
-                finally:
-                    channel.conn.close()
-            self._close_s += time.perf_counter() - started
+                    finally:
+                        try:
+                            channel.conn.close()
+                        except Exception:
+                            pass
+            finally:
+                if host_group is not None:
+                    host_group.close(graceful=graceful, grace_s=_GRACEFUL_STOP_S, kill_s=_KILL_JOIN_S)
+                self._close_s += time.perf_counter() - started
 
     def __enter__(self) -> ZetaPricingPool:
         """Return this lazy pool; the first sweep owns startup timing."""

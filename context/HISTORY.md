@@ -9,6 +9,21 @@ Durable record of mistakes likely to recur between PRs. Format follows the `CONT
   always verify `warm_*()` across two consecutive fresh subprocesses (compile + `.nbc` cache hit).
   Files: `freespace_sim/planner/zeta/endpoint_dp.py`.
 
+- 2026-12-13T16:25Z [CODE/TOOL] Multi-node Slurm pricing pools (`sbatch -N K --ntasks-per-node=1 -c C`
+  launching one peer daemon per remote node via `srun --overlap`) have independent kernel boot clocks,
+  per-node RAM cgroups, and a `1024` default soft `RLIMIT_NOFILE` on MIT SuperCloud: transmit relative
+  `remaining_s` deadlines rather than raw `time.monotonic()`/`time.perf_counter()` timestamps, divide one
+  node's RAM by its per-node worker count (`n_nodes`) rather than total cross-node workers, raise
+  `RLIMIT_NOFILE`, and strip `Column.claims` only from uncertified/non-cached Parent->Worker tasks
+  (never from certified `_WireKnownColumns` entries that pre-populate `ZetaGraph._canonical`). In
+  owner-rebalanced persistent pools (`ZetaPricingPool._rebalance`), time cold `ZetaGraph`/prepare/setup
+  directly on the worker as `build_s` (recording `self._move_cost[fid] = build_s` and
+  `self._cost[fid] = task_s - build_s` rather than letting cold graph rebuilds inflate `self._cost[fid]`),
+  and charge that destination cold-rebuild penalty before moving a flight; otherwise moved flights bounce
+  and every `0.02 s` tail flight past `_REBALANCE_SLACK` is evicted en masse into 150+ cold graph
+  rebuilds per round. Files: `freespace_sim/planner/colgen/{worker_hosts,zeta_pool,pricing_pool}.py`,
+  `experiments/{supercloud,colgen_full_cohort}.py`.
+
 - 2026-12-12T20:16Z [CODE/TOOL] `@njit(cache=True)` kernels invoked inside `ZetaPricingPool`
   workers (`endpoint_dp.warm_endpoint_dp`, `hub_distance.warm_hub_distance`) must be compiled once
   in the parent `ZetaPricingPool.start` (and `tests/conftest.py:_warm_zeta_numba_kernels`) before

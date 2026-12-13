@@ -24,6 +24,7 @@ from .network import FlightGraphInfeasible, RowIndex, RowKey, StaticTerminalCata
 from .objective import cost_model
 from .params import ColGenParams
 from .solver import (
+    _ParentHeap,
     _check_dual_rule_backend,
     _real_dual_lp,
     _relative_cost_gap,
@@ -31,6 +32,7 @@ from .solver import (
     _select_pricing_duals,
 )
 from .translate import Column
+from .worker_hosts import pool_host_counts
 from .zeta import ZetaGraph, ZetaOptions, ZetaPricingResult, price_zeta
 from .zeta_pool import (
     SEARCH_BYTES_PER_LABEL,
@@ -154,6 +156,42 @@ def _spatial_key(column: Column) -> tuple[int, tuple[tuple[int, int], ...]]:
     return column.flight_id, tuple(corners)
 
 
+def tighten_zeta_options(
+    options: ZetaOptions, search_memory_bytes: int | None,
+) -> ZetaOptions:
+    """
+    Tighten Zeta label and Endpoint-DP table caps to fit within ``search_memory_bytes``.
+
+    Parameters
+    ------------
+    - options (ZetaOptions): caller or default Zeta search configuration.
+    - search_memory_bytes (int | None): per-search byte cap, or ``None`` to leave untouched.
+
+    Return
+    --------
+    - output (ZetaOptions): options with tightened label and Endpoint-DP caps.
+    """
+    if search_memory_bytes is None:
+        return options
+    label_budget = search_memory_bytes
+    if options.endpoint_dp_check:
+        checkpoint_labels = min(options.endpoint_dp_after, search_label_cap(label_budget))
+        dp_budget = max(8, label_budget - checkpoint_labels * SEARCH_BYTES_PER_LABEL)
+        peak_tables = 2 if options.endpoint_dp_table_handoff else 1
+        dp_state_cap = max(1, dp_budget // (peak_tables * 8))
+        if options.endpoint_dp_max_states > dp_state_cap:
+            options = replace(options, endpoint_dp_max_states=dp_state_cap)
+        if options.endpoint_dp_table_handoff:
+            label_budget = max(
+                SEARCH_BYTES_PER_LABEL,
+                label_budget - options.endpoint_dp_max_states * 8,
+            )
+    label_cap = search_label_cap(label_budget)
+    if options.max_labels is None or options.max_labels > label_cap:
+        options = replace(options, max_labels=label_cap)
+    return options
+
+
 def solve_zeta(
     requests: Sequence[FlightRequest],
     cfg: SimConfig,
@@ -184,6 +222,33 @@ def solve_zeta(
       incomplete-search status and a safe global bound even when a work cap is reached.
     """
     started = time.monotonic()
+    with _ParentHeap() as heap:
+        return _solve_zeta(
+            requests,
+            cfg,
+            static_terms,
+            params,
+            options=options,
+            fixed_claims=fixed_claims,
+            seed_columns=seed_columns,
+            heap=heap,
+            started=started,
+        )
+
+
+def _solve_zeta(
+    requests: Sequence[FlightRequest],
+    cfg: SimConfig,
+    static_terms: Iterable[tuple[Sequence[float], Terminal]],
+    params: ColGenParams,
+    *,
+    options: ZetaOptions,
+    fixed_claims: Sequence[frozenset[RowKey]],
+    seed_columns: Mapping[int, Sequence[Column]] | None,
+    heap: _ParentHeap,
+    started: float,
+) -> ZetaSolveResult:
+    """Body of :func:`solve_zeta` running under the parent process's GC freeze policy."""
     ordered = tuple(sorted(requests, key=lambda request: request.flight_id))
     flight_ids = tuple(request.flight_id for request in ordered)
     if len(set(flight_ids)) != len(flight_ids):
@@ -198,22 +263,9 @@ def solve_zeta(
     if reserve is None:
         reserve = min(5.0, 0.05 * params.time_limit_s)
     pricing_deadline = deadline - reserve
-    if params.zeta_search_memory_bytes is not None:
-        # The memory cap only ever tightens a caller's limits; options travel with the
-        # graph definitions, so pool workers and serial pricing share the same caps.
-        label_budget = params.zeta_search_memory_bytes
-        if options.endpoint_dp_check:
-            checkpoint_labels = min(options.endpoint_dp_after, search_label_cap(label_budget))
-            dp_budget = max(8, label_budget - checkpoint_labels * SEARCH_BYTES_PER_LABEL)
-            peak_tables = 2 if options.endpoint_dp_table_handoff else 1
-            dp_state_cap = max(1, dp_budget // (peak_tables * 8))
-            if options.endpoint_dp_max_states > dp_state_cap:
-                options = replace(options, endpoint_dp_max_states=dp_state_cap)
-            if options.endpoint_dp_table_handoff:
-                label_budget = max(SEARCH_BYTES_PER_LABEL, label_budget - options.endpoint_dp_max_states * 8)
-        label_cap = search_label_cap(label_budget)
-        if options.max_labels is None or options.max_labels > label_cap:
-            options = replace(options, max_labels=label_cap)
+    # The memory cap only ever tightens a caller's limits; options travel with the
+    # graph definitions, so pool workers and serial pricing share the same caps.
+    options = tighten_zeta_options(options, params.zeta_search_memory_bytes)
     model = cost_model(cfg, params)
     catalog = _terminal_catalog(ordered, static_terms, cfg)
     row_index = RowIndex()
@@ -347,6 +399,7 @@ def solve_zeta(
         for iteration in range(1, params.max_iterations + 1):
             if seed_failure is not None:
                 break
+            heap.freeze()
             if time.monotonic() >= pricing_deadline:
                 termination = "time_limit"
                 break
@@ -576,6 +629,7 @@ def solve_zeta(
     finally:
         if workers is not None:
             workers.close()
+    heap.freeze()
     if real_dual_lp is not None:
         # select_duals installs pricing duals on the master. Expose its ordinary final
         # LP consistently whether this pool needed a fresh LP or kept its last one.
@@ -697,6 +751,7 @@ def solve_zeta(
         "lp_wall_s": lp_s,
         "pricing_wall_s": pricing_s,
         "pricing_workers": 0 if workers is None else min(params.n_pricing_workers, len(graphs)),
+        "pricing_worker_hosts": pool_host_counts(workers),
         "pricing_pool_setup_s": 0.0 if workers is None else workers.setup_s,
         "pricing_pool_close_s": 0.0 if workers is None else workers.close_s,
         "pricing_worker_peak_rss_bytes": {} if workers is None else workers.worker_peak_rss_bytes,

@@ -45,9 +45,25 @@ def _req(**changes) -> sc.JobRequest:
     return replace(base, **changes)
 
 
+MULTI_CAPS = sc.Caps(
+    max_cores_per_job=144, max_gpus_per_job=2, max_hours_per_job=48, max_jobs=3,
+    max_cores_total=192, max_gpus_total=2, max_nodes_per_job=3,
+)
+MULTI_CFG = replace(CFG, caps=MULTI_CAPS)
+
+
 @pytest.mark.parametrize("req, cfg, refusal", [
     (_req(), CFG, None),
     (_req(module="pytest", gpus=1, cores=20), CFG, None),
+    (_req(nodes=2, cores=48), MULTI_CFG, None),
+    (_req(nodes=3, cores=48), MULTI_CFG, None),
+    (_req(nodes=4, cores=48), MULTI_CFG, "nodes per job"),
+    (_req(nodes=3, cores=48),
+     replace(CFG, caps=replace(MULTI_CAPS, max_nodes_per_job=4, max_cores_per_job=100)),
+     "cores per job"),
+    (_req(nodes=1, cores=49), MULTI_CFG, "at most 48 cores per node"),
+    (_req(nodes=2, gpus=1, cores=20), MULTI_CFG, "multi-node GPU"),
+    (_req(nodes=0, cores=8), MULTI_CFG, "nodes must be >= 1"),
     (_req(module="os"), CFG, "not allowed"),
     (_req(name="../x"), CFG, "name"),
     (_req(name="a..b"), CFG, "name"),
@@ -62,6 +78,7 @@ def _req(**changes) -> sc.JobRequest:
     (_req(env=(("PYTHONHASHSEED", "0"),)), CFG, None),  # reproducibility, not a code redirect
     (_req(env=(("lower", "1"),)), CFG, "UPPER_SNAKE_CASE"),
     (_req(env=(("GRB_LICENSE_FILE", LICENCE),)), CFG, "reserved"),
+    (_req(env=(("SLURM_JOB_NUM_NODES", "4"),)), CFG, "reserved"),
     (_req(env=(("PYTHONHOME", "/x"),)), CFG, "reserved"),
     (_req(env=(("CC", "/shared/cc-wrapper"),)), CFG, "reserved"),
     (_req(module="experiments.colgen_four_round", args=("--capture", "c.pkl")), CFG, None),
@@ -85,10 +102,11 @@ def test_check_request_enforces_caps(req, cfg, refusal):
 @pytest.mark.parametrize("key, value", [
     ("allow_gurobi", '"false"'),        # a string would read as truthy and enable Gurobi
     ("max_jobs", "true"),               # bool is an int subclass
+    ("max_nodes_per_job", "true"),      # bool is an int subclass
+    ("max_nodes_per_job", "0"),         # optional node cap must be >= 1 when set
+    ("max_nodes_per_job", '"3"'),       # string node cap must fail int | None validation
     ("remote_root", '"~/agent-runs"'),  # shell quoting would keep the "~" literal
     ("max_jobs", ""),                   # TOML syntax error
-    ("max_nodes_per_job", "0"),         # optional node cap must be >= 1 when set
-    ("max_nodes_per_job", '"1"'),       # string node cap must fail type validation
 ])
 def test_load_config_rejects_malformed_settings(tmp_path, key, value):
     top = {"host": '"supercloud"', "remote_root": '"/home/gridsan/u/agent-runs"',
@@ -105,10 +123,10 @@ def test_load_config_rejects_malformed_settings(tmp_path, key, value):
     write(top, caps)
     loaded_default = sc.load_config(path)
     assert loaded_default.caps.max_jobs == 6 and loaded_default.caps.max_nodes_per_job is None
-    write(top, {**caps, "max_nodes_per_job": "1"})
-    assert sc.load_config(path).caps.max_nodes_per_job == 1
-    bad_caps = {**caps, key: value} if (key in caps or key == "max_nodes_per_job") else caps
-    write({**top, key: value} if key in top else top, bad_caps)
+    write(top, {**caps, "max_nodes_per_job": "4"})
+    assert sc.load_config(path).caps.max_nodes_per_job == 4
+    write({**top, key: value} if key in top else top,
+          {**caps, key: value} if key in (*caps, "max_nodes_per_job") else caps)
     with pytest.raises(sc.SuperCloudError):
         sc.load_config(path)
 
@@ -224,6 +242,12 @@ def test_job_runs_the_snapshot(tmp_path, gurobi, gpus):
     assert args[args.index("-p") + 1] == ("xeon-g6-volta" if gpus else "xeon-p8")
     assert ("gpu:volta:1" in args) is bool(gpus)
     assert args[args.index("-t") + 1] == "120"
+    assert "-N" not in args
+    if not gpus:
+        multi_args = sc.sbatch_args(replace(req, nodes=3, cores=48), "r1", RUN_DIR)
+        assert multi_args[multi_args.index("-N") + 1] == "3"
+        assert "--ntasks-per-node=1" in multi_args
+        assert multi_args[multi_args.index("-c") + 1] == "48"
 
 
 def test_parse_sacct_takes_state_from_the_job_and_memory_from_its_steps():

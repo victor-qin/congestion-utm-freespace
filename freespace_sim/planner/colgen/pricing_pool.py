@@ -127,6 +127,16 @@ from .pricing import (
 )
 from .translate import Column
 from .pricing_platform import PricingOptions, PricingPlatform, PricingProblem
+from .worker_hosts import (
+    REMOTE_DRAIN_WAIT_S,
+    RemoteHostGroup,
+    WorkerHostError,
+    WorkerHostTimeout,
+    allocated_worker_hosts,
+    ensure_nofile_limit,
+    mark_process_dead,
+    split_workers_across_hosts,
+)
 
 log = logging.getLogger(__name__)
 _PRODUCTION_PRICE_FLIGHT = price_flight
@@ -286,9 +296,45 @@ class _PipeCollector:
     the merge will need later.
     """
 
-    def __init__(self, channels):
+    def __init__(self, channels, host_group: RemoteHostGroup | None = None):
         self._channels = list(channels)
+        self._host_group = host_group
         self._reported_dead: set[int] = set()
+
+    def _drain_channel(
+        self, channel: _WorkerChannel, collected: dict[int, list], *,
+        drain_until: float | None = None,
+    ) -> bool:
+        """Drain any pending result messages from ``channel``, returning False if it hit EOF."""
+        try:
+            while channel.conn.poll(
+                0.0 if drain_until is None else max(0.0, drain_until - time.monotonic())
+            ):
+                message = channel.conn.recv()
+                if message[0] == "results":
+                    collected.setdefault(channel.index, []).extend(message[1])
+                elif message[0] == "error":
+                    raise RuntimeError(
+                        f"pricing worker {channel.index} raised:\n{message[1]}"
+                    )
+        except (EOFError, OSError):
+            return False
+        return True
+
+    def _sync_remote_deaths(self, collected: dict[int, list]) -> None:
+        """Drain up to TCP EOF and mark newly exited remote workers observed by peer daemons."""
+        if self._host_group is None:
+            return
+        exited = self._host_group.poll_events()
+        if not exited:
+            return
+        drain_until = time.monotonic() + REMOTE_DRAIN_WAIT_S
+        for worker in sorted(exited):
+            ch = self._channels[worker]
+            if not ch.dead:
+                self._drain_channel(ch, collected, drain_until=drain_until)
+                ch.dead = True
+            mark_process_dead(ch.proc)
 
     def __call__(self, timeout: float | None):
         """Return results and deaths not yet reported to this phase's collector.
@@ -297,45 +343,43 @@ class _PipeCollector:
         worker's last result and completed before noticing its exit. Report each death
         once per collector so later waits can still block on earlier, live flights.
         """
-        died = {ch.index for ch in self._channels if ch.dead} - self._reported_dead
+        collected: dict[int, list] = {}
+        self._sync_remote_deaths(collected)
+        unreported_dead = {ch.index for ch in self._channels if ch.dead} - self._reported_dead
         live = [ch for ch in self._channels if not ch.dead]
         if not live:
-            self._reported_dead.update(died)
-            return {}, died
+            self._reported_dead.update(unreported_dead)
+            return collected, unreported_dead
         waitables: dict[Any, tuple[_WorkerChannel, bool]] = {}
         for ch in live:
             waitables[ch.conn] = (ch, True)
-            waitables[ch.proc.sentinel] = (ch, False)
-        ready = mp_connection.wait(list(waitables), 0.0 if died else timeout)
+            if ch.proc.sentinel is not None:
+                waitables[ch.proc.sentinel] = (ch, False)
+        ctrl_conns = (
+            set(self._host_group.control_connections())
+            if self._host_group is not None else set()
+        )
+        ready = mp_connection.wait([*waitables, *ctrl_conns], 0.0 if unreported_dead else timeout)
 
-        collected: dict[int, list] = {}
         for handle in ready:
+            if handle in ctrl_conns:
+                continue
             channel, is_pipe = waitables[handle]
             if not is_pipe:
                 # The sentinel fired. Its pipe may still hold results the worker sent
                 # before exiting, and those are perfectly good -- drain them below rather
                 # than discarding work that was already done.
+                self._drain_channel(channel, collected)
                 channel.dead = True
-                died.add(channel.index)
                 continue
-            while True:
-                try:
-                    if not channel.conn.poll():
-                        break
-                    message = channel.conn.recv()
-                except (EOFError, OSError):
-                    channel.dead = True
-                    died.add(channel.index)
-                    break
-                if message[0] == "results":
-                    collected.setdefault(channel.index, []).extend(message[1])
-                elif message[0] == "error":
-                    raise RuntimeError(
-                        f"pricing worker {channel.index} raised:\n{message[1]}"
-                    )
+            if not self._drain_channel(channel, collected):
+                channel.dead = True
+                mark_process_dead(channel.proc)
+        self._sync_remote_deaths(collected)
         # A worker that exited cleanly at the end of its assignment is not a failure, but
         # the merge cannot tell the difference and does not have to: it only consults
         # `died` when it is still WAITING on that worker for a flight.
+        died = {ch.index for ch in self._channels if ch.dead} - self._reported_dead
         self._reported_dead.update(died)
         return collected, died
 
@@ -736,8 +780,8 @@ def _load_sweep_state(
         # worker), not whether.
         duals = pickle.loads(duals_blob)
         # `DualView` is rebuilt here rather than pickled so the worker owns its own caches.
-        # `time.monotonic` is a system-wide clock on both Linux and macOS, so a deadline
-        # taken in the parent is directly comparable here. It would NOT be across hosts.
+        # Callers convert cross-host remaining seconds to this worker's local monotonic
+        # clock before calling `_load_sweep_state`.
         _WORKER["sweep"] = (
             epoch, DualView(duals, _WORKER["cfg"]), flight_duals, known_columns, deadline,
             heuristic_only,
@@ -871,7 +915,8 @@ def _worker_main(conn, worker_index, requests, cfg, params, catalog) -> None:
         if tag == "stop":
             return
         if tag == "sweep":
-            _, epoch, duals_blob, flight_duals, known_columns, deadline, heuristic_only = message
+            _, epoch, duals_blob, flight_duals, known_columns, remaining_s, heuristic_only = message
+            deadline = None if remaining_s is None else time.monotonic() + float(remaining_s)
             _load_sweep_state(epoch, duals_blob, flight_duals, known_columns, deadline,
                               heuristic_only)
             continue
@@ -1590,6 +1635,11 @@ class PricingPool:
         self._n_workers = int(params.n_pricing_workers)
         if self._n_workers <= 0:
             raise ValueError("PricingPool needs at least one worker")
+        self._host_plan = split_workers_across_hosts(self._n_workers, allocated_worker_hosts())
+        self._worker_host = {
+            worker: host for host, indices in self._host_plan for worker in indices
+        }
+        self._host_group: RemoteHostGroup | None = None
         self._worker_of = _worker_assignment(
             [request.flight_id for request in self._requests], self._n_workers
         )
@@ -1608,6 +1658,16 @@ class PricingPool:
     def worker_of(self) -> dict[int, int]:
         """A copy of the current ``{flight_id -> worker index}`` ownership."""
         return dict(self._worker_of)
+
+    @property
+    def worker_host(self) -> dict[int, str]:
+        """Return a copy mapping each worker index to its assigned hostname."""
+        return dict(self._worker_host)
+
+    @property
+    def host_worker_counts(self) -> dict[str, int]:
+        """Return assigned worker counts keyed by host in allocation order."""
+        return {host: len(indices) for host, indices in self._host_plan}
 
     def start(self, deadline: float | None = None) -> float:
         """Bring the workers up. Idempotent; returns seconds spent, 0.0 if already running.
@@ -1630,6 +1690,7 @@ class PricingPool:
 
         if self._channels is not None:
             return 0.0
+        ensure_nofile_limit()
         started = time.perf_counter()
         # `spawn` explicitly rather than by platform default: `fork` would inherit the
         # parent's numba runtime and thread state, which is exactly the combination that is
@@ -1644,31 +1705,71 @@ class PricingPool:
             worker_requests: list[list[FlightRequest]] = [[] for _ in range(self._n_workers)]
             for request in self._requests:
                 worker_requests[self._worker_of[request.flight_id]].append(request)
-            for worker in range(self._n_workers):
-                # CHECKED BEFORE EACH SPAWN, not only before the readiness wait. Starting a
-                # process is synchronous and `spawn` re-pickles the arguments each time, so
-                # a deadline consulted only afterwards still pays the whole serial spawn ramp
-                # -- tens of seconds at high worker counts, for a solve already out of time.
+            def _spawn_local_workers(indices: Sequence[int]) -> None:
+                """Spawn local ``_worker_main`` processes on Node 0 for ``indices``."""
+                for worker in indices:
+                    # CHECKED BEFORE EACH SPAWN, not only before the readiness wait. Starting a
+                    # process is synchronous and `spawn` re-pickles the arguments each time, so
+                    # a deadline consulted only afterwards still pays the whole serial spawn ramp
+                    # -- tens of seconds at high worker counts, for a solve already out of time.
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise _WorkerStartTimeout(
+                            f"the pricing deadline passed while starting worker {worker} of "
+                            f"{self._n_workers}"
+                        )
+                    parent_conn, child_conn = ctx.Pipe()
+                    proc = ctx.Process(
+                        target=_worker_main,
+                        args=(
+                            child_conn, worker, worker_requests[worker], self._cfg,
+                            self._params, self._catalog,
+                        ),
+                        daemon=True,
+                    )
+                    proc.start()
+                    # The parent's copy of the CHILD end is closed immediately, and that is what
+                    # makes EOF meaningful: while any copy stays open in this process, a dead
+                    # worker's pipe never reports end-of-file and death would be invisible.
+                    child_conn.close()
+                    self._channels.append(_WorkerChannel(worker, proc, parent_conn))
+
+            if len(self._host_plan) <= 1:
+                _spawn_local_workers(range(self._n_workers))
+            else:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise _WorkerStartTimeout(
-                        f"the pricing deadline passed while starting worker {worker} of "
+                        f"the pricing deadline passed while starting worker 0 of "
                         f"{self._n_workers}"
                     )
-                parent_conn, child_conn = ctx.Pipe()
-                proc = ctx.Process(
-                    target=_worker_main,
-                    args=(
-                        child_conn, worker, worker_requests[worker], self._cfg,
-                        self._params, self._catalog,
-                    ),
-                    daemon=True,
-                )
-                proc.start()
-                # The parent's copy of the CHILD end is closed immediately, and that is what
-                # makes EOF meaningful: while any copy stays open in this process, a dead
-                # worker's pipe never reports end-of-file and death would be invisible.
-                child_conn.close()
-                self._channels.append(_WorkerChannel(worker, proc, parent_conn))
+                spec_by_peer = {
+                    rank: {
+                        "kind": "dp",
+                        "target": _worker_main,
+                        "cfg": self._cfg,
+                        "params": self._params,
+                        "catalog": self._catalog,
+                        "workers": tuple((w, worker_requests[w]) for w in indices),
+                    }
+                    for rank, (_host, indices) in enumerate(self._host_plan[1:])
+                }
+                host_group = RemoteHostGroup(self._host_plan[1:])
+                self._host_group = host_group
+                try:
+                    host_group.start_daemons(
+                        spec_by_peer, head_host=self._host_plan[0][0],
+                        deadline=deadline, clock=lambda: time.monotonic(),
+                    )
+                    _spawn_local_workers(self._host_plan[0][1])
+                    remote_channels = host_group.accept_workers(
+                        deadline=deadline, clock=lambda: time.monotonic(),
+                    )
+                except WorkerHostTimeout as exc:
+                    raise _WorkerStartTimeout(str(exc)) from exc
+                except WorkerHostError as exc:
+                    raise RuntimeError(str(exc)) from exc
+                for worker, (conn, remote_proc) in remote_channels.items():
+                    self._channels.append(_WorkerChannel(worker, remote_proc, conn))
+                self._channels.sort(key=lambda ch: ch.index)
 
             # Wait for every worker to report. Blocking here rather than on the first flight
             # keeps `pool_setup_s` honest and surfaces an initializer failure named, at
@@ -1684,7 +1785,7 @@ class PricingPool:
                     )
                 try:
                     tag, pid, init_error = channel.conn.recv()
-                except EOFError as exc:
+                except (EOFError, OSError) as exc:
                     raise _WorkerStartTimeout(
                         f"pricing worker {channel.index} died before reporting ready"
                     ) from exc
@@ -1824,13 +1925,15 @@ class PricingPool:
                 # works because the worker is idle in `recv` at this moment -- so the send
                 # cannot block on a busy peer.
                 try:
+                    # Send remaining seconds so deadlines never depend on cross-host clocks.
+                    remaining_s = None if deadline is None else max(0.0, deadline - time.monotonic())
                     channel.send((
                         "sweep",
                         epoch,
                         duals_blob,
                         {f: flight_duals[f] for f in own if f in flight_duals},
                         {f: c for f, c in known_columns.items() if f in own},
-                        deadline,
+                        remaining_s,
                         heuristic_only,
                     ))
                 except (BrokenPipeError, ConnectionError, OSError):
@@ -1867,8 +1970,9 @@ class PricingPool:
             try:
                 accepted = _accepted_prefix(
                     _sweep_results(
-                        _PipeCollector(self._channels), self._n_workers, pricing_order,
-                        dispatch, deadline, progress, send=send, chunksize=chunksize,
+                        _PipeCollector(self._channels, self._host_group), self._n_workers,
+                        pricing_order, dispatch, deadline, progress, send=send,
+                        chunksize=chunksize,
                     )
                 )
             except BaseException as exc:
@@ -1943,6 +2047,8 @@ class PricingPool:
 
         self._poisoned = self._poisoned or "closed"
         channels = self._channels or ()
+        host_group = self._host_group
+        self._host_group = None
         for channel in channels:
             try:
                 channel.send(("stop",))
@@ -1964,13 +2070,20 @@ class PricingPool:
             try:
                 if channel.proc.is_alive():
                     channel.proc.kill()
-                    # Reaping a SIGKILLed process, which is prompt; the longer bound is
-                    # only here so a process wedged in uninterruptible I/O cannot hang us.
-                    channel.proc.join(_CLOSE_JOIN_TIMEOUT_S)
+            except Exception:
+                pass
+        # Share one bounded reap window across all local and remote handles so a partitioned
+        # peer host cannot multiply _CLOSE_JOIN_TIMEOUT_S by the per-node worker count.
+        kill_until = time.monotonic() + _CLOSE_JOIN_TIMEOUT_S
+        for channel in channels:
+            try:
+                channel.proc.join(max(0.0, kill_until - time.monotonic()))
             except Exception:
                 pass
             channel.close()
         self._channels = None
+        if host_group is not None:
+            host_group.close(graceful=True, grace_s=_GRACEFUL_STOP_S, kill_s=_CLOSE_JOIN_TIMEOUT_S)
 
     def __enter__(self) -> "PricingPool":
         return self

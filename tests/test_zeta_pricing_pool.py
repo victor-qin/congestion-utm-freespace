@@ -391,9 +391,15 @@ def test_zeta_rebalanced_owners_and_column_deltas_keep_serial_results(cache_byte
         })) for fid, result in results)
 
     known = {fid: list(columns[:1]) for fid, columns in seeds.items()}
+
+    def strip(col):
+        """Return a wire-equivalent copy of ``col`` without reservation claims."""
+        return replace(col, claims=frozenset())
+
     with ZetaPricingPool(graphs, params) as pool:
-        pool.run_seed_sweep({})
+        seeded = pool.run_seed_sweep({})
         assert pool.worker_of == {3: 0, 9: 1, 12: 0}
+        assert pool._cost == {}
         sent_tasks = {}
         for channel in pool._channels:
             original_send = channel.conn.send
@@ -405,6 +411,11 @@ def test_zeta_rebalanced_owners_and_column_deltas_keep_serial_results(cache_byte
                 return send(message)
 
             monkeypatch.setattr(channel.conn, "send", record_send)
+        # Round 1 with the exact seeded columns ships zero duplicate columns over IPC.
+        seeded_known = {fid: list(res.columns) for fid, res in seeded.results}
+        r1_sweep = pool.run_sweep(prices, flight_duals, seeded_known)
+        assert r1_sweep.complete and r1_sweep.failure is None
+        assert all(payload == ((), True) for payload in sent_tasks.values())
         for step in range(5):
             # Both expensive flights really lived on worker 0 in the first sweep.
             pool._cost = ({3: 1.0, 9: 2.0, 12: 1.0} if step == 0
@@ -426,18 +437,25 @@ def test_zeta_rebalanced_owners_and_column_deltas_keep_serial_results(cache_byte
             assert untimed(sweep.results) == untimed(expected)
             expected_owners = {3: 0, 9: 1, 12: 0 if step in (0, 4) else 1}
             if step == 1:
-                assert sent_tasks[3] == ((known[3][-1],), True)
-                assert sent_tasks[12] == (tuple(known[12]), False)
+                assert sent_tasks[3] == ((strip(known[3][-1]),), True)
+                assert sent_tasks[12] == (tuple(strip(c) for c in known[12]), False)
             if step == 2:
                 assert all(payload == ((), True) for payload in sent_tasks.values())
             if step == 3:
                 assert all(not extend for _, extend in sent_tasks.values())
             if step == 4:
-                assert sent_tasks[12] == (tuple(known[12]), False)
+                assert sent_tasks[12] == (tuple(strip(c) for c in known[12]), False)
+            assert all(
+                not col.claims for cols, _ in sent_tasks.values() for col in cols
+            )
+            assert all(
+                0.0 <= pool._cost[r["flight_id"]] <= r["task_s"] + 1e-6
+                for r in sweep.flight_records
+            )
             assert pool.worker_of == expected_owners
             assert {r["flight_id"]: r["worker"] for r in sweep.flight_records} == expected_owners
             assert pool._shipped[expected_owners[12]][12] == tuple(known[12])
-        assert pool.graphs_released == (0 if cache_bytes is None else 18)
+        assert pool.graphs_released == (0 if cache_bytes is None else 21)
 
 
 def test_search_memory_share_pays_worker_footprint_and_refuses_starved_shares():
@@ -881,12 +899,16 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
 
         wire_sent: dict[int, list[tuple[int, object]]] = {0: [], 1: []}
         keep_fids_sent: dict[int, list[object]] = {0: [], 1: []}
+        stops_sent: list[int] = []
+        saved_procs = [ch.proc for ch in (pool._channels or ())]
         for channel in pool._channels or ():
             orig_send = channel.conn.send
             w_idx = channel.index
 
             def _record(msg, *, _send=orig_send, _w=w_idx):
-                if msg[0] in ("ws_start", "ws_more"):
+                if msg == ("stop",):
+                    stops_sent.append(_w)
+                elif msg[0] in ("ws_start", "ws_more"):
                     item = msg[4] if msg[0] == "ws_start" else msg[2]
                     if item is not None:
                         wire_sent[_w].append((item[0], item[2]))
@@ -920,17 +942,48 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
         stolen_wire = {fid: payload for fid, payload in wire_sent[1] if fid in stolen_fids}
         assert stolen_wire and all(isinstance(p, _WireKnownColumns) for p in stolen_wire.values())
         assert any(isinstance(k, frozenset) and len(k) > 0 for k in keep_fids_sent[0])
+        r1_rec_by_fid = {r["flight_id"]: r for r in r1.flight_records}
+        for sfid in stolen_fids:
+            assert pool._move_cost[sfid] > 0.0
+            assert 0.0 <= pool._cost[sfid] < r1_rec_by_fid[sfid]["task_s"]
 
-        # Stolen flights retain tampered known column handling safely via worker-canonical tracking.
+        # Stolen flights retain tampered known column handling safely via worker-canonical tracking,
+        # while worker-certified columns preserve their non-empty claims under non-zero R2 duals.
         expected_r1 = tuple(
             (fid, price_zeta(graphs[fid], duals, flight_duals[fid], params, known_columns=known[fid]))
             for fid in sorted(graphs)
         )
-        tampered = replace(known[stolen_fids[0]][0], delay_s=0.0, claims=frozenset())
+        r1_by_fid = dict(r1.results)
+        for fid, res in r1.results:
+            if res.column is not None:
+                pool._worker_canonical_columns.add(res.column)
+        target_sfid = stolen_fids[0]
+        cert_extra = r1_by_fid[target_sfid].column
+        if cert_extra is None:
+            cert_extra = known[target_sfid][-1]
+            pool._worker_canonical_columns.add(cert_extra)
+        assert cert_extra in pool._worker_canonical_columns and cert_extra.claims
+        known[target_sfid].append(cert_extra)
+        tampered = replace(known[target_sfid][0], delay_s=0.0, claims=frozenset({sample_row}))
         assert tampered not in pool._worker_canonical_columns
-        known[stolen_fids[0]].append(tampered)
-        r2 = pool.run_sweep({}, flight_duals, known)
+        known[target_sfid].append(tampered)
+        cert_row = next(iter(cert_extra.claims))
+        r2_duals = {cert_row: 6.0}
+        wire_sent[0].clear()
+        wire_sent[1].clear()
+        r2 = pool.run_sweep(r2_duals, flight_duals, known)
         assert r2.complete and r2.failure is None
+        r2_target_payloads = [
+            p for w_items in wire_sent.values() for fid, p in w_items
+            if fid == target_sfid and isinstance(p, _WireKnownColumns)
+        ]
+        assert r2_target_payloads
+        for p in r2_target_payloads:
+            for col, is_cert in zip(p.extra_columns, p.extra_certified, strict=True):
+                if is_cert:
+                    assert col.claims
+                else:
+                    assert not col.claims
 
         timers = {"wall_s", "bound_build_s", "topology_setup_s", "incumbent_setup_s", "endpoint_dp_s"}
 
@@ -944,7 +997,7 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
             })) for fid, res in res_tuple)
 
         expected_r2 = tuple(
-            (fid, price_zeta(graphs[fid], {}, flight_duals[fid], params, known_columns=known[fid]))
+            (fid, price_zeta(graphs[fid], r2_duals, flight_duals[fid], params, known_columns=known[fid]))
             for fid in sorted(graphs)
         )
         assert _strip(r1.results) == _strip(expected_r1)
@@ -954,8 +1007,10 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
                 assert res.column in pool._worker_canonical_columns
         assert pool._pending_settle is not None
 
-    # Exiting the context manager closes cleanly while _pending_settle is pending; repeated close is idempotent.
+    # Exiting the context manager drains _pending_settle and closes gracefully; repeated close is idempotent.
     assert pool._pending_settle is None
+    assert sorted(stops_sent) == [0, 1]
+    assert all(p.exitcode == 0 for p in saved_procs)
     close_s_once = pool.close_s
     assert close_s_once > 0.0
     pool.close()
@@ -973,3 +1028,361 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
     assert res_default.stats["lp_objective"] == res_sync.stats["lp_objective"]
     assert res_default.stats["lp_cost"] == res_sync.stats["lp_cost"]
     assert res_default.stats["objective_cost"] == res_sync.stats["objective_cost"]
+
+
+def test_zeta_multi_host_pool_rebalances_skews_clocks_and_detects_remote_death(monkeypatch):
+    """Multi-host Zeta workers share answers, survive monotonic clock skew, and fail fast on SIGKILL."""
+    import multiprocessing.connection as mp_connection
+    import socket
+    import subprocess
+    from types import SimpleNamespace
+    from freespace_sim.planner.colgen import worker_hosts, zeta_pool
+    from freespace_sim.planner.colgen.worker_hosts import (
+        RemoteHostGroup,
+        WorkerHostError,
+        WorkerHostTimeout,
+        allocated_worker_hosts,
+        expand_slurm_nodelist,
+        split_workers_across_hosts,
+    )
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool
+
+    assert expand_slurm_nodelist("d-3-1-[3-4],d-3-2-[01,03-04]") == (
+        "d-3-1-3", "d-3-1-4", "d-3-2-01", "d-3-2-03", "d-3-2-04",
+    )
+    with monkeypatch.context() as sc_patch:
+        def _missing_scontrol(*_a, **_kw):
+            raise FileNotFoundError("scontrol not installed")
+
+        sc_patch.setattr(subprocess, "run", _missing_scontrol)
+        with pytest.raises(ValueError, match="cannot parse Slurm nodelist"):
+            expand_slurm_nodelist("d-3-1-[unclosed")
+
+    with monkeypatch.context() as slurm_patch:
+        slurm_patch.setenv("SLURM_JOB_NUM_NODES", "3")
+        slurm_patch.setenv("SLURM_JOB_NODELIST", "d-3-1-[3-4],d-3-2-1")
+        slurm_patch.setenv("SLURMD_NODENAME", "d-3-2-1.supercloud")
+        assert allocated_worker_hosts() == ("d-3-2-1", "d-3-1-3", "d-3-1-4")
+
+        seen_cmds: list[list[str]] = []
+
+        class _FailedSrunProc:
+            pid = 999999
+
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+            def kill(self):
+                pass
+
+        def _fake_popen(cmd, **_kwargs):
+            seen_cmds.append(list(cmd))
+            return _FailedSrunProc()
+
+        slurm_patch.setattr(worker_hosts.subprocess, "Popen", _fake_popen)
+        srun_group = RemoteHostGroup([("d-3-1-3", (1,)), ("d-3-1-4", (2,))], launcher="srun")
+        with pytest.raises(WorkerHostError, match="peer launcher exited with status 1"):
+            srun_group.start_daemons(
+                {0: {"kind": "dp"}, 1: {"kind": "dp"}}, head_host="127.0.0.1",
+            )
+        assert len(seen_cmds) == 1
+        assert seen_cmds[0][:3] == ["srun", "--overlap", "--kill-on-bad-exit=1"]
+        assert "--nodelist" in seen_cmds[0]
+        assert seen_cmds[0][seen_cmds[0].index("--nodelist") + 1] == "d-3-1-3,d-3-1-4"
+
+        # Daemons reporting swapped SLURM_PROCID values still match their planned host specs.
+        reorder_group = RemoteHostGroup([("d-3-1-3", (1,)), ("d-3-1-4", (2,))], launcher="srun")
+        received_specs: dict[str, dict] = {}
+        peer_threads = []
+
+        class _LiveSrunProc:
+            pid = 999998
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        def _spawn_swapped_daemons(_cmd, *, env, **_kw):
+            import threading
+
+            b_host = env["_COLGEN_BRIDGE_HOST"]
+            b_port = int(env["_COLGEN_BRIDGE_PORT"])
+            b_key = bytes.fromhex(env["_COLGEN_BRIDGE_AUTHKEY"])
+            for fake_procid, fqdn in ((1, "d-3-1-3.supercloud"), (0, "d-3-1-4.supercloud")):
+                def _run_peer(proc_id=fake_procid, host_name=fqdn):
+                    c = mp_connection.Client((b_host, b_port), family="AF_INET", authkey=b_key)
+                    try:
+                        c.send(("daemon_hello", proc_id, host_name, 1000 + proc_id))
+                        tag, spec = c.recv()
+                        assert tag == "spawn_spec"
+                        received_specs[host_name] = spec
+                    finally:
+                        c.close()
+
+                th = threading.Thread(target=_run_peer, daemon=True)
+                th.start()
+                peer_threads.append(th)
+            return _LiveSrunProc()
+
+        slurm_patch.setattr(worker_hosts.subprocess, "Popen", _spawn_swapped_daemons)
+        slurm_patch.setattr(worker_hosts.socket, "gethostbyname", lambda _h: "127.0.0.1")
+        try:
+            reorder_group.start_daemons(
+                {0: {"kind": "dp", "slot": "for-1-3"}, 1: {"kind": "dp", "slot": "for-1-4"}},
+                head_host="127.0.0.1", deadline=time.monotonic() + 5.0,
+            )
+            for th in peer_threads:
+                th.join(2.0)
+            assert received_specs["d-3-1-3.supercloud"]["slot"] == "for-1-3"
+            assert received_specs["d-3-1-4.supercloud"]["slot"] == "for-1-4"
+        finally:
+            reorder_group.close(graceful=False)
+
+    # Bad HMAC authkey converts cleanly to WorkerHostError; stalled raw sockets obey deadlines.
+    handshake_group = RemoteHostGroup([("peer1", (1,))], launcher="local")
+    try:
+        bind_host, bind_port = handshake_group._open_listener("127.0.0.1")
+        import threading
+
+        bad_client_err: list[BaseException] = []
+
+        def _bad_client():
+            try:
+                mp_connection.Client((bind_host, bind_port), family="AF_INET", authkey=b"wrong")
+            except BaseException as exc:
+                bad_client_err.append(exc)
+
+        t = threading.Thread(target=_bad_client, daemon=True)
+        t.start()
+        with pytest.raises(WorkerHostError, match="authentication failed"):
+            handshake_group._accept_with_deadline(time.monotonic() + 3.0, time.monotonic)
+        t.join(2.0)
+
+        stalled = socket.create_connection((bind_host, bind_port))
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(WorkerHostTimeout):
+                handshake_group._accept_with_deadline(t0 + 0.3, time.monotonic)
+            assert time.monotonic() - t0 < 2.0
+        finally:
+            stalled.close()
+    finally:
+        handshake_group.close(graceful=False)
+
+    plan_132 = split_workers_across_hosts(132, ("n0", "n1", "n2"))
+    assert [(h, len(w)) for h, w in plan_132] == [("n0", 44), ("n1", 44), ("n2", 44)]
+    plan_89 = split_workers_across_hosts(89, ("n0", "n1"))
+    assert [(h, len(w)) for h, w in plan_89] == [("n0", 44), ("n1", 45)]
+
+    graphs, params = _zeta_pool_case()
+    empty_pool = ZetaPricingPool({}, params)
+    assert empty_pool.n_workers == 0 and empty_pool.host_worker_counts == {}
+
+    third = replace(graphs[3].fg, request=replace(graphs[3].fg.request, flight_id=12))
+    fourth = replace(graphs[9].fg, request=replace(graphs[9].fg.request, flight_id=15))
+    graphs_4 = {
+        **graphs,
+        12: ZetaGraph(third, graphs[3].cfg, graphs[3].row_index, graphs[3].options),
+        15: ZetaGraph(fourth, graphs[9].cfg, graphs[9].row_index, graphs[9].options),
+    }
+    reb_pool = ZetaPricingPool(graphs_4, replace(params, n_pricing_workers=2))
+    reb_pool._worker_of = {3: 0, 9: 1, 12: 0, 15: 0}
+    reb_pool._cost = {3: 1.40, 9: 2.05, 12: 0.90, 15: 0.02}
+    reb_pool._move_cost = {3: 0.35, 9: 0.35, 12: 0.35, 15: 0.35}
+    reb_pool._rebalance()
+    # Cheap 0.02s tail flight 15 stays on worker 0 because 2.05 + 0.02 + 0.35 >= 2.32.
+    assert reb_pool.worker_of == {3: 0, 9: 1, 12: 0, 15: 0}
+    # When worker 1 is genuinely idle (0.40s), heavy flight 12 (0.90s + 0.35s < 2.30s) moves,
+    # leaving worker 0 within slack so cheap tail flight 15 still avoids a cold rebuild.
+    reb_pool._cost = {3: 1.40, 9: 0.40, 12: 0.90, 15: 0.02}
+    reb_pool._rebalance()
+    assert reb_pool.worker_of == {3: 0, 9: 1, 12: 1, 15: 0}
+
+    monkeypatch.setenv("COLGEN_WORKER_HOSTS", "host0,host1,host2")
+    monkeypatch.setenv("COLGEN_WORKER_LAUNCHER", "local")
+    graphs[12] = graphs_4[12]
+    params = replace(params, n_pricing_workers=3)
+    seeds = {fid: tuple(graph.seed_columns(params)) for fid, graph in graphs.items()}
+    known = {fid: list(columns[:1]) for fid, columns in seeds.items()}
+    timers = {"wall_s", "bound_build_s", "topology_setup_s", "incumbent_setup_s", "endpoint_dp_s"}
+
+    def untimed(results):
+        """Strip timing and cache traffic fields that vary legitimately across worker runs."""
+        return tuple((fid, replace(result, **{
+            field.name: 0 for field in fields(result)
+            if field.name in timers or field.name.startswith(
+                ("shared_leg_cache_", "shared_footprint_cache_", "persistent_timing_cache_"))
+        })) for fid, result in results)
+
+    with ZetaPricingPool(graphs, params) as pool:
+        assert pool.host_worker_counts == {"host0": 1, "host1": 1, "host2": 1}
+        assert pool.worker_host == {0: "host0", 1: "host1", 2: "host2"}
+        seeded = pool.run_seed_sweep({})
+        assert seeded.complete and seeded.failure is None
+        pids = [ch.pid for ch in pool._channels]
+        assert len(set(pids)) == 3 and os.getpid() not in pids
+
+        for round_idx in range(2):
+            if round_idx == 1:
+                pool._cost = {3: 10.0, 9: 1.0, 12: 10.0}
+                for fid in known:
+                    known[fid].append(seeds[fid][-1])
+            expected = tuple(
+                (fid, price_zeta(graphs[fid], {}, 0.0, params, known_columns=known[fid]))
+                for fid in sorted(graphs)
+            )
+            with monkeypatch.context() as skew_patch:
+                real_perf = time.perf_counter
+                skew_patch.setattr(
+                    zeta_pool, "time",
+                    SimpleNamespace(
+                        perf_counter=lambda: real_perf() - 864_000.0,
+                        monotonic=time.monotonic,
+                        sleep=time.sleep,
+                    ),
+                )
+                sweep = pool.run_sweep({}, {3: 0.0, 9: 0.0, 12: 0.0}, known,
+                                       deadline=zeta_pool.time.perf_counter() + 30.0)
+            assert sweep.complete and sweep.failure is None
+            assert untimed(sweep.results) == untimed(expected)
+
+        remote_worker_idx = next(w for w, host in pool.worker_host.items() if host != "host0")
+        remote_pid = pids[remote_worker_idx]
+        os.kill(remote_pid, signal.SIGKILL)
+        started = time.monotonic()
+        failed = pool.run_sweep({}, {3: 0.0, 9: 0.0, 12: 0.0}, known, deadline=started + 30.0)
+        assert time.monotonic() - started < 10.0
+        assert not failed.complete and failed.failure is not None
+
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    # Multi-host work-stealing + async-settle: cross-host steal over TCP, skewed clocks,
+    # cold-steal build_s separation, certified claim retention, graceful close, and remote death.
+    from freespace_sim.planner.colgen.zeta_pool import _WireKnownColumns
+
+    monkeypatch.setenv("COLGEN_WORKER_HOSTS", "host0,host1")
+    ws_params = replace(params, n_pricing_workers=2)
+    seeds_4 = {fid: tuple(graph.seed_columns(ws_params)) for fid, graph in graphs_4.items()}
+    ws_fduals = {fid: 5.0 for fid in graphs_4}
+    with ZetaPricingPool(graphs_4, ws_params, work_stealing=True, async_settle=True) as ws_pool:
+        assert ws_pool.worker_host == {0: "host0", 1: "host1"}
+        ws_seeded = ws_pool.run_seed_sweep({})
+        assert ws_seeded.complete and ws_seeded.failure is None
+        ws_pids = [ch.pid for ch in ws_pool._channels]
+        local_ws_proc = ws_pool._channels[0].proc
+        ws_known = {fid: list(res.columns) for fid, res in ws_seeded.results}
+        ws_owners_seed = {r["flight_id"]: r["worker"] for r in ws_seeded.flight_records}
+        ws_wire: dict[int, list[tuple[int, object]]] = {0: [], 1: []}
+        ws_stops: list[int] = []
+        for ch in ws_pool._channels:
+            orig_s = ch.conn.send
+            w_i = ch.index
+
+            def _rec_ws(msg, *, _s=orig_s, _w=w_i):
+                if msg == ("stop",):
+                    ws_stops.append(_w)
+                elif msg[0] in ("ws_start", "ws_more"):
+                    item = msg[4] if msg[0] == "ws_start" else msg[2]
+                    if item is not None:
+                        ws_wire[_w].append((item[0], item[2]))
+                return _s(msg)
+
+            monkeypatch.setattr(ch.conn, "send", _rec_ws)
+
+        orig_ws_collect = ws_pool._collect
+        steal_gate = [True]
+
+        def _hold_local_w0(deadline, workers):
+            if steal_gate[0] and 0 in workers and 1 in workers and len(ws_wire[1]) < 3:
+                return orig_ws_collect(deadline, {w for w in workers if w != 0})
+            return orig_ws_collect(deadline, workers)
+
+        monkeypatch.setattr(ws_pool, "_collect", _hold_local_w0)
+        ws_row = next(iter(ws_known[3][0].claims))
+        ws_duals = {ws_row: 4.0}
+        with monkeypatch.context() as skew_patch:
+            real_perf = time.perf_counter
+            skew_patch.setattr(
+                zeta_pool, "time",
+                SimpleNamespace(
+                    perf_counter=lambda: real_perf() - 864_000.0,
+                    monotonic=time.monotonic,
+                    sleep=time.sleep,
+                ),
+            )
+            ws_r1 = ws_pool.run_sweep(
+                ws_duals, ws_fduals, ws_known,
+                deadline=zeta_pool.time.perf_counter() + 30.0,
+            )
+        steal_gate[0] = False
+        assert ws_r1.complete and ws_r1.failure is None
+        assert ws_pool._pending_settle is not None
+        ws_owners_r1 = {r["flight_id"]: r["worker"] for r in ws_r1.flight_records}
+        remote_stolen = [
+            fid for fid in sorted(graphs_4)
+            if ws_owners_seed[fid] == 0 and ws_owners_r1[fid] == 1
+        ]
+        assert remote_stolen, "expected remote host1 worker to steal from host0 over TCP"
+        r1_recs = {r["flight_id"]: r for r in ws_r1.flight_records}
+        for sfid in remote_stolen:
+            assert ws_pool._move_cost[sfid] > 0.0
+            assert 0.0 <= ws_pool._cost[sfid] < r1_recs[sfid]["task_s"]
+        assert any(
+            isinstance(payload, _WireKnownColumns)
+            for fid, payload in ws_wire[1] if fid in remote_stolen
+        )
+        expected_ws_r1 = tuple(
+            (fid, price_zeta(graphs_4[fid], ws_duals, ws_fduals[fid], ws_params, known_columns=ws_known[fid]))
+            for fid in sorted(graphs_4)
+        )
+        assert untimed(ws_r1.results) == untimed(expected_ws_r1)
+
+        # Round 2 with non-zero duals on a certified column + uncertified column over TCP.
+        sfid0 = remote_stolen[0]
+        cert_col = dict(ws_r1.results)[sfid0].column or ws_known[sfid0][-1]
+        ws_pool._worker_canonical_columns.add(cert_col)
+        ws_known[sfid0].append(cert_col)
+        uncert_col = replace(seeds_4[sfid0][-1], delay_s=123.0)
+        assert uncert_col.claims and uncert_col not in ws_pool._worker_canonical_columns
+        ws_known[sfid0].append(uncert_col)
+        r2_ws_duals = {next(iter(cert_col.claims)): 5.0}
+        ws_r2 = ws_pool.run_sweep(r2_ws_duals, ws_fduals, ws_known)
+        assert ws_r2.complete and ws_r2.failure is None
+        expected_ws_r2 = tuple(
+            (fid, price_zeta(graphs_4[fid], r2_ws_duals, ws_fduals[fid], ws_params, known_columns=ws_known[fid]))
+            for fid in sorted(graphs_4)
+        )
+        assert untimed(ws_r2.results) == untimed(expected_ws_r2)
+        assert ws_pool._pending_settle is not None
+
+    assert ws_pool._pending_settle is None
+    assert sorted(ws_stops) == [0, 1]
+    assert local_ws_proc.exitcode == 0
+    for pid in ws_pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    # Remote worker death while async_settle is pending fails fast on the next work-stealing call.
+    ws_kill_known = {fid: list(cols[:1]) for fid, cols in seeds_4.items()}
+    with ZetaPricingPool(graphs_4, ws_params, work_stealing=True, async_settle=True) as ws_kill_pool:
+        ok_sweep = ws_kill_pool.run_sweep({}, ws_fduals, ws_kill_known)
+        assert ok_sweep.complete and ok_sweep.failure is None
+        kill_pids = [ch.pid for ch in ws_kill_pool._channels]
+        os.kill(kill_pids[1], signal.SIGKILL)
+        t_kill = time.monotonic()
+        failed_ws = ws_kill_pool.run_sweep({}, ws_fduals, ws_kill_known, deadline=time.perf_counter() + 30.0)
+        assert time.monotonic() - t_kill < 10.0
+        assert not failed_ws.complete and failed_ws.failure == "worker_lost"
+    for pid in kill_pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)

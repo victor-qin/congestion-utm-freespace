@@ -105,15 +105,21 @@ def test_pool_knobs_reject_non_integers(field):
         ColGenParams(**{field: True})
 
 
-def test_pool_knobs_reject_out_of_range_values():
+def test_pool_knobs_reject_out_of_range_values(monkeypatch):
     with pytest.raises(ValueError):
         ColGenParams(n_pricing_workers=-1)
     with pytest.raises(ValueError):
         ColGenParams(pricing_chunksize=0)
     # The ceiling exists because the failure past it is an OOM rather than a message: each
     # worker rebuilds every graph and holds its own label pool.
+    single_ceiling = 4 * (os.cpu_count() or 1)
     with pytest.raises(ValueError):
-        ColGenParams(n_pricing_workers=4 * (os.cpu_count() or 1) + 1)
+        ColGenParams(n_pricing_workers=single_ceiling + 1)
+    monkeypatch.setenv("SLURM_JOB_NUM_NODES", "3")
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "n[0-2]")
+    assert ColGenParams(n_pricing_workers=single_ceiling + 1).n_pricing_workers == single_ceiling + 1
+    with pytest.raises(ValueError, match="3 hosts"):
+        ColGenParams(n_pricing_workers=3 * single_ceiling + 1)
 
 
 def test_the_pool_width_has_exactly_one_home():
@@ -1491,3 +1497,74 @@ def test_worker_seeds_distinguish_infeasible_timeout_and_error(monkeypatch, outc
         assert result.flight_ids == (() if outcome == "timeout" else (1, 2))
         if result.complete:
             assert result.columns[0] is None
+
+
+@pytest.mark.parametrize("steal", [False, True], ids=["static", "stealing"])
+def test_multi_host_dp_pool_preserves_answers_stealing_clocks_and_death(monkeypatch, steal):
+    """Multi-host DP pools match serial answers, handle clock skew, and fail fast on SIGKILL."""
+    import signal
+    from types import SimpleNamespace
+
+    cfg = _cfg(max_ground_delay_s=4.0)
+    requests = [
+        _request(1, (-4, 0), (4, 0), cfg),
+        _request(2, (0, -4), (0, 4), cfg),
+        _request(3, (-4, 2), (4, 2), cfg),
+        _request(4, (-4, -2), (4, -2), cfg),
+    ]
+    order = [1, 2, 3, 4]
+    flight_duals = {1: 0.25, 2: 0.5, 3: 0.75, 4: 1.0}
+    duals = {}
+    base_params = _params(n_pricing_workers=3, pricing_work_stealing=steal)
+    for request in requests:
+        duals.update(_duals_that_reach_the_compiled_search(request, cfg, base_params))
+    catalog = StaticTerminalCatalog((), cfg)
+    graphs = {r.flight_id: build_flight_graph(r, cfg, catalog, base_params) for r in requests}
+    sweep_duals = [duals, {row: 2.0 * value for row, value in duals.items()}, duals]
+    expected = [
+        _sweep_key(price_sweep(order, requests, graphs, cfg, _params(), catalog, d,
+                               DualView(d, cfg), flight_duals, {}, deadline=None))
+        for d in sweep_duals
+    ]
+
+    monkeypatch.setenv("COLGEN_WORKER_HOSTS", "host0,host1,host2")
+    monkeypatch.setenv("COLGEN_WORKER_LAUNCHER", "local")
+    params = _params(n_pricing_workers=3, pricing_work_stealing=steal)
+    with PricingPool(requests, cfg, params, catalog) as pool:
+        assert pool.host_worker_counts == {"host0": 1, "host1": 1, "host2": 1}
+        assert pool.worker_host == {0: "host0", 1: "host1", 2: "host2"}
+        seeded = pool.seed_routes(order, None)
+        assert seeded.complete and seeded.flight_ids == tuple(order)
+        pids = dict(pool._worker_pid)
+        assert len(set(pids.values())) == 3 and os.getpid() not in pids.values()
+        sweeps = []
+        for idx, d in enumerate(sweep_duals):
+            if idx == 1:
+                with monkeypatch.context() as skew_patch:
+                    real_mono = time.monotonic
+                    skew_patch.setattr(
+                        pricing_pool, "time",
+                        SimpleNamespace(
+                            monotonic=lambda: real_mono() - 864_000.0,
+                            perf_counter=time.perf_counter,
+                            sleep=time.sleep,
+                        ),
+                    )
+                    sweeps.append(pool.run_sweep(
+                        order, d, flight_duals, {}, pricing_pool.time.monotonic() + 30.0,
+                    ))
+            else:
+                sweeps.append(pool.run_sweep(order, d, flight_duals, {}, None))
+        assert [_sweep_key(sweep) for sweep in sweeps] == expected
+
+        remote_worker = next(w for w, host in pool.worker_host.items() if host != "host0")
+        os.kill(pids[remote_worker], signal.SIGKILL)
+        started = time.monotonic()
+        with pytest.warns(RuntimeWarning, match="died mid-sweep"):
+            lost = pool.run_sweep(order, duals, flight_duals, {}, started + 30.0)
+        assert time.monotonic() - started < 10.0
+        assert not lost.complete and lost.kernel_counters["pool_worker_lost"] == 1
+
+    for pid in pids.values():
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)

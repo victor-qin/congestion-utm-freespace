@@ -7,6 +7,8 @@ import operator
 import os
 from dataclasses import dataclass, fields
 
+from .worker_hosts import allocated_node_count
+
 
 # Planners whose schedule colgen can translate into a warm start. A module constant so
 # `params` can validate a name without importing the planner registry: colgen is imported BY
@@ -575,13 +577,16 @@ class ColGenParams:
             raise ValueError("n_pricing_workers must be non-negative")
         # An upper bound, because the failure past it is not an error message: each worker
         # rebuilds every graph and carries its own label pool (~1.5 GB on density), so an
-        # over-large count from a config file OOMs the host rather than running slowly. More
-        # lanes stop paying well before here anyway.
-        ceiling = 4 * (os.cpu_count() or 1)
+        # over-large count from a config file OOMs the host rather than running slowly. Scales
+        # with allocated Slurm / worker nodes when running multi-node pricing.
+        nodes = allocated_node_count() if workers > 0 else 1
+        cores = os.cpu_count() or 1
+        ceiling = 4 * cores * nodes
         if workers > ceiling:
+            scope = f"this host's {cores}" if nodes == 1 else f"{nodes} hosts' {cores}"
             raise ValueError(
-                f"n_pricing_workers={workers} exceeds {ceiling} (4x this host's "
-                f"{os.cpu_count()} cores); each worker holds its own label pool"
+                f"n_pricing_workers={workers} exceeds {ceiling} (4x {scope} "
+                "cores); each worker holds its own label pool"
             )
         object.__setattr__(self, "n_pricing_workers", workers)
 

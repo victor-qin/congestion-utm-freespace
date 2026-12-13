@@ -1213,11 +1213,13 @@ class RestrictedMaster:
                     break
                 if row[0] == "cell":
                     has_cell_cap = True
-                else:
+                elif row[0] == "term":
                     cap = term_caps.get(row[1])
                     if cap is None:
-                        cap = self.row_index.cap(row)
+                        break
                     capacities.add(cap)
+                else:
+                    break
             else:
                 normalized_claims = claims
                 if has_cell_cap:
@@ -1262,7 +1264,7 @@ class RestrictedMaster:
         # the claim loop above.  Three preconditions first hold on this line: `index` is not
         # bound until two lines up; the `existing is not None` early return would otherwise
         # append a second entry for a column already in the pool, which the COO builder sums
-        # into the coefficient two the assertion above exists to prevent; and the backend
+        # into coefficient two instead of distinct unit claims; and the backend
         # call can raise, which would leave an index referring to a column never appended.
         #
         # `get`/`is None` rather than `setdefault([])`: the default is evaluated eagerly on

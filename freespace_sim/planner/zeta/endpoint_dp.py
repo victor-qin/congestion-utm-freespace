@@ -426,8 +426,8 @@ def _build_static_dp(
     targets = np.full((len(cells), len(offsets)), -1, dtype=np.int32)
     durations = np.zeros_like(targets)
     reverse: defaultdict[int, list[tuple[int, int, object]]] = defaultdict(list)
-    # Deduplicate duration/length Fraction checks over the <= 30 unique lattice vectors instead
-    # of repeating Fraction construction and scalar norms across ~90k–170k edges.
+    # Deduplicate duration/length Fraction checks over a few dozen unique duration/length tuples
+    # instead of repeating Fraction construction and scalar norms across ~90k–170k edges.
     step_ticks_by_durs: dict[tuple[float, ...], int] = {}
     metre_id_by_lengths: dict[tuple[float, ...], int] = {}
     unique_metres: list[Fraction] = []
@@ -1018,27 +1018,29 @@ def _certificates_with_handoff(
         else math.inf
     )
 
-    if max_table_states is not None and graph._cells is not None:
-        cached_entry = getattr(graph, "_endpoint_dp_static", None)
-        if not (
-            isinstance(cached_entry, tuple)
-            and len(cached_entry) == 2
-            and cached_entry[0] == _dp_options_key(graph)
-            and isinstance(cached_entry[1], _EndpointDPStatic)
-        ):
+    header_validated = False
+    if max_table_states is not None and graph._cells is not None and _cached_static_dp(graph) is None:
+        key = _dp_options_key(graph)
+        try:
             _validate_static_dp_header(graph)
-            assert graph.turns is not None
-            min_orig_steps = min(steps for _, _, steps in graph.origins)
-            max_orig_steps = max(steps for _, _, steps in graph.origins)
-            min_root_span = (last_departure - fg.base_step + max_orig_steps - min_orig_steps) * 4
-            min_cruise_ticks = math.ceil(
-                (graph.max_length + 1e-7) / ((1.0 + options.speed_fraction) * cfg.nominal_speed_mps)
-            )
-            min_ticks_est = min_root_span + min_cruise_ticks + 1
-            if min_ticks_est * len(graph._cells) * (len(graph.turns.allowed) - 1) > max_table_states:
-                _require(False, "table_states_exceeded")
+        except _DeclineEndpointDP as exc:
+            graph._endpoint_dp_static = (key, str(exc))  # type: ignore[attr-defined]
+            raise
+        header_validated = True
+        assert graph.turns is not None
+        min_orig_steps = min(steps for _, _, steps in graph.origins)
+        max_orig_steps = max(steps for _, _, steps in graph.origins)
+        min_root_span = (last_departure - fg.base_step + max_orig_steps - min_orig_steps) * 4
+        # Soundness relies on speed_upper_margin: every surviving edge satisfies
+        # step_ticks > nominal / (1 + speed_fraction) >= metres / ((1 + speed_fraction) * v).
+        min_cruise_ticks = math.ceil(
+            (graph.max_length + 1e-7) / ((1.0 + options.speed_fraction) * cfg.nominal_speed_mps)
+        )
+        min_ticks_est = min_root_span + min_cruise_ticks + 1
+        if min_ticks_est * len(graph._cells) * (len(graph.turns.allowed) - 1) > max_table_states:
+            _require(False, "table_states_exceeded")
 
-    dp_static = _get_static_dp(graph, deadline)
+    dp_static = _get_static_dp(graph, deadline, header_validated=header_validated)
 
     contribution = Fraction(model.air_weight) / Fraction(cfg.nominal_speed_mps)
     coeff_f = float(contribution)

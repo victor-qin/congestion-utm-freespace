@@ -3858,6 +3858,25 @@ def test_endpoint_dp_p2_static_cache_and_active_propagate_bit_exact(
         ep_mod._get_static_dp(timed_out_graph, time.perf_counter() - 1.0)
     assert getattr(timed_out_graph, "_endpoint_dp_static", None) is None
 
+    # Pre-guard on min_ticks_est declines before building static DP topology when _cells is warm.
+    preguard_graph = ZetaGraph(
+        fg, cfg, row_index, replace(opts, endpoint_dp_max_states=1),
+    )
+    _ = preguard_graph.cells
+    preguard_out = run_endpoint_dp_check(
+        preguard_graph, {}, SearchSettings(model, params.epsilon, seed0.delay_s + 20.0, gain_stop=0.001),
+    )
+    assert preguard_out.declined_reason == "table_states_exceeded"
+    assert getattr(preguard_graph, "_endpoint_dp_static", None) is None
+    assert preguard_graph.turns is not None
+    exact_cap_graph = ZetaGraph(
+        fg, cfg, row_index, replace(opts, endpoint_dp_max_states=out_cached.suffix_bound.table_states),  # type: ignore[union-attr]
+    )
+    exact_cap_out = run_endpoint_dp_check(
+        exact_cap_graph, {}, SearchSettings(model, params.epsilon, seed0.delay_s + 20.0, gain_stop=0.001),
+    )
+    assert exact_cap_out.declined_reason is None
+
 
 @pytest.mark.parametrize(
     "connection_mode,connection_radius_m,forward_cruise",
@@ -3873,7 +3892,7 @@ def test_endpoint_dp_p2_static_cache_and_active_propagate_bit_exact(
 def test_stage3_compiled_reverse_dijkstra_and_wall_fast_parts_bit_exact(
     connection_mode: str, connection_radius_m: float, forward_cruise: bool,
 ) -> None:
-    """Compiled Numba reverse_distances, flat_aabb wall checks, and parent-chain A* match reference."""
+    """Compiled Numba reverse_distances, flat_aabb wall checks, and seed_routes match reference."""
     import heapq
     import math
     from freespace_sim.planner.zeta.hub_distance import reverse_distances
@@ -3900,10 +3919,12 @@ def test_stage3_compiled_reverse_dijkstra_and_wall_fast_parts_bit_exact(
     terms = [(req.dest, dest_hub), (blocker_pt, foreign_hub)]
     params = ColGenParams(solver="highs", turn_below_90=True, max_air_overrun_hops=6)
     fg = build_flight_graph(req, cfg, terms, params)
-    # Remove one isolated cell's bridge so an unreachable pocket exists inside corridor_cells.
-    corridor = set(fg.corridor_cells)
-    corridor.add((10_000, 0))
-    fg_pocket = replace(fg, corridor_cells=frozenset(corridor))
+    # Add an isolated unreachable pocket inside corridor_cells for both the dense 2D grid
+    # (q_span * r_span <= 1_000_000) and the sparse dict fallback (q_span * r_span > 1_000_000).
+    corridor_dense = set(fg.corridor_cells) | {(60, 60)}
+    corridor_sparse = set(fg.corridor_cells) | {(20_000, 100)}
+    fg_dense = replace(fg, corridor_cells=frozenset(corridor_dense))
+    fg_sparse = replace(fg, corridor_cells=frozenset(corridor_sparse))
     row_index = network_mod.RowIndex()
     row_index.register_terminal(dest_hub)
     row_index.register_terminal(foreign_hub)
@@ -3918,17 +3939,20 @@ def test_stage3_compiled_reverse_dijkstra_and_wall_fast_parts_bit_exact(
         persistent_timing_cache=True,
     )
     opts_uncached = replace(opts_cached, leg_cache=False, persistent_timing_cache=False)
-    g_cached = ZetaGraph(fg_pocket, cfg, row_index, opts_cached)
-    g_uncached = ZetaGraph(fg_pocket, cfg, row_index, opts_uncached)
+    g_cached = ZetaGraph(fg_dense, cfg, row_index, opts_cached)
+    g_sparse = ZetaGraph(fg_sparse, cfg, row_index, opts_cached)
+    g_uncached = ZetaGraph(fg_dense, cfg, row_index, opts_uncached)
 
-    # Verify compiled reverse_distances matches pure-Python reference (including >1M span fallback).
+    # Verify compiled reverse_distances matches pure-Python reference on both grid and sparse fallback.
     num, den = g_cached.pitch.as_integer_ratio()
     sq = (num * 1_000_000) ** 2
     step_offsets = [(q, r, math.isqrt((q * q + q * r + r * r) * sq) // den) for q, r in g_cached._offsets]
     for _di, goal in g_cached.destinations[:4]:
-        got = reverse_distances(g_cached, goal, None)
-        assert got is not None
-        assert (10_000, 0) not in got
+        got_dense = reverse_distances(g_cached, goal, None)
+        got_sparse = reverse_distances(g_sparse, goal, None)
+        assert got_dense is not None and got_sparse is not None
+        assert (60, 60) not in got_dense and (20_000, 100) not in got_sparse
+        assert got_dense == got_sparse
         ref = {goal: 0}
         pq = [(0, goal)]
         while pq:
@@ -3942,7 +3966,7 @@ def test_stage3_compiled_reverse_dijkstra_and_wall_fast_parts_bit_exact(
                     if cand < ref.get(prev_c, math.inf):
                         ref[prev_c] = cand
                         heapq.heappush(pq, (cand, prev_c))
-        assert got == ref
+        assert got_dense == ref
 
     # Verify wall-filtered parts and parent-chain seed_routes match leg_cache=False bit-for-bit.
     model = cost_model(cfg, params)
@@ -3983,7 +4007,14 @@ def test_stage3_master_add_column_fast_path_preserves_validation_and_bindability
     assert master_fast.bindable_rows == master_slow.bindable_rows == frozenset({c1})
     assert master_fast._claim_capacities == master_slow._claim_capacities == {1, 2}
 
-    # Unknown terminal still raises KeyError even via frozenset[RowKey] fast path.
+    # Unknown terminal still raises KeyError even via frozenset[RowKey] fast path,
+    # leaving pool state unchanged, while mixed invalid claims deterministically normalize first.
     bad_term = RowKey.term("missing_hub", 1)
     with pytest.raises(KeyError, match="missing_hub"):
         master_fast.add_column(Column(1, 1, 0, 0, None, ((0, 0), (1, 0)), 0.0, frozenset({bad_term})))
+    assert len(master_fast.columns) == 2
+    with pytest.raises(ValueError, match="unknown capacity-row kind"):
+        master_fast.add_column(
+            Column(1, 1, 0, 0, None, ((0, 0), (1, 0)), 0.0, frozenset({bad_term, ("bogus",)})),  # type: ignore[arg-type]
+        )
+    assert len(master_fast.columns) == 2

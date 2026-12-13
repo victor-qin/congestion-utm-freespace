@@ -118,7 +118,7 @@ def warm_hub_distance() -> None:
 
 def _get_reverse_graph(
     graph: ZetaGraph,
-) -> tuple[frozenset[Cell], tuple[Cell, ...], dict[Cell, int], np.ndarray, np.ndarray]:
+) -> tuple[tuple[Cell, ...], dict[Cell, int], np.ndarray, np.ndarray]:
     """
     Build or reuse an indexed int32 predecessor table and int64 step lengths for reverse Dijkstra.
 
@@ -128,7 +128,7 @@ def _get_reverse_graph(
 
     Return
     --------
-    - output (tuple): cached ``(cells_set, cells_tuple, cell_to_idx, incoming, step_um)``.
+    - output (tuple): cached ``(cells_tuple, cell_to_idx, incoming, step_um)``.
     """
     cells_set = graph.cells
     cached = getattr(graph, "_hub_reverse_graph", None)
@@ -138,7 +138,7 @@ def _get_reverse_graph(
         and cached[5] == graph._offsets
         and cached[6] == graph.pitch
     ):
-        return cached[:5]
+        return cached[1:5]
 
     cells_tuple = tuple(cells_set)
     n_cells = len(cells_tuple)
@@ -187,7 +187,7 @@ def _get_reverse_graph(
         offsets,
         graph.pitch,
     )
-    return cells_set, cells_tuple, cell_to_idx, incoming, step_um
+    return cells_tuple, cell_to_idx, incoming, step_um
 
 
 def reverse_distances(
@@ -195,6 +195,9 @@ def reverse_distances(
 ) -> dict[Cell, int] | None:
     """
     Minimize the sum of downward-rounded leg lengths over a superset of legal continuations.
+
+    Checks ``deadline`` both before and after reverse-graph construction prior to launching
+    the compiled Dijkstra kernel so a slow table build does not overrun the call deadline.
 
     Parameters
     ------------
@@ -210,7 +213,9 @@ def reverse_distances(
         return {}
     if deadline is not None and time.perf_counter() >= deadline:
         return None
-    _, cells_tuple, cell_to_idx, incoming, step_um = _get_reverse_graph(graph)
+    cells_tuple, cell_to_idx, incoming, step_um = _get_reverse_graph(graph)
+    if deadline is not None and time.perf_counter() >= deadline:
+        return None
     goal_idx = cell_to_idx[goal]
     dist = _reverse_dijkstra_njit(goal_idx, incoming, step_um)
     reachable = np.flatnonzero(dist >= 0)
@@ -255,6 +260,7 @@ class HubDistanceBound(LatticeDistanceBound):
     - tables (dict[Cell, dict[Cell, int]]): raw distances cached on this graph across LP rounds.
     - deadline (float | None): deadline of this pricing call.
     - interrupted (bool): whether an on-demand table build hit the call deadline.
+    - _remaining_cache (dict[tuple[Cell, Cell], float]): per-call guarded remaining-distance memo.
     """
 
     def __init__(self, graph: ZetaGraph, correction_m: float, deadline: float | None) -> None:

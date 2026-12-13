@@ -658,7 +658,7 @@ def _worker_main(
     conn: Connection, worker: int, params: ColGenParams,
     native_artifact: tuple[str, str] | None = None,
     warm_ep_dp: bool = False,
-    warm_hub: bool = True,
+    warm_hub: bool = False,
 ) -> None:
     """Keep owned graphs alive and stream each flight result to the parent.
 
@@ -939,6 +939,11 @@ class ZetaPricingPool:
         started = time.perf_counter()
         self._channels = []
         ctx = mp.get_context("spawn")
+
+        def _check_startup_deadline() -> None:
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise _PoolFailure("deadline", "deadline expired during worker startup")
+
         try:
             native_artifact = None
             if any(getattr(definition[3], "compiled_loop", False)
@@ -953,8 +958,7 @@ class ZetaPricingPool:
                 for definition in self._definitions.values()
             )
             if warm_hub:
-                if deadline is not None and time.perf_counter() >= deadline:
-                    raise _PoolFailure("deadline", "deadline expired during worker startup")
+                _check_startup_deadline()
                 from ..zeta.hub_distance import warm_hub_distance
                 warm_hub_distance()
             warm_ep_dp = any(
@@ -962,13 +966,11 @@ class ZetaPricingPool:
                 for definition in self._definitions.values()
             )
             if warm_ep_dp:
-                if deadline is not None and time.perf_counter() >= deadline:
-                    raise _PoolFailure("deadline", "deadline expired during worker startup")
+                _check_startup_deadline()
                 from ..zeta.endpoint_dp import warm_endpoint_dp
                 warm_endpoint_dp()
             for worker in range(self._n_workers):
-                if deadline is not None and time.perf_counter() >= deadline:
-                    raise _PoolFailure("deadline", "deadline expired during worker startup")
+                _check_startup_deadline()
                 parent_conn, child_conn = ctx.Pipe()
                 worker_args: tuple[Any, ...] = (
                     child_conn, worker, self._params, native_artifact, warm_ep_dp, warm_hub

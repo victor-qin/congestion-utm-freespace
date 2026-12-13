@@ -533,10 +533,14 @@ def test_anyangle_connection_set_controls_search_and_column_admission(
     with pytest.raises(ValueError, match="connection_mode"):
         replace(options, connection_mode="unknown")
 
+    from freespace_sim.planner.zeta.hub_distance import HubDistanceBound
     from freespace_sim.planner.zeta.lattice_bound import (
         LatticeDistanceBound, lattice_distance_lower,
     )
-    distance_bound = LatticeDistanceBound.build(graph, cost_model(cfg, params), {})
+    hub_bound = LatticeDistanceBound.build(graph, cost_model(cfg, params), {})
+    assert isinstance(hub_bound, HubDistanceBound)
+    lattice_only_graph = ZetaGraph(fg, cfg, RowIndex(), replace(options, hub_distance=False))
+    distance_bound = LatticeDistanceBound.build(lattice_only_graph, cost_model(cfg, params), {})
     supported = connection_mode == "hex12" or (connection_mode == "full" and radius == 240.0)
     assert (distance_bound is not None) is supported
     if supported:

@@ -2,6 +2,17 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
+- 2026-12-12T16:35Z [CODE/TOOL] Extending Endpoint DP and `SuffixTableBound` to multi-destination
+  inbound terminal hubs (`dest_terminal is not None`) requires three invariants or bounds silently
+  corrupt and legal hub arrivals are dropped: (1) apply arrival-role `is_last=True` edge geometry
+  only on the final link (`next_offset is None`), never on intermediate links of a `>=2`-link suffix;
+  (2) bake per-destination fold deltas `dest_fold[di] - min_dest_fold` into destination seed ticks
+  while `SuffixTableBound` uses `min_dest_fold` on `terminal=False` prefixes and exact
+  `pair_fold_m[(oi, di, goal)]` on `terminal=True` arrivals; and (3) initialize `best_prefix` with
+  `origin_pos = (origin_rows & positive_keys) - stage_suffix_keys` and admit `"term"` capacity duals
+  alongside `"cell"` duals. Files: `freespace_sim/planner/zeta/endpoint_dp.py`,
+  `tests/test_zeta_search.py`.
+
 - 2026-12-09T21:45Z [CODE/TOOL] Combining a reverse suffix DP table (such as the 1-leg Endpoint DP
   `SuffixTableBound`, which charges final Link `L` union customer hover) with Zeta*'s accumulated
   prefix `positive_paid` double-counts 4D buffered cell/time rows shared across `(Link L-1, Link L)`

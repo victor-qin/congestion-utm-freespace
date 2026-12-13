@@ -109,7 +109,13 @@ _UPLOAD_TIMEOUT_S = 3600
 _SBATCH_TIMEOUT_S = 60
 _LOCK_TIMEOUT_S = 300
 _GPU_PROBE_WAIT_S = 600
-_TOML_TYPES = {"str": (str,), "bool": (bool,), "int": (int,), "float": (int, float)}
+_TOML_TYPES = {
+    "str": (str,),
+    "bool": (bool,),
+    "int": (int,),
+    "float": (int, float),
+    "int | None": (int, type(None)),
+}
 
 
 class SuperCloudError(RuntimeError):
@@ -128,6 +134,17 @@ class Caps:
 
     Per-job limits bound one submission. The totals bound all agent jobs (running plus pending)
     together, counted from the cluster queue at submit time; the user's own jobs are not counted.
+
+    Attributes
+    ------------
+    - max_cores_per_job (int): maximum CPU cores requested by a single job.
+    - max_gpus_per_job (int): maximum GPUs requested by a single job.
+    - max_hours_per_job (float): maximum wall-clock hours requested by a single job.
+    - max_jobs (int): maximum concurrent running plus pending agent jobs.
+    - max_cores_total (int): maximum total cores across all queued agent jobs.
+    - max_gpus_total (int): maximum total GPUs across all queued agent jobs.
+    - max_nodes_per_job (int | None): optional per-job node cap (>= 1) accepted for user TOML
+      compatibility; every submitted job requests a single node (--nodes=1).
     """
 
     max_cores_per_job: int
@@ -136,6 +153,7 @@ class Caps:
     max_jobs: int
     max_cores_total: int
     max_gpus_total: int
+    max_nodes_per_job: int | None = None
 
 
 @dataclass(frozen=True)
@@ -214,6 +232,10 @@ def load_config(path: Path) -> SuperCloudConfig:
         raise SuperCloudError(f"{path} is malformed: {exc!r}") from exc
     _check_types(cfg, path)
     _check_types(cfg.caps, path)
+    if cfg.caps.max_nodes_per_job is not None and cfg.caps.max_nodes_per_job < 1:
+        raise SuperCloudError(
+            f"{path}: max_nodes_per_job = {cfg.caps.max_nodes_per_job!r} must be >= 1"
+        )
     if not cfg.remote_root.startswith("/"):
         raise SuperCloudError(f"{path}: remote_root must be absolute, got {cfg.remote_root!r}")
     return cfg

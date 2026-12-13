@@ -87,6 +87,8 @@ def test_check_request_enforces_caps(req, cfg, refusal):
     ("max_jobs", "true"),               # bool is an int subclass
     ("remote_root", '"~/agent-runs"'),  # shell quoting would keep the "~" literal
     ("max_jobs", ""),                   # TOML syntax error
+    ("max_nodes_per_job", "0"),         # optional node cap must be >= 1 when set
+    ("max_nodes_per_job", '"1"'),       # string node cap must fail type validation
 ])
 def test_load_config_rejects_malformed_settings(tmp_path, key, value):
     top = {"host": '"supercloud"', "remote_root": '"/home/gridsan/u/agent-runs"',
@@ -101,8 +103,12 @@ def test_load_config_rejects_malformed_settings(tmp_path, key, value):
                         + "".join(f"{k} = {v}\n" for k, v in caps.items()))
 
     write(top, caps)
-    assert sc.load_config(path).caps.max_jobs == 6
-    write({**top, key: value} if key in top else top, {**caps, key: value} if key in caps else caps)
+    loaded_default = sc.load_config(path)
+    assert loaded_default.caps.max_jobs == 6 and loaded_default.caps.max_nodes_per_job is None
+    write(top, {**caps, "max_nodes_per_job": "1"})
+    assert sc.load_config(path).caps.max_nodes_per_job == 1
+    bad_caps = {**caps, key: value} if (key in caps or key == "max_nodes_per_job") else caps
+    write({**top, key: value} if key in top else top, bad_caps)
     with pytest.raises(sc.SuperCloudError):
         sc.load_config(path)
 

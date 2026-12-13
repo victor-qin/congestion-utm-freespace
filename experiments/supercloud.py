@@ -134,6 +134,17 @@ class Caps:
 
     Per-job limits bound one submission. The totals bound all agent jobs (running plus pending)
     together, counted from the cluster queue at submit time; the user's own jobs are not counted.
+
+    Attributes
+    ------------
+    - max_cores_per_job (int): maximum CPU cores requested by a single job.
+    - max_gpus_per_job (int): maximum GPUs requested by a single job.
+    - max_hours_per_job (float): maximum wall-clock hours requested by a single job.
+    - max_jobs (int): maximum concurrent running plus pending agent jobs.
+    - max_cores_total (int): maximum total cores across all queued agent jobs.
+    - max_gpus_total (int): maximum total GPUs across all queued agent jobs.
+    - max_nodes_per_job (int | None): optional per-job node cap (>= 1) accepted for user TOML
+      compatibility; every submitted job requests a single node (--nodes=1).
     """
 
     max_cores_per_job: int

@@ -31,6 +31,7 @@ from multiprocessing.process import BaseProcess
 from types import TracebackType
 from typing import Any
 
+from ...types import OperationalIntent
 from .network import RowKey
 from .objective import cost_model
 from .params import ColGenParams
@@ -73,6 +74,30 @@ class ZetaSeedResult:
     reason: str
 
 
+def _shift_claims(claims: frozenset[RowKey], delta_steps: int) -> frozenset[RowKey]:
+    """
+    Shift every spatial or terminal RowKey time step forward by ``delta_steps``.
+
+    Parameters
+    ------------
+    - claims (frozenset[RowKey]): base-departure reservation keys.
+    - delta_steps (int): positive departure step offset.
+
+    Return
+    --------
+    - output (frozenset[RowKey]): RowKeys shifted forward by ``delta_steps`` time steps.
+    """
+    return frozenset(
+        tuple.__new__(
+            RowKey,
+            (row[0], row[1], row[2], row[3], row[4] + delta_steps)
+            if row[0] == "cell"
+            else (row[0], row[1], row[2] + delta_steps),
+        )
+        for row in claims
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _WireSeedResult:
     """Compact IPC wire form of ``ZetaSeedResult`` avoiding repeated seed-ladder RowKeys.
@@ -106,15 +131,7 @@ class _WireSeedResult:
             cache_key = (base_idx, delta_steps)
             claims = shifted_claims_cache.get(cache_key)
             if claims is None:
-                claims = frozenset(
-                    tuple.__new__(
-                        RowKey,
-                        (row[0], row[1], row[2], row[3], row[4] + delta_steps)
-                        if row[0] == "cell"
-                        else (row[0], row[1], row[2] + delta_steps),
-                    )
-                    for row in base_col.claims
-                )
+                claims = _shift_claims(base_col.claims, delta_steps)
                 shifted_claims_cache[cache_key] = claims
             columns.append(
                 Column(
@@ -142,7 +159,7 @@ def _is_power_of_two(value: float) -> bool:
 def _can_shift_seed_ladder(
     graph: ZetaGraph,
     primary: Column,
-    primary_intent: Any,
+    primary_intent: OperationalIntent,
     max_delta_steps: int,
 ) -> bool:
     """Verify that shifting ``primary`` by integer steps preserves exact timings and claims.
@@ -170,7 +187,14 @@ def _can_shift_seed_ladder(
     if not _is_power_of_two(dt):
         return False
     snap = float(graph.options.arrival_snap_s)
-    if snap != 0.0 and not (_is_power_of_two(snap) and (dt / snap).is_integer()):
+    hover_s = float(graph.cfg.hover_time_s)
+    if not (
+        _is_power_of_two(snap)
+        and (dt / snap).is_integer()
+        and math.isfinite(hover_s)
+        and hover_s >= 0.0
+        and (hover_s / snap).is_integer()
+    ):
         return False
     shift_s = max_delta_steps * dt
     max_t_end = max((float(v.t_end) for v in primary_intent.volumes), default=0.0) + shift_s
@@ -182,35 +206,28 @@ def _can_shift_seed_ladder(
 
     path = primary.cell_path
     n_edges = len(path) - 1
-    part_count_total = 0
+    vol_idx = 1
+    non_dyadic_intermediate: set[int] = set()
     sf = float(graph.options.speed_fraction)
     for idx in range(n_edges):
         parts = graph.parts(path[idx], path[idx + 1], idx == 0, idx + 1 == n_edges)
         if parts is None:
             return False
-        part_count_total += len(parts)
-        if snap > 0.0:
-            nominal = math.fsum(p.duration for p in parts)
-            grid_pos = nominal / snap
-            rounded_grid = round(grid_pos)
-            nearest = rounded_grid * snap
-            if abs(abs(grid_pos - rounded_grid) - 0.5) <= 1e-5:
-                return False
-            if (
-                nominal / (1.0 + sf) >= nearest - 1e-5
-                or nominal / (1.0 - sf) <= nearest + 1e-5
-            ):
-                return False
-    if len(primary_intent.volumes) != part_count_total + 2:
-        return False
-
-    # Check intermediate vs endpoint boundaries for exact dyadic period stability.
-    vol_idx = 1
-    non_dyadic_intermediate: set[int] = set()
-    for idx in range(n_edges):
-        parts = graph.parts(path[idx], path[idx + 1], idx == 0, idx + 1 == n_edges)
-        assert parts is not None
+        nominal = math.fsum(p.duration for p in parts)
+        grid_pos = nominal / snap
+        rounded_grid = round(grid_pos)
+        nearest = rounded_grid * snap
+        if abs(abs(grid_pos - rounded_grid) - 0.5) <= 1e-5:
+            return False
+        if (
+            nominal / (1.0 + sf) >= nearest - 1e-5
+            or nominal / (1.0 - sf) <= nearest + 1e-5
+        ):
+            return False
         nsub = len(parts)
+        if vol_idx + nsub + 1 > len(primary_intent.volumes):
+            return False
+        # Check intermediate vs endpoint boundaries for exact dyadic period stability.
         if nsub > 1 and (nsub & (nsub - 1)) != 0:
             for k in range(nsub):
                 v_i = vol_idx + k
@@ -226,6 +243,8 @@ def _can_shift_seed_ladder(
                         return False
                     non_dyadic_intermediate.add(v_i)
         vol_idx += nsub
+    if vol_idx + 1 != len(primary_intent.volumes):
+        return False
 
     for v_i, vol in enumerate(primary_intent.volumes):
         for bound_t in (float(vol.t_start), float(vol.t_end)):
@@ -289,6 +308,7 @@ def _build_seed_columns_internal(
     provided_primary_idx: int | None = None
 
     def _intern_base(col: Column) -> int:
+        """Assign or reuse a compact base-column table index for wire serialization."""
         idx = base_idx_by_col.get(col)
         if idx is None:
             idx = len(base_columns)
@@ -332,15 +352,7 @@ def _build_seed_columns_internal(
                 departure = primary_col.departure_step + delta_steps
                 if departure < base_step or departure > latest_step:
                     continue
-                shifted_claims = frozenset(
-                    tuple.__new__(
-                        RowKey,
-                        (row[0], row[1], row[2], row[3], row[4] + delta_steps)
-                        if row[0] == "cell"
-                        else (row[0], row[1], row[2] + delta_steps),
-                    )
-                    for row in primary_col.claims
-                )
+                shifted_claims = _shift_claims(primary_col.claims, delta_steps)
                 delay_s = model.evaluate(
                     ground_s=(departure - base_step) * dt,
                     air_hold_s=air_hold_s,
@@ -805,7 +817,6 @@ class ZetaPricingPool:
         self._drops: list[set[int]] = [set() for _ in range(self._n_workers)]
         # Latest measured pricing sweep seconds per flight (seed times excluded so R1 reuses seeded graphs/columns).
         self._cost: dict[int, float] = {}
-        self._priced = False
         self.graphs_released = 0
         self._rss: dict[int, int] = {}
         self._uid = uuid.uuid4().hex
@@ -1210,7 +1221,6 @@ class ZetaPricingPool:
                 if unsettled and deadline is not None and time.perf_counter() >= deadline:
                     raise _PoolFailure("deadline", "deadline expired waiting for pricing or cleanup")
             self._busy = False
-            self._priced = self._priced or operation == "sweep"
         except _PoolFailure as exc:
             failure, detail = exc.code, str(exc)
             self._poisoned = f"{failure}: {detail}"

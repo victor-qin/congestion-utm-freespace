@@ -2686,6 +2686,7 @@ def test_reverse_distances_on_directed_corridor(forward: bool) -> None:
 def _endpoint_dp_corridor_graph(
     *,
     dest_q: int = 18,
+    dest_r: int = 0,
     max_ground_delay_s: float = 36.0,
     overrun_hops: int = 6,
     price_snap: bool = True,
@@ -2694,10 +2695,14 @@ def _endpoint_dp_corridor_graph(
     connection_mode: str = "hex12",
     connection_radius_m: float = 480.0,
     forward_cruise: bool = False,
+    direction: str = "outbound",
+    customer_offset: tuple[float, float] = (0.0, 0.0),
+    require_cython: bool = True,
 ) -> tuple[ZetaGraph, ColGenParams]:
-    """Build an origin-hub-to-customer ZetaGraph exercising Endpoint DP and SuffixTableBound."""
+    """Build an outbound or inbound ZetaGraph exercising Endpoint DP and SuffixTableBound."""
     pytest.importorskip("numba")
-    pytest.importorskip("Cython")
+    if require_cython:
+        pytest.importorskip("Cython")
     cfg = SimConfig(
         planner="colgen",
         flight_levels_m=(100.0,),
@@ -2714,14 +2719,20 @@ def _endpoint_dp_corridor_graph(
         return vec(x + 6_000.0, y + 6_000.0, cfg.ground_level_m)
 
     hub = Terminal("endpoint_dp_hub#0", capacity=40, radius=180.0)
-    req = FlightRequest(101, pt((0, 0)), pt((dest_q, 0)), 200.0, 200.0, origin_terminal=hub, dest_terminal=None)
+    customer_pt = pt((dest_q, dest_r)) + vec(*customer_offset, 0.0)
+    if direction == "outbound":
+        req = FlightRequest(101, pt((0, 0)), customer_pt, 200.0, 200.0, origin_terminal=hub, dest_terminal=None)
+        terms = [(req.origin, hub)]
+    else:
+        req = FlightRequest(202, customer_pt, pt((0, 0)), 200.0, 200.0, origin_terminal=None, dest_terminal=hub)
+        terms = [(req.dest, hub)]
     params = ColGenParams(
         solver="highs",
         turn_below_90=True,
         zeta_pricing_gain_stop=0.001,
         max_air_overrun_hops=overrun_hops,
     )
-    fg = build_flight_graph(req, cfg, [(req.origin, hub)], params)
+    fg = build_flight_graph(req, cfg, terms, params)
     row_index = network_mod.RowIndex()
     row_index.register_terminal(hub)
     opts = ZetaOptions(
@@ -3198,8 +3209,10 @@ def test_endpoint_dp_and_hub_distance_support_forward_wider_walks(
     assert res_tight.endpoint_dp_stops == 1
 
 
-def test_min_iterations_validation_and_enforcement() -> None:
+def test_min_iterations_validation_and_enforcement(monkeypatch) -> None:
     """ColGenParams.min_iterations validates bounds and defers lp_gap early exit until reached."""
+    from freespace_sim.planner.colgen import zeta_solver
+
     with pytest.raises(ValueError, match="min_iterations"):
         ColGenParams(min_iterations=0)
     with pytest.raises(ValueError, match="min_iterations"):
@@ -3214,6 +3227,71 @@ def test_min_iterations_validation_and_enforcement() -> None:
     restored = object.__new__(ColGenParams)
     restored.__setstate__(state)
     assert restored.min_iterations == 1
+
+    # Solver enforcement: when R1 already satisfies a loose lp_gap while finding improving columns,
+    # min_iterations=1 stops in round 1 with lp_gap whereas min_iterations=2 runs a second round;
+    # uncontested convergence (0 proposals) still terminates in round 1 even with min_iterations=2.
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        max_ground_delay_s=8.0,
+    )
+
+    def pt(cell: tuple[int, int]):
+        """Map axial coordinates into the minimal test airspace."""
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x + 2_000.0, y + 2_000.0, cfg.ground_level_m)
+
+    req1 = FlightRequest(1, pt((0, 0)), pt((2, 0)), 0.0, 0.0)
+    solve_params = ColGenParams(
+        solver="highs",
+        max_air_overrun_hops=0,
+        seed_ladder_steps=0,
+        time_limit_s=10.0,
+        ip_time_limit_s=1.0,
+        ip_reserve_s=2.0,
+        iteration_ip_time_limit_s=0.0,
+        max_iterations=4,
+        lp_gap=0.01,
+        gap_metric="revenue",
+    )
+    opts = ZetaOptions(backend="reference", early_return=True)
+    free = zeta_solver.solve_zeta([req1], cfg, (), solve_params, options=opts)
+    delayed = replace(free.columns[1], departure_step=2)
+    seeded_params = replace(solve_params, seed_nominal_routes=False)
+    res_min1 = zeta_solver.solve_zeta(
+        [req1], cfg, (), replace(seeded_params, min_iterations=1), options=opts, seed_columns={1: [delayed]},
+    )
+    assert res_min1.stats["termination_reason"] == "lp_gap"
+    assert res_min1.stats["iterations"] == 1
+    assert res_min1.stats["history"][0]["new_columns"] == 1
+    res_min2 = zeta_solver.solve_zeta(
+        [req1], cfg, (), replace(seeded_params, min_iterations=2), options=opts, seed_columns={1: [delayed]},
+    )
+    assert res_min2.stats["iterations"] == 2
+    assert res_min2.stats["termination_reason"] == "converged"
+    res_conv = zeta_solver.solve_zeta(
+        [req1], cfg, (), replace(solve_params, min_iterations=2), options=opts,
+    )
+    assert res_conv.stats["termination_reason"] == "converged"
+    assert res_conv.stats["iterations"] == 1
+
+    # Incomplete zero-proposal sweep whose dual bound already meets lp_gap terminates as lp_gap
+    # even when min_iterations has not been reached.
+    real_price = zeta_solver.price_zeta
+
+    def capped_zero_proposals(*args, **kwargs):
+        """Return an incomplete empty-proposal result whose upper bound satisfies lp_gap."""
+        res = real_price(*args, **kwargs)
+        return replace(res, column=None, complete=False, reason="test_cap", upper_bound=1.0)
+
+    monkeypatch.setattr(zeta_solver, "price_zeta", capped_zero_proposals)
+    res_inc = zeta_solver.solve_zeta(
+        [req1], cfg, (), replace(solve_params, min_iterations=2), options=opts,
+    )
+    assert res_inc.stats["termination_reason"] == "lp_gap"
+    assert res_inc.stats["iterations"] == 1
 
 
 def test_endpoint_dp_p1_soundness_bugs(monkeypatch) -> None:
@@ -3512,8 +3590,6 @@ def test_endpoint_dp_supports_inbound_customer_to_hub_across_walks(
     connection_mode: str, connection_radius_m: float,
 ) -> None:
     """Inbound customer-to-hub multi-destination flights get exact Endpoint DP certificates and SuffixTableBound."""
-    pytest.importorskip("numba")
-    pytest.importorskip("Cython")
     from freespace_sim.planner.zeta.compact import _RowTable
     from freespace_sim.planner.zeta.endpoint_dp import build_suffix_table_bound, run_endpoint_dp_check
     from freespace_sim.planner.zeta.model import SearchSettings
@@ -3521,69 +3597,21 @@ def test_endpoint_dp_supports_inbound_customer_to_hub_across_walks(
     from freespace_sim.planner.zeta.timing import edge_end_times
     from freespace_sim.volumes import Volume4D
 
-    cfg = SimConfig(
-        planner="colgen",
-        flight_levels_m=(100.0,),
-        airspace_ceiling_m=125.0,
-        region_size_m=(30_000.0, 30_000.0),
-        terminal_airspace_always_active=True,
+    graph, params = _endpoint_dp_corridor_graph(
+        dest_q=24,
+        dest_r=2,
         max_ground_delay_s=16.0,
-        max_detour_factor=4.0,
-    )
-
-    def pt(cell: tuple[int, int]):
-        """Map axial hex coordinates into the test region."""
-        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
-        return vec(x + 6_000.0, y + 6_000.0, cfg.ground_level_m)
-
-    hub = Terminal("inbound_dp_hub#0", capacity=40, radius=180.0)
-    # Offset customer start slightly off hex center to test nonzero customer origin fold.
-    origin_pt = pt((24, 2)) + vec(15.0, -10.0, 0.0)
-    dest_pt = pt((0, 0))
-    req = FlightRequest(202, origin_pt, dest_pt, 200.0, 200.0, origin_terminal=None, dest_terminal=hub)
-    params = ColGenParams(
-        solver="highs",
-        turn_below_90=True,
-        zeta_pricing_gain_stop=0.001,
-        max_air_overrun_hops=6,
-    )
-    fg = build_flight_graph(req, cfg, [(req.dest, hub)], params)
-    assert fg.origin_terminal is None and fg.dest_terminal is not None
-    row_index = network_mod.RowIndex()
-    row_index.register_terminal(hub)
-    opts = ZetaOptions(
+        overrun_hops=6,
+        endpoint_dp_after=4,
         connection_mode=connection_mode,
         connection_radius_m=connection_radius_m,
         forward_cruise=True,
-        traversal="best_first",
-        lattice_distance_bound=True,
-        hub_distance=True,
-        lazy_successors=True,
-        expire_history=True,
-        history_dominance=True,
-        strong_history_dominance=True,
-        history_group_skips=True,
-        merge_equivalent_histories=True,
-        merge_shorter_histories=True,
-        backend="compiled",
-        compiled_loop=True,
-        compiled_history=True,
-        route_coverage_cache=True,
-        compiled_route_coverage=True,
-        native_state_index=True,
-        leg_cache=True,
-        persistent_timing_cache=True,
-        arrival_snap_s=1.0,
-        speed_fraction=0.05,
-        early_return=True,
-        turn_below_90=True,
-        price_snap=True,
-        queue_destination_check=True,
-        endpoint_dp_check=True,
-        endpoint_dp_after=4,
-        endpoint_dp_table_handoff=True,
+        direction="inbound",
+        customer_offset=(15.0, -10.0),
     )
-    graph = ZetaGraph(fg, cfg, row_index, opts)
+    fg, cfg, row_index, opts = graph.fg, graph.cfg, graph.row_index, graph.options
+    hub = fg.dest_terminal
+    assert fg.origin_terminal is None and hub is not None
     assert len(graph.origins) == 1 and len(graph.destinations) >= 10
     model = cost_model(cfg, params)
     seeds = graph.seed_columns(params)
@@ -3714,7 +3742,6 @@ def test_endpoint_dp_p2_static_cache_and_active_propagate_bit_exact(
     direction: str, connection_mode: str, connection_radius_m: float,
 ) -> None:
     """Cached _EndpointDPStatic, footprint filtering, and active propagate match fresh unpruned builds across rounds."""
-    pytest.importorskip("numba")
     from freespace_sim.planner.zeta import endpoint_dp as ep_mod
     from freespace_sim.planner.zeta.endpoint_dp import (
         INF,
@@ -3723,65 +3750,20 @@ def test_endpoint_dp_p2_static_cache_and_active_propagate_bit_exact(
     )
     from freespace_sim.planner.zeta.model import SearchSettings
 
-    cfg = SimConfig(
-        planner="colgen",
-        flight_levels_m=(100.0,),
-        airspace_ceiling_m=125.0,
-        region_size_m=(30_000.0, 30_000.0),
-        terminal_airspace_always_active=True,
+    warm_graph, params = _endpoint_dp_corridor_graph(
+        dest_q=24,
+        dest_r=2,
         max_ground_delay_s=16.0,
-        max_detour_factor=4.0,
-    )
-
-    def pt(cell: tuple[int, int]):
-        """Map axial hex coordinates into the test region."""
-        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
-        return vec(x + 6_000.0, y + 6_000.0, cfg.ground_level_m)
-
-    hub = Terminal("p2_hub#0", capacity=40, radius=180.0)
-    if direction == "outbound":
-        req = FlightRequest(301, pt((0, 0)), pt((24, 2)), 200.0, 200.0, origin_terminal=hub, dest_terminal=None)
-        terms = [(req.origin, hub)]
-    else:
-        req = FlightRequest(302, pt((24, 2)) + vec(12.0, -9.0, 0.0), pt((0, 0)), 200.0, 200.0, origin_terminal=None, dest_terminal=hub)
-        terms = [(req.dest, hub)]
-    params = ColGenParams(
-        solver="highs",
-        turn_below_90=True,
-        zeta_pricing_gain_stop=0.001,
-        max_air_overrun_hops=6,
-    )
-    fg = build_flight_graph(req, cfg, terms, params)
-    row_index = network_mod.RowIndex()
-    row_index.register_terminal(hub)
-    opts = ZetaOptions(
+        overrun_hops=6,
+        endpoint_dp_after=4,
         connection_mode=connection_mode,
         connection_radius_m=connection_radius_m,
         forward_cruise=True,
-        traversal="best_first",
-        lattice_distance_bound=True,
-        hub_distance=True,
-        lazy_successors=True,
-        expire_history=True,
-        history_dominance=True,
-        strong_history_dominance=True,
-        history_group_skips=True,
-        merge_equivalent_histories=True,
-        merge_shorter_histories=True,
-        backend="compiled",
-        compiled_loop=True,
-        leg_cache=True,
-        persistent_timing_cache=True,
-        arrival_snap_s=1.0,
-        speed_fraction=0.05,
-        early_return=True,
-        turn_below_90=True,
-        price_snap=True,
-        endpoint_dp_check=True,
-        endpoint_dp_after=4,
-        endpoint_dp_table_handoff=True,
+        direction=direction,
+        customer_offset=(12.0, -9.0) if direction == "inbound" else (0.0, 0.0),
+        require_cython=False,
     )
-    warm_graph = ZetaGraph(fg, cfg, row_index, opts)
+    fg, cfg, row_index, opts = warm_graph.fg, warm_graph.cfg, warm_graph.row_index, warm_graph.options
     model = cost_model(cfg, params)
     seeds = warm_graph.seed_columns(params)
     assert seeds
@@ -3858,3 +3840,20 @@ def test_endpoint_dp_p2_static_cache_and_active_propagate_bit_exact(
                         if dp_st.allowed[h, e] and val < ref_table[t, u, h]:
                             ref_table[t, u, h] = val
         assert np.array_equal(b_active.table, ref_table)
+
+    # Static eligibility declines are cached by options key, whereas deadlines never cache.
+    bad_snap_graph = ZetaGraph(fg, cfg, row_index, replace(opts, arrival_snap_s=0.5))
+    declined = run_endpoint_dp_check(
+        bad_snap_graph, {}, SearchSettings(model, params.epsilon, seed0.delay_s + 20.0, gain_stop=0.001),
+    )
+    assert declined.declined_reason == "unsupported_arrival_snap"
+    assert isinstance(getattr(bad_snap_graph, "_endpoint_dp_static", None), tuple)
+    assert bad_snap_graph._endpoint_dp_static[1] == "unsupported_arrival_snap"  # type: ignore[index]
+    declined_cached = run_endpoint_dp_check(
+        bad_snap_graph, {}, SearchSettings(model, params.epsilon, seed0.delay_s + 20.0, gain_stop=0.001),
+    )
+    assert declined_cached.declined_reason == "unsupported_arrival_snap"
+    timed_out_graph = ZetaGraph(fg, cfg, row_index, opts)
+    with pytest.raises(TimeoutError):
+        ep_mod._get_static_dp(timed_out_graph, time.perf_counter() - 1.0)
+    assert getattr(timed_out_graph, "_endpoint_dp_static", None) is None

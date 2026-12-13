@@ -726,40 +726,47 @@ def test_seed_ladder_shift_bit_exact_and_pool_skips_r1_reship_and_seed_rebalance
     }
     model = cost_model(cfg, params)
 
-    # 1. Serial build_seed_columns matches full graph.canonical_column bit-for-bit across all 20 shifts.
+    # 1. Serial build_seed_columns matches fresh-graph canonical_column bit-for-bit across all 20 shifts.
     serial_seeds = {}
     for fid, graph in graphs.items():
         res = build_seed_columns(graph, params)
         assert res.complete and len(res.columns) >= 21
         serial_seeds[fid] = res
+        # Use a brand-new ZetaGraph with an empty _canonical cache so assertions cannot read injected entries.
+        fresh_graph = ZetaGraph(graph.fg, cfg, row_index, opts)
         for col in res.columns:
-            rebuilt = graph.canonical_column(
+            rebuilt = fresh_graph.canonical_column(
                 Column(col.flight_id, col.departure_step, col.level, col.origin_lane_idx,
                        col.dest_lane_idx, col.cell_path, -1.0, frozenset()),
                 model,
             )
             assert rebuilt == col
 
-    # Guarded fallback preserves bit-exactness with endpoint_validator or non-dyadic dt_s.
-    val_graph = ZetaGraph(
-        graphs[10].fg, cfg, row_index, opts, endpoint_validator=lambda _intent: True,
-    )
-    assert build_seed_columns(val_graph, params).columns == serial_seeds[10].columns
+    # Guarded fallback preserves bit-exactness for both outbound & inbound with endpoint_validator,
+    # unsnapped arrival_snap_s=0.0, or non-dyadic dt_s.
+    for fid, graph in graphs.items():
+        val_graph = ZetaGraph(
+            graph.fg, cfg, row_index, opts, endpoint_validator=lambda _intent: True,
+        )
+        assert build_seed_columns(val_graph, params).columns == serial_seeds[fid].columns
+        nosnap_opts = replace(opts, arrival_snap_s=0.0)
+        nosnap_res = build_seed_columns(ZetaGraph(graph.fg, cfg, row_index, nosnap_opts), params)
+        fresh_nosnap = ZetaGraph(graph.fg, cfg, row_index, nosnap_opts)
+        for col in nosnap_res.columns:
+            assert fresh_nosnap.canonical_column(replace(col, delay_s=-1.0, claims=frozenset()), model) == col
     cfg_nondyadic = _cfg(
         dt_s=0.7, max_ground_delay_s=14.0, max_detour_factor=2.5,
         corridor_width_m=10.0, hover_radius_m=5.0,
     )
     req_nd = _request(12, (0, 0), (5, 0), cfg_nondyadic)
-    nd_graph = ZetaGraph(
-        build_flight_graph(req_nd, cfg_nondyadic, [], params),
-        cfg_nondyadic,
-        RowIndex(),
-        replace(opts, connection_mode="hex12", connection_radius_m=60.0, arrival_snap_s=0.0),
-    )
+    nd_opts = replace(opts, connection_mode="hex12", connection_radius_m=60.0, arrival_snap_s=0.0)
+    nd_fg = build_flight_graph(req_nd, cfg_nondyadic, [], params)
+    nd_graph = ZetaGraph(nd_fg, cfg_nondyadic, RowIndex(), nd_opts)
     nd_res = build_seed_columns(nd_graph, replace(params, seed_ladder_steps=3))
     assert len(nd_res.columns) == 4
+    fresh_nd = ZetaGraph(nd_fg, cfg_nondyadic, RowIndex(), nd_opts)
     for col in nd_res.columns:
-        assert nd_graph.canonical_column(replace(col, delay_s=-1.0, claims=frozenset()), model) == col
+        assert fresh_nd.canonical_column(replace(col, delay_s=-1.0, claims=frozenset()), model) == col
 
     # 2. Pool caches seeds on workers + parent so R1 skips column reshipment and seed-time rebalance.
     known = {fid: list(res.columns) for fid, res in serial_seeds.items()}

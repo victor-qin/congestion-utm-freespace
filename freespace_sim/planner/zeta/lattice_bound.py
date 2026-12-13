@@ -70,7 +70,7 @@ def hub_distance_supported(graph: ZetaGraph) -> bool:
 
 def lattice_bound_supported(graph: ZetaGraph) -> bool:
     """
-    Return whether the graph's step set and pitch admit the guarded lattice and hub metrics.
+    Return whether the graph's step set and pitch admit the guarded twelve-direction ideal-lattice metric.
 
     Parameters
     ------------
@@ -101,6 +101,7 @@ class LatticeDistanceBound:
     ------------
     - graph (ZetaGraph): immutable finite physical graph defining all continuations.
     - correction_m (float): outward allowance for full-route geometry and cost arithmetic.
+    - use_lattice (bool): whether the graph supports the twelve-direction ideal-lattice metric.
     - cache (dict): price-independent Euclidean and ideal-lattice distances per cell pair.
     """
 
@@ -121,7 +122,7 @@ class LatticeDistanceBound:
         history_guard: HistoryGuard | None = None,
         *, deadline: float | None = None,
     ) -> LatticeDistanceBound | None:
-        """Enable only proved step sets and stable endpoint/arithmetic contexts.
+        """Build a guarded lattice or hub-distance bound in stable endpoint/arithmetic contexts.
 
         Parameters
         ------------
@@ -133,7 +134,7 @@ class LatticeDistanceBound:
 
         Return
         --------
-        - output (LatticeDistanceBound | None): guarded lookup, or unchanged Euclidean fallback.
+        - output (LatticeDistanceBound | None): guarded lookup, or None when unsupported or expired.
         """
         options = graph.options
         if deadline is not None and time.perf_counter() >= deadline:

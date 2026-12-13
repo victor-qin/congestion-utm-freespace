@@ -91,7 +91,7 @@ def prepare_dijkstra(graph: ZetaGraph, deadline: float | None = None) -> bool:
 
 class HubDistanceBound(LatticeDistanceBound):
     """
-    Combine the existing guarded lattice estimate with a static distance-to-goal table.
+    Combine the guarded lattice or Euclidean baseline with a static distance-to-goal table.
 
     Attributes
     ------------

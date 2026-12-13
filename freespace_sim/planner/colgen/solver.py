@@ -2307,8 +2307,11 @@ class ColGenSolver:
 
                 new_columns_since_lp = len(master.columns) > columns_at_lp
                 # The pricing bound remains valid when this sweep banks columns, and the
-                # final IP already sees them, so an in-threshold gap terminates immediately.
-                if pricing_exact and lp_gap <= params.lp_gap:
+                # final IP already sees them, so an in-threshold gap terminates immediately
+                # once `min_iterations` is met or no new columns were banked.
+                if (pricing_exact and lp_gap <= params.lp_gap
+                        and (iteration + 1 >= params.min_iterations
+                             or (len(master.columns) == before_pricing and not new_columns_since_lp))):
                     termination_reason = "lp_gap"
                     break
                 if pricing_exact and best_heuristic and heuristic_gap <= params.ip_gap:

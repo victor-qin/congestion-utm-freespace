@@ -7,6 +7,7 @@ over the configured finite route and timing choices.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import heapq
@@ -25,6 +26,7 @@ from ...volumes import (
     exit_radius, hover_reservation, segment_overlaps_column, terminal_radius,
 )
 from .. import hexgrid as hg
+from ..reservation_windows import terminal_claim_steps
 from ..route_domain import FlightGraph, RowIndex, RowKey
 from ..route_cost import CostModel
 from .model import SearchSettings
@@ -868,7 +870,9 @@ class ZetaGraph:
         fid = self.fg.request.flight_id
         base_step = self.fg.base_step
         result: list[Route] = []
-        candidates: list[tuple[float, int | None, int | None, tuple[Cell, ...]]] = []
+        candidates: list[
+            tuple[float, int | None, int | None, tuple[Cell, ...], Route | None, OperationalIntent | None]
+        ] = []
         all_base_valid = True
         for oi, di, path in paths:
             if deadline is not None and time.perf_counter() >= deadline:
@@ -878,13 +882,13 @@ class ZetaGraph:
             col = self.canonical_route(base_route, model)
             if col is not None:
                 result.append(col)
-                candidates.append((col.physical_cost, oi, di, path))
+                candidates.append((col.physical_cost, oi, di, path, col, None))
             else:
                 all_base_valid = False
                 if self.endpoint_validator is not None:
                     intent = self.intent(base_route)
                     if intent.accepted and not any(self._hits_static_wall(v) for v in intent.volumes):
-                        candidates.append((model.intent_cost(intent, self.cfg), oi, di, path))
+                        candidates.append((model.intent_cost(intent, self.cfg), oi, di, path, None, intent))
         ladder_limit = min(
             self.options.seed_ladder_steps,
             max(0, self.fg.latest_departure_step - base_step),
@@ -898,6 +902,82 @@ class ZetaGraph:
                 ranked = sorted(candidates, key=lambda item: (item[0], item[3]))
                 dt_s = self.cfg.dt_s
                 g_weight = max(0.0, float(model.ground_weight))
+                forb_by_key: dict[tuple[object, ...], set[int]] = defaultdict(set)
+                if forbidden_rows:
+                    for row in forbidden_rows:
+                        forb_by_key[row[:-1]].add(row.step)
+                core_cache: list[tuple[tuple[set[int], int], ...] | None] = [None] * len(ranked)
+                snap = float(self.options.arrival_snap_s)
+                snap_sf = float(self.options.speed_fraction)
+                pow2_dt = math.isfinite(dt_s) and dt_s > 0.0 and math.frexp(dt_s)[0] == 0.5
+                snap_grid_ok = (
+                    pow2_dt
+                    and snap > 0.0
+                    and math.frexp(snap)[0] == 0.5
+                    and (dt_s / snap).is_integer()
+                )
+
+                def _core_checks_for(c_idx: int) -> tuple[tuple[set[int], int], ...]:
+                    """Precompute shift-invariant core step checks against forbidden_rows for ranked[c_idx]."""
+                    cached = core_cache[c_idx]
+                    if cached is not None:
+                        return cached
+                    _base_c, oi, di, path, base_col, base_intent = ranked[c_idx]
+                    if base_col is not None and not any(r[:-1] in forb_by_key for r in base_col.claims):
+                        core_cache[c_idx] = ()
+                        return ()
+                    if base_intent is None:
+                        base_intent = self.intent(Route(fid, base_step, 0, oi, di, path, 0.0))
+                    max_t = max((float(v.t_end) for v in base_intent.volumes), default=0.0)
+                    shift_all = pow2_dt and abs(max_t) + ladder_limit * dt_s < 2**48
+                    if shift_all and snap != 0.0:
+                        if not snap_grid_ok:
+                            shift_all = False
+                        else:
+                            n_edges = len(path) - 1
+                            for e_idx in range(n_edges):
+                                parts = self.parts(path[e_idx], path[e_idx + 1], e_idx == 0, e_idx + 1 == n_edges)
+                                if parts is None:
+                                    shift_all = False
+                                    break
+                                nominal = math.fsum(p.duration for p in parts)
+                                grid_pos = nominal / snap
+                                rounded_grid = round(grid_pos)
+                                nearest = rounded_grid * snap
+                                if (
+                                    abs(abs(grid_pos - rounded_grid) - 0.5) <= 1e-5
+                                    or nominal / (1.0 + snap_sf) >= nearest - 1e-5
+                                    or nominal / (1.0 - snap_sf) <= nearest + 1e-5
+                                ):
+                                    shift_all = False
+                                    break
+                    seen_pairs: set[tuple[int, int]] = set()
+                    checks_list: list[tuple[set[int], int]] = []
+                    vols = base_intent.volumes if shift_all else base_intent.volumes[:1]
+                    for vol in vols:
+                        t_lo = float(vol.t_start) + 1e-5
+                        t_hi = float(vol.t_end) - 1e-5
+                        if t_hi <= t_lo:
+                            continue
+                        steps_0 = terminal_claim_steps(t_lo, t_hi, self.cfg)
+                        if not steps_0:
+                            continue
+                        matched_keys = {k for k in (r[:-1] for r in self.rows(vol)) if k in forb_by_key}
+                        if not matched_keys:
+                            continue
+                        for k in matched_keys:
+                            f_set = forb_by_key[k]
+                            f_id = id(f_set)
+                            for s0 in steps_0:
+                                pair_key = (f_id, s0)
+                                if pair_key not in seen_pairs:
+                                    seen_pairs.add(pair_key)
+                                    checks_list.append((f_set, s0))
+                    checks_list.sort(key=lambda item: -len(item[0]))
+                    res_checks = tuple(checks_list)
+                    core_cache[c_idx] = res_checks
+                    return res_checks
+
                 for shift in range(1, ladder_limit + 1):
                     if deadline is not None and time.perf_counter() >= deadline:
                         break
@@ -905,13 +985,15 @@ class ZetaGraph:
                     if ranked[0][0] + g_inc >= best_feasible:
                         break
                     dep = base_step + shift
-                    if forbidden_rows and not self.rows(self.endpoint(True, dep * dt_s)).isdisjoint(forbidden_rows):
-                        continue
-                    for base_c, oi, di, path in ranked:
+                    for c_idx, (base_c, oi, di, path, _bcol, _bint) in enumerate(ranked):
                         if deadline is not None and time.perf_counter() >= deadline:
                             break
                         if base_c + g_inc >= best_feasible:
                             break
+                        if forb_by_key:
+                            checks = _core_checks_for(c_idx)
+                            if checks and any((s0 + shift) in f_set for f_set, s0 in checks):
+                                continue
                         col = self.canonical_route(Route(fid, dep, 0, oi, di, path, 0.0), model)
                         if col is not None and col.claims.isdisjoint(forbidden_rows):
                             result.append(col)

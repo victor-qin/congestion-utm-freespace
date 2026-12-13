@@ -1107,7 +1107,7 @@ def search_compact(
                 handoff_bound = dp_outcome.suffix_bound if graph.options.endpoint_dp_table_handoff else None
                 dp_outcome = None
                 if early_return:
-                    if math.isfinite(endpoint_dp_floor) or endpoint_dp_floor == math.inf:
+                    if endpoint_dp_floor > -math.inf:
                         dp_upper = pricing_margin - endpoint_dp_floor
                         if dp_upper <= improvement_tolerance:
                             endpoint_dp_stops += 1

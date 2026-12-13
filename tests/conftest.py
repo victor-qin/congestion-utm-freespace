@@ -223,6 +223,26 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         )
 
 
+_ISOLATED_WORKER_HOST_ENV: tuple[str, ...] = (
+    "COLGEN_WORKER_HOSTS",
+    "COLGEN_WORKER_LAUNCHER",
+    "SLURM_JOB_NUM_NODES",
+    "SLURM_NNODES",
+    "SLURM_JOB_NODELIST",
+    "SLURM_NODELIST",
+    "SLURMD_NODENAME",
+    "SLURM_JOB_ID",
+    "SLURM_PROCID",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_worker_host_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate tests from outer Slurm or multi-host worker overrides unless explicitly set."""
+    for name in _ISOLATED_WORKER_HOST_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """
     Schedule ``@pytest.mark.slow`` items first inside xdist workers to prevent tail stragglers.

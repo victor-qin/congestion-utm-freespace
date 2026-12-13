@@ -143,13 +143,13 @@ def warm_endpoint_dp() -> None:
         _suffix_floor_eval_kernel(
             table, first_slot, fm, sink_units, prices, prices, paid,
             0, True, False, True, 0, 1.0, 0.0, 0.0, 0.0, 0.0,
-            1, 1, 1, 0, 0, 2.0**-34, 1.0, 1.0, 1.0, 100.0, 0.0, 0.0,
+            1, 1, 1, 0, 0, 2.0**-34, 1.0, 1.0, 1.0, 100.0, 0.0, 0.0, False,
         )
         _suffix_floor_indexed_kernel(
             0, 0, 1.0, 0.0, 0.0, paid, False, True, 0,
             node_to_dp, ctx_valid, ctx_goal, ctx_f, ctx_f, ctx_f,
             table, first_slot, fm, sink_units, prices, prices,
-            1, 1, 1, 0, 0, 2.0**-34, 1.0, 1.0, 1.0, 100.0, 0.0, 0.0,
+            1, 1, 1, 0, 0, 2.0**-34, 1.0, 1.0, 1.0, 100.0, 0.0, 0.0, False,
         )
     off2 = np.array([0, 1], dtype=np.int32)
     i32_1 = np.zeros(1, dtype=np.int32)
@@ -337,6 +337,7 @@ def _suffix_floor_eval_kernel(
     max_length: float,
     negative: float,
     combined_guard: float,
+    unconstrained_turns: bool,
 ) -> float:
     """
     Evaluate ``SuffixTableBound`` lower bound numerically in compiled code.
@@ -372,6 +373,7 @@ def _suffix_floor_eval_kernel(
     - max_length (float): maximum admissible horizontal air path length.
     - negative (float): total negative search-price credit.
     - combined_guard (float): outward whole-route numerical guard.
+    - unconstrained_turns (bool): True when ``graph.turns is None`` and ``heading == 0`` maps to slot 0.
 
     Return
     --------
@@ -408,9 +410,14 @@ def _suffix_floor_eval_kernel(
                     if v < raw_units:
                         raw_units = v
         else:
-            dp_heading = heading - 1
-            if dp_heading < 0 or dp_heading >= n_headings:
-                return -math.inf
+            if unconstrained_turns:
+                if heading != 0:
+                    return -math.inf
+                dp_heading = 0
+            else:
+                dp_heading = heading - 1
+                if dp_heading < 0 or dp_heading >= n_headings:
+                    return -math.inf
             raw_units = int(table[tick, dp_node, dp_heading])
         withheld = withheld_suffix
         row_prices = suffix_row_prices
@@ -483,6 +490,7 @@ def _suffix_floor_indexed_kernel(
     max_length: float,
     negative: float,
     combined_guard: float,
+    unconstrained_turns: bool,
 ) -> float:
     """
     Evaluate ``SuffixTableBound`` directly from search ``node`` and ``context`` indices.
@@ -514,7 +522,7 @@ def _suffix_floor_indexed_kernel(
         stamp, length, positive_paid, ground, active_fold,
         base_tick, ticks, n_headings, withheld_suffix, withheld_sink,
         quantum, coeff_pos, coeff_neg, reference, max_length,
-        negative, combined_guard,
+        negative, combined_guard, unconstrained_turns,
     )
 
 
@@ -1070,6 +1078,7 @@ class _EndpointDPStatic:
     - dest_fold_frac (tuple[Fraction, ...]): exact dest fold distance per destination entry.
     - origin_endpoint (_EndpointSpec): static spatial footprint/terminal spec at origin.
     - sink_endpoint (_EndpointSpec): static spatial footprint/terminal spec at destination.
+    - unconstrained_turns (bool): True when ``graph.turns is None`` and table uses one heading slot.
     - costs_by_contrib (dict[Fraction, np.ndarray]): quantized air cost matrix keyed by cost contribution.
     - fold_by_contrib (dict[Fraction, tuple[dict, dict, dict, list[int]]]): folded endpoint cache per contrib.
     - edge_footprints (dict[tuple[int, int, bool, bool], tuple | None]): lazy cached spatial subpart footprints.
@@ -1106,6 +1115,7 @@ class _EndpointDPStatic:
     dest_fold_frac: tuple[Fraction, ...]
     origin_endpoint: _EndpointSpec
     sink_endpoint: _EndpointSpec
+    unconstrained_turns: bool = False
     costs_by_contrib: dict[Fraction, np.ndarray] = field(default_factory=dict)
     fold_by_contrib: dict[Fraction, tuple[dict[int | None, Fraction], dict[int | None, float], dict[tuple[int | None, int | None, Cell], float], list[int]]] = field(default_factory=dict)
     edge_footprints: dict[
@@ -1229,7 +1239,7 @@ def _validate_static_dp_header(graph: ZetaGraph) -> None:
     """
     fg, cfg, options = graph.fg, graph.cfg, graph.options
     _require(
-        graph.endpoint_validator is None and graph.turns is not None,
+        graph.endpoint_validator is None,
         "unsupported_graph_mode",
     )
     _require(len(fg.levels) == 1, "unsupported_levels")
@@ -1331,14 +1341,19 @@ def _build_static_dp(
         _require(d_cell in cell_ids, "unreachable_target_cell")
         dest_entries_list.append((di, d_cell, cell_ids[d_cell]))
     dest_entries = tuple(dest_entries_list)
-    assert graph.turns is not None
-    # Class 0 is unconstrained (roots/sinks); every cruise link produces a positive TurnClasses index 1..count-1.
-    allowed = np.asarray(
-        [[offset in choices for offset in offsets] for choices in graph.turns.allowed[1:]],
-        dtype=np.bool_,
-    )
-    headings = np.asarray([graph.turns.classes[offset] - 1 for offset in offsets], dtype=np.int64)
-    _require(allowed.shape[0] > 0 and bool(np.all(headings >= 0)), "invalid_turn_classes")
+    unconstrained_turns = graph.turns is None
+    if unconstrained_turns:
+        allowed = np.ones((1, len(offsets)), dtype=np.bool_)
+        headings = np.zeros(len(offsets), dtype=np.int64)
+    else:
+        assert graph.turns is not None
+        # Class 0 is unconstrained (roots/sinks); every cruise link produces a positive TurnClasses index 1..count-1.
+        allowed = np.asarray(
+            [[offset in choices for offset in offsets] for choices in graph.turns.allowed[1:]],
+            dtype=np.bool_,
+        )
+        headings = np.asarray([graph.turns.classes[offset] - 1 for offset in offsets], dtype=np.int64)
+        _require(allowed.shape[0] > 0 and bool(np.all(headings >= 0)), "invalid_turn_classes")
     targets = np.full((len(cells), len(offsets)), -1, dtype=np.int32)
     durations = np.zeros_like(targets)
     reverse: defaultdict[int, list[tuple[int, int, object]]] = defaultdict(list)
@@ -1563,6 +1578,7 @@ def _build_static_dp(
         dest_fold_frac=tuple(dest_fold_frac_list),
         origin_endpoint=origin_endpoint,
         sink_endpoint=sink_endpoint,
+        unconstrained_turns=unconstrained_turns,
         space_to_id=space_to_id,
         origin_space_ids=origin_space_ids,
         sink_space_ids=sink_space_ids,
@@ -1690,6 +1706,7 @@ class SuffixTableBound:
     - table_states (int): total entries in table (ticks * n_cells * n_headings).
     - pair_fold_m (dict[tuple[int | None, int | None, Cell], float]): exact downward-rounded
       endpoint fold distance per (origin_lane, dest_lane, goal_cell) context.
+    - unconstrained_turns (bool): True when ``graph.turns is None`` and ``heading == 0`` maps to slot 0.
     """
 
     table: np.ndarray
@@ -1712,6 +1729,7 @@ class SuffixTableBound:
     rounding_guard: float
     table_states: int
     pair_fold_m: dict[tuple[int | None, int | None, Cell], float]
+    unconstrained_turns: bool = False
     _bound_ready: bool = False
     _suffix_row_prices: np.ndarray | None = None
     _sink_row_prices: np.ndarray | None = None
@@ -1927,6 +1945,7 @@ class SuffixTableBound:
                 self.max_length,
                 self._negative,
                 self._combined_guard,
+                self.unconstrained_turns,
             )
         )
 
@@ -2011,6 +2030,7 @@ class SuffixTableBound:
                 self.max_length,
                 self._negative,
                 self._combined_guard,
+                self.unconstrained_turns,
             )
         )
 
@@ -2133,7 +2153,6 @@ def _certificates_with_handoff(
             graph._endpoint_dp_static = (key, str(exc))  # type: ignore[attr-defined]
             raise
         header_validated = True
-        assert graph.turns is not None
         min_orig_steps = min(steps for _, _, steps in graph.origins)
         max_orig_steps = max(steps for _, _, steps in graph.origins)
         min_root_span = (last_departure - fg.base_step + max_orig_steps - min_orig_steps) * 4
@@ -2143,7 +2162,8 @@ def _certificates_with_handoff(
             (graph.max_length + 1e-7) / ((1.0 + options.speed_fraction) * cfg.nominal_speed_mps)
         )
         min_ticks_est = min_root_span + min_cruise_ticks + 1
-        if min_ticks_est * len(graph._cells) * (len(graph.turns.allowed) - 1) > max_table_states:
+        n_headings_est = 1 if graph.turns is None else (len(graph.turns.allowed) - 1)
+        if min_ticks_est * len(graph._cells) * n_headings_est > max_table_states:
             _require(False, "table_states_exceeded")
 
     dp_static = _get_static_dp(graph, deadline, header_validated=header_validated)
@@ -2637,6 +2657,7 @@ def _certificates_with_handoff(
                 rounding_guard=rounding_guard,
                 table_states=table_states,
                 pair_fold_m=pair_fold_m,
+                unconstrained_turns=dp_static.unconstrained_turns,
             )
 
         stage_suffix_mask = suffix_mask.copy() if n_pos else _EMPTY_U8

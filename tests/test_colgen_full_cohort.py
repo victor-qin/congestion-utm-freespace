@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from experiments import colgen_full_cohort as cohort
+from freespace_sim.config import SimConfig
+from freespace_sim.planner import hexgrid as hg
 from freespace_sim.planner.colgen.params import ColGenParams
 from freespace_sim.planner.colgen.zeta import ZetaOptions
 
@@ -131,6 +133,24 @@ def test_search_sizing_cannot_bypass_allocation_or_tighter_budget(monkeypatch, r
     with pytest.raises(ValueError, match="fewer workers"):
         cohort.size_search_memory(params, 2, 4.0, None)
 
+    monkeypatch.setattr("freespace_sim.planner.colgen.params.os.cpu_count", lambda: 48)
+    monkeypatch.setenv("COLGEN_WORKER_HOSTS", "n0")
+    monkeypatch.setenv("SLURM_JOB_NUM_NODES", "3")
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "n[0-2]")
+    one_node_44, one_record = cohort.size_search_memory(
+        replace(params, n_pricing_workers=44), 400, 48.0, 8.0,
+    )
+    assert one_record["worker_nodes"] == 1 and one_record["workers_per_node"] == [44]
+    with pytest.raises(ValueError, match="fewer workers"):
+        cohort.size_search_memory(replace(params, n_pricing_workers=132), 400, 48.0, 8.0)
+    monkeypatch.setenv("COLGEN_WORKER_HOSTS", "n0,n1,n2")
+    three_node_132, three_record = cohort.size_search_memory(
+        replace(params, n_pricing_workers=132), 400, 48.0, 8.0,
+    )
+    assert three_record["worker_nodes"] == 3
+    assert three_record["workers_per_node"] == [44, 44, 44]
+    assert three_node_132.zeta_search_memory_bytes > one_node_44.zeta_search_memory_bytes
+
 
 @pytest.mark.parametrize("limit,reserve", [(0.0, None), (float("inf"), None),
                                            (None, -1.0), (None, float("nan"))])
@@ -230,3 +250,200 @@ def test_preparation_warmup_and_solve_have_separate_boundaries(tmp_path, monkeyp
             assert report["entry_to_audit_s"] == 21 + report["native_prepare_s"]
             if pricing == "dp":
                 assert report["history"] == [{"flights": 3}]
+
+
+def test_zeta_seed_cli_validation_and_sequence_forwarding(tmp_path, monkeypatch):
+    """Invalid --zeta-seed combinations fail fast and run_sequence forwards flags to zeta only."""
+    source = Path(cohort.__file__).with_name("worker_seed_full_input.json")
+    with pytest.raises(SystemExit, match="applies only to --pricing zeta"):
+        cohort.main(["--pricing", "dp", "--input", str(source), "--out", str(tmp_path / "dp.json"),
+                     "--zeta-seed", "single_straight"])
+    with pytest.raises(SystemExit, match="--zeta-fcfs-leg-seconds applies only"):
+        cohort.main(["--pricing", "zeta", "--input", str(source), "--out", str(tmp_path / "z1.json"),
+                     "--zeta-seed", "single_straight", "--zeta-fcfs-leg-seconds", "5.0"])
+    with pytest.raises(SystemExit, match="finite and positive"):
+        cohort.main(["--pricing", "zeta", "--input", str(source), "--out", str(tmp_path / "z2.json"),
+                     "--zeta-seed", "zeta_fcfs", "--zeta-fcfs-leg-seconds", "0"])
+
+    commands = []
+    monkeypatch.setattr(cohort.subprocess, "run", lambda command, **kw: commands.append(command))
+    cohort.main(["--pricing", "dp,zeta", "--input", str(source), "--out", str(tmp_path / "seq.json"),
+                 "--zeta-seed", "zeta_fcfs", "--zeta-fcfs-leg-seconds", "7.5"])
+    assert len(commands) == 2
+    assert "--zeta-seed" not in commands[0]
+    assert commands[1][commands[1].index("--zeta-seed") + 1] == "zeta_fcfs"
+    assert commands[1][commands[1].index("--zeta-fcfs-leg-seconds") + 1] == "7.5"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["unshifted_lanes", "single_straight", "straight_fcfs", "astar_fcfs", "zeta_fcfs"],
+)
+def test_zeta_seed_modes_solve_and_audit_cleanly(tmp_path, monkeypatch, mode):
+    """Each Zeta initial-seeding mode configures its expected seed pool and produces an audited solve."""
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        max_ground_delay_s=64.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    radius = hg.circumradius(cfg)
+
+    def pt(q: int, r: int) -> list[float]:
+        x, y = hg.hex_center(q, r, radius)
+        return [x, y, 0.0]
+
+    term = ["hub", 2, 180.0, None]
+    payload = {
+        "config": {
+            "planner": "colgen",
+            "flight_levels_m": [100.0],
+            "airspace_ceiling_m": 125.0,
+            "region_center_latlon": [32.9, -97.04],
+            "region_size_m": [12000.0, 12000.0],
+            "max_ground_delay_s": 64.0,
+            "terminal_airspace_always_active": True,
+            "fixed_exit_lanes": True,
+        },
+        "static_terminals": [[pt(10, 10), term]],
+        "params": {
+            "solver": "highs",
+            "time_limit_s": 20.0,
+            "ip_time_limit_s": 2.0,
+            "ip_reserve_s": 2.0,
+        },
+        "requests": [
+            {
+                "flight_id": 1,
+                "origin": pt(10, 10),
+                "dest": pt(16, 10),
+                "t_request": 0.0,
+                "t_departure": 0.0,
+                "origin_terminal": term,
+                "dest_terminal": None,
+                "uss_id": "u0",
+            },
+            {
+                "flight_id": 2,
+                "origin": pt(14, 7),
+                "dest": pt(14, 13),
+                "t_request": 0.0,
+                "t_departure": 0.0,
+                "origin_terminal": None,
+                "dest_terminal": None,
+                "uss_id": "u0",
+            },
+        ],
+    }
+    inp = tmp_path / "crossing.json"
+    inp.write_text(json.dumps(payload))
+    out = tmp_path / f"{mode}.json"
+    args = [
+        "--input", str(inp),
+        "--out", str(out),
+        "--pricing", "zeta",
+        "--workers", "0",
+        "--memory-limit-gib", "16",
+        "--param", "solver=highs",
+        "--param", "max_air_overrun_hops=6",
+        "--zeta-option", "compiled_loop=False",
+        "--zeta-option", "compiled_history=False",
+        "--zeta-option", "compiled_route_coverage=False",
+        "--zeta-option", "native_state_index=False",
+        "--zeta-seed", mode,
+    ]
+    if mode == "zeta_fcfs":
+        args += ["--zeta-fcfs-leg-seconds", "5.0"]
+    cohort.main(args)
+    report = json.loads(out.read_text())
+    assert report["zeta_seed"] == mode
+    assert report["audit"]["collision_pair"] is None
+    assert report["audit"]["all_intents_accepted"] is True
+    assert report["audit"]["served"] == 2
+    prep = report["zeta_seed_prep"]
+    assert prep["mode"] == mode
+    if mode == "unshifted_lanes":
+        assert report["params"]["seed_ladder_steps"] == 0
+        assert 2 < report["stats"]["seed_columns"] < 20
+    elif mode == "single_straight":
+        assert report["params"]["seed_ladder_steps"] == 0
+        assert report["params"]["seed_nominal_routes"] is False
+        assert prep["seeded_flights"] == 2
+        assert prep["jointly_claim_feasible"] is False
+        assert report["stats"]["seed_columns"] == 2
+    else:
+        assert prep["seeded_flights"] == 2
+        assert prep["jointly_claim_feasible"] is True
+        assert report["stats"]["seed_columns"] == 2
+        if mode == "straight_fcfs":
+            assert prep["shifted_flights"] >= 1
+        if mode == "zeta_fcfs":
+            assert prep["fcfs_leg_seconds"] == 5.0
+            # Verify prepare_zeta_seeds forwards the overall solve time budget into run_fcfs.
+            from freespace_sim.planner.colgen.params import ColGenParams
+            from freespace_sim.planner.colgen.zeta import ZetaOptions
+            from freespace_sim.planner.zeta import fcfs as zeta_fcfs_mod
+
+            cfg_in, reqs_in, terms_in, captured_in = cohort.load_input(inp.read_bytes(), None)
+            seen_deadlines: list[float | None] = []
+            orig_run_fcfs = zeta_fcfs_mod.run_fcfs
+
+            def _spy_run_fcfs(*a, **kw):
+                seen_deadlines.append(kw.get("deadline"))
+                return orig_run_fcfs(*a, **kw)
+
+            monkeypatch.setattr(zeta_fcfs_mod, "run_fcfs", _spy_run_fcfs)
+            cohort.prepare_zeta_seeds(
+                "zeta_fcfs",
+                reqs_in,
+                cfg_in,
+                terms_in,
+                ColGenParams(**{**captured_in, "solver": "highs", "time_limit_s": 12.0}),
+                ZetaOptions(
+                    compiled_loop=False,
+                    compiled_history=False,
+                    compiled_route_coverage=False,
+                    native_state_index=False,
+                ),
+                fcfs_leg_seconds=30.0,
+            )
+            assert len(seen_deadlines) == 1 and seen_deadlines[0] is not None
+
+            # Direct run_fcfs deadline checks: expired deadline files 0 legs; tight deadline clamps per-leg time_limit_s.
+            import time
+            from freespace_sim.planner.zeta.planner import ZetaPlanner, ZetaPlannerParams
+
+            fcfs_opts = ZetaOptions(
+                compiled_loop=False,
+                compiled_history=False,
+                compiled_route_coverage=False,
+                native_state_index=False,
+            )
+            routes_exp, _, stats_exp = orig_run_fcfs(
+                cfg_in,
+                list(reqs_in),
+                tuple(terms_in),
+                ZetaPlannerParams(options=fcfs_opts, time_limit_s=30.0),
+                deadline=time.monotonic() - 0.01,
+            )
+            assert routes_exp == {} and stats_exp["search_records"] == []
+
+            seen_leg_limits: list[float | None] = []
+            orig_plan = ZetaPlanner.plan
+
+            def _spy_plan(self_planner, *a, **kw):
+                seen_leg_limits.append(self_planner.params.time_limit_s)
+                return orig_plan(self_planner, *a, **kw)
+
+            monkeypatch.setattr(ZetaPlanner, "plan", _spy_plan)
+            orig_run_fcfs(
+                cfg_in,
+                list(reqs_in[:1]),
+                tuple(terms_in),
+                ZetaPlannerParams(options=fcfs_opts, time_limit_s=30.0),
+                deadline=time.monotonic() + 0.4,
+            )
+            assert len(seen_leg_limits) == 1
+            assert seen_leg_limits[0] is not None and 0.0 < seen_leg_limits[0] <= 0.45

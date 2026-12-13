@@ -51,6 +51,7 @@ from .pricing import (
 from .pricing_pool import PricingPool, certified_sweep_columns, make_pricing_platform, price_sweep
 from .pricing_platform import PricingProblem
 from .translate import Column, column_to_intent
+from .worker_hosts import pool_host_counts
 
 log = logging.getLogger(__name__)
 
@@ -1027,6 +1028,7 @@ def _pre_master_timeout_result(
             "pricing_task_total_s": 0.0,
             "pricing_pool_setup_s": 0.0,
             "n_pricing_workers": 0,
+            "pricing_worker_hosts": {},
             "kernel_priced": 0,
             "kernel_fell_back": 0,
             "pricing_worker_lost": 0,
@@ -1312,6 +1314,7 @@ class ColGenSolver:
                     "pricing_task_total_s": 0.0,
                     "pricing_pool_setup_s": 0.0,
                     "n_pricing_workers": 0,
+                    "pricing_worker_hosts": {},
                     "kernel_priced": 0,
                     "kernel_fell_back": 0,
                     "pricing_worker_lost": 0,
@@ -2777,6 +2780,7 @@ class ColGenSolver:
             # `pricing_wall_s` means the pool is being rebuilt and the workers are cold.
             "pricing_pool_setup_s": pricing_pool_setup_s,
             "n_pricing_workers": params.n_pricing_workers if params.pricing_device == "cpu" else 0,
+            "pricing_worker_hosts": pool_host_counts(sweep_pool),
             # Exact-pricing calls and how many fell back to the pure-Python reference.
             # A fallback returns the SAME column 3-4.5x slower, so it moves no other number
             # in this dict; a nonzero count is the only way a run reports that its compiled

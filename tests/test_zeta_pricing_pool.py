@@ -391,9 +391,15 @@ def test_zeta_rebalanced_owners_and_column_deltas_keep_serial_results(cache_byte
         })) for fid, result in results)
 
     known = {fid: list(columns[:1]) for fid, columns in seeds.items()}
+
+    def strip(col):
+        """Return a wire-equivalent copy of ``col`` without reservation claims."""
+        return replace(col, claims=frozenset())
+
     with ZetaPricingPool(graphs, params) as pool:
-        pool.run_seed_sweep({})
+        seeded = pool.run_seed_sweep({})
         assert pool.worker_of == {3: 0, 9: 1, 12: 0}
+        assert pool._cost == {}
         sent_tasks = {}
         for channel in pool._channels:
             original_send = channel.conn.send
@@ -405,6 +411,11 @@ def test_zeta_rebalanced_owners_and_column_deltas_keep_serial_results(cache_byte
                 return send(message)
 
             monkeypatch.setattr(channel.conn, "send", record_send)
+        # Round 1 with the exact seeded columns ships zero duplicate columns over IPC.
+        seeded_known = {fid: list(res.columns) for fid, res in seeded.results}
+        r1_sweep = pool.run_sweep(prices, flight_duals, seeded_known)
+        assert r1_sweep.complete and r1_sweep.failure is None
+        assert all(payload == ((), True) for payload in sent_tasks.values())
         for step in range(5):
             # Both expensive flights really lived on worker 0 in the first sweep.
             pool._cost = ({3: 1.0, 9: 2.0, 12: 1.0} if step == 0
@@ -426,18 +437,25 @@ def test_zeta_rebalanced_owners_and_column_deltas_keep_serial_results(cache_byte
             assert untimed(sweep.results) == untimed(expected)
             expected_owners = {3: 0, 9: 1, 12: 0 if step in (0, 4) else 1}
             if step == 1:
-                assert sent_tasks[3] == ((known[3][-1],), True)
-                assert sent_tasks[12] == (tuple(known[12]), False)
+                assert sent_tasks[3] == ((strip(known[3][-1]),), True)
+                assert sent_tasks[12] == (tuple(strip(c) for c in known[12]), False)
             if step == 2:
                 assert all(payload == ((), True) for payload in sent_tasks.values())
             if step == 3:
                 assert all(not extend for _, extend in sent_tasks.values())
             if step == 4:
-                assert sent_tasks[12] == (tuple(known[12]), False)
+                assert sent_tasks[12] == (tuple(strip(c) for c in known[12]), False)
+            assert all(
+                not col.claims for cols, _ in sent_tasks.values() for col in cols
+            )
+            assert all(
+                0.0 <= pool._cost[r["flight_id"]] <= r["task_s"] + 1e-6
+                for r in sweep.flight_records
+            )
             assert pool.worker_of == expected_owners
             assert {r["flight_id"]: r["worker"] for r in sweep.flight_records} == expected_owners
             assert pool._shipped[expected_owners[12]][12] == tuple(known[12])
-        assert pool.graphs_released == (0 if cache_bytes is None else 18)
+        assert pool.graphs_released == (0 if cache_bytes is None else 21)
 
 
 def test_search_memory_share_pays_worker_footprint_and_refuses_starved_shares():
@@ -973,3 +991,270 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
     assert res_default.stats["lp_objective"] == res_sync.stats["lp_objective"]
     assert res_default.stats["lp_cost"] == res_sync.stats["lp_cost"]
     assert res_default.stats["objective_cost"] == res_sync.stats["objective_cost"]
+
+
+def test_zeta_multi_host_pool_rebalances_skews_clocks_and_detects_remote_death(monkeypatch):
+    """Multi-host Zeta workers share answers, survive monotonic clock skew, and fail fast on SIGKILL."""
+    import multiprocessing.connection as mp_connection
+    import socket
+    import subprocess
+    from types import SimpleNamespace
+    from freespace_sim.planner.colgen import worker_hosts, zeta_pool
+    from freespace_sim.planner.colgen.worker_hosts import (
+        RemoteHostGroup,
+        WorkerHostError,
+        WorkerHostTimeout,
+        allocated_worker_hosts,
+        expand_slurm_nodelist,
+        split_workers_across_hosts,
+    )
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool
+
+    assert expand_slurm_nodelist("d-3-1-[3-4],d-3-2-[01,03-04]") == (
+        "d-3-1-3", "d-3-1-4", "d-3-2-01", "d-3-2-03", "d-3-2-04",
+    )
+    with monkeypatch.context() as sc_patch:
+        def _missing_scontrol(*_a, **_kw):
+            raise FileNotFoundError("scontrol not installed")
+
+        sc_patch.setattr(subprocess, "run", _missing_scontrol)
+        with pytest.raises(ValueError, match="cannot parse Slurm nodelist"):
+            expand_slurm_nodelist("d-3-1-[unclosed")
+
+    with monkeypatch.context() as slurm_patch:
+        slurm_patch.setenv("SLURM_JOB_NUM_NODES", "3")
+        slurm_patch.setenv("SLURM_JOB_NODELIST", "d-3-1-[3-4],d-3-2-1")
+        slurm_patch.setenv("SLURMD_NODENAME", "d-3-2-1.supercloud")
+        assert allocated_worker_hosts() == ("d-3-2-1", "d-3-1-3", "d-3-1-4")
+
+        seen_cmds: list[list[str]] = []
+
+        class _FailedSrunProc:
+            pid = 999999
+
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+            def kill(self):
+                pass
+
+        def _fake_popen(cmd, **_kwargs):
+            seen_cmds.append(list(cmd))
+            return _FailedSrunProc()
+
+        slurm_patch.setattr(worker_hosts.subprocess, "Popen", _fake_popen)
+        srun_group = RemoteHostGroup([("d-3-1-3", (1,)), ("d-3-1-4", (2,))], launcher="srun")
+        with pytest.raises(WorkerHostError, match="peer launcher exited with status 1"):
+            srun_group.start_daemons(
+                {0: {"kind": "dp"}, 1: {"kind": "dp"}}, head_host="127.0.0.1",
+            )
+        assert len(seen_cmds) == 1
+        assert seen_cmds[0][:3] == ["srun", "--overlap", "--kill-on-bad-exit=1"]
+        assert "--nodelist" in seen_cmds[0]
+        assert seen_cmds[0][seen_cmds[0].index("--nodelist") + 1] == "d-3-1-3,d-3-1-4"
+
+        # Daemons reporting swapped SLURM_PROCID values still match their planned host specs.
+        reorder_group = RemoteHostGroup([("d-3-1-3", (1,)), ("d-3-1-4", (2,))], launcher="srun")
+        received_specs: dict[str, dict] = {}
+        peer_threads = []
+
+        class _LiveSrunProc:
+            pid = 999998
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        def _spawn_swapped_daemons(_cmd, *, env, **_kw):
+            import threading
+
+            b_host = env["_COLGEN_BRIDGE_HOST"]
+            b_port = int(env["_COLGEN_BRIDGE_PORT"])
+            b_key = bytes.fromhex(env["_COLGEN_BRIDGE_AUTHKEY"])
+            for fake_procid, fqdn in ((1, "d-3-1-3.supercloud"), (0, "d-3-1-4.supercloud")):
+                def _run_peer(proc_id=fake_procid, host_name=fqdn):
+                    c = mp_connection.Client((b_host, b_port), family="AF_INET", authkey=b_key)
+                    try:
+                        c.send(("daemon_hello", proc_id, host_name, 1000 + proc_id))
+                        tag, spec = c.recv()
+                        assert tag == "spawn_spec"
+                        received_specs[host_name] = spec
+                    finally:
+                        c.close()
+
+                th = threading.Thread(target=_run_peer, daemon=True)
+                th.start()
+                peer_threads.append(th)
+            return _LiveSrunProc()
+
+        slurm_patch.setattr(worker_hosts.subprocess, "Popen", _spawn_swapped_daemons)
+        slurm_patch.setattr(worker_hosts.socket, "gethostbyname", lambda _h: "127.0.0.1")
+        try:
+            reorder_group.start_daemons(
+                {0: {"kind": "dp", "slot": "for-1-3"}, 1: {"kind": "dp", "slot": "for-1-4"}},
+                head_host="127.0.0.1", deadline=time.monotonic() + 5.0,
+            )
+            for th in peer_threads:
+                th.join(2.0)
+            assert received_specs["d-3-1-3.supercloud"]["slot"] == "for-1-3"
+            assert received_specs["d-3-1-4.supercloud"]["slot"] == "for-1-4"
+        finally:
+            reorder_group.close(graceful=False)
+
+    # Bad HMAC authkey converts cleanly to WorkerHostError; stalled raw sockets obey deadlines.
+    handshake_group = RemoteHostGroup([("peer1", (1,))], launcher="local")
+    try:
+        bind_host, bind_port = handshake_group._open_listener("127.0.0.1")
+        import threading
+
+        bad_client_err: list[BaseException] = []
+
+        def _bad_client():
+            try:
+                mp_connection.Client((bind_host, bind_port), family="AF_INET", authkey=b"wrong")
+            except BaseException as exc:
+                bad_client_err.append(exc)
+
+        t = threading.Thread(target=_bad_client, daemon=True)
+        t.start()
+        with pytest.raises(WorkerHostError, match="authentication failed"):
+            handshake_group._accept_with_deadline(time.monotonic() + 3.0, time.monotonic)
+        t.join(2.0)
+
+        stalled = socket.create_connection((bind_host, bind_port))
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(WorkerHostTimeout):
+                handshake_group._accept_with_deadline(t0 + 0.3, time.monotonic)
+            assert time.monotonic() - t0 < 2.0
+        finally:
+            stalled.close()
+    finally:
+        handshake_group.close(graceful=False)
+
+    plan_132 = split_workers_across_hosts(132, ("n0", "n1", "n2"))
+    assert [(h, len(w)) for h, w in plan_132] == [("n0", 44), ("n1", 44), ("n2", 44)]
+    plan_89 = split_workers_across_hosts(89, ("n0", "n1"))
+    assert [(h, len(w)) for h, w in plan_89] == [("n0", 44), ("n1", 45)]
+
+    graphs, params = _zeta_pool_case()
+    empty_pool = ZetaPricingPool({}, params)
+    assert empty_pool.n_workers == 0 and empty_pool.host_worker_counts == {}
+
+    third = replace(graphs[3].fg, request=replace(graphs[3].fg.request, flight_id=12))
+    fourth = replace(graphs[9].fg, request=replace(graphs[9].fg.request, flight_id=15))
+    graphs_4 = {
+        **graphs,
+        12: ZetaGraph(third, graphs[3].cfg, graphs[3].row_index, graphs[3].options),
+        15: ZetaGraph(fourth, graphs[9].cfg, graphs[9].row_index, graphs[9].options),
+    }
+    reb_pool = ZetaPricingPool(graphs_4, replace(params, n_pricing_workers=2))
+    reb_pool._worker_of = {3: 0, 9: 1, 12: 0, 15: 0}
+    reb_pool._cost = {3: 1.40, 9: 2.05, 12: 0.90, 15: 0.02}
+    reb_pool._move_cost = {3: 0.35, 9: 0.35, 12: 0.35, 15: 0.35}
+    reb_pool._rebalance()
+    # Cheap 0.02s tail flight 15 stays on worker 0 because 2.05 + 0.02 + 0.35 >= 2.32.
+    assert reb_pool.worker_of == {3: 0, 9: 1, 12: 0, 15: 0}
+    # When worker 1 is genuinely idle (0.40s), heavy flight 12 (0.90s + 0.35s < 2.30s) moves,
+    # leaving worker 0 within slack so cheap tail flight 15 still avoids a cold rebuild.
+    reb_pool._cost = {3: 1.40, 9: 0.40, 12: 0.90, 15: 0.02}
+    reb_pool._rebalance()
+    assert reb_pool.worker_of == {3: 0, 9: 1, 12: 1, 15: 0}
+
+    monkeypatch.setenv("COLGEN_WORKER_HOSTS", "host0,host1,host2")
+    monkeypatch.setenv("COLGEN_WORKER_LAUNCHER", "local")
+    graphs[12] = graphs_4[12]
+    params = replace(params, n_pricing_workers=3)
+    seeds = {fid: tuple(graph.seed_columns(params)) for fid, graph in graphs.items()}
+    known = {fid: list(columns[:1]) for fid, columns in seeds.items()}
+    timers = {"wall_s", "bound_build_s", "topology_setup_s", "incumbent_setup_s", "endpoint_dp_s"}
+
+    def untimed(results):
+        """Strip timing and cache traffic fields that vary legitimately across worker runs."""
+        return tuple((fid, replace(result, **{
+            field.name: 0 for field in fields(result)
+            if field.name in timers or field.name.startswith(
+                ("shared_leg_cache_", "shared_footprint_cache_", "persistent_timing_cache_"))
+        })) for fid, result in results)
+
+    with ZetaPricingPool(graphs, params) as pool:
+        assert pool.host_worker_counts == {"host0": 1, "host1": 1, "host2": 1}
+        assert pool.worker_host == {0: "host0", 1: "host1", 2: "host2"}
+        seeded = pool.run_seed_sweep({})
+        assert seeded.complete and seeded.failure is None
+        pids = [ch.pid for ch in pool._channels]
+        assert len(set(pids)) == 3 and os.getpid() not in pids
+
+        for round_idx in range(2):
+            if round_idx == 1:
+                pool._cost = {3: 10.0, 9: 1.0, 12: 10.0}
+                for fid in known:
+                    known[fid].append(seeds[fid][-1])
+            expected = tuple(
+                (fid, price_zeta(graphs[fid], {}, 0.0, params, known_columns=known[fid]))
+                for fid in sorted(graphs)
+            )
+            with monkeypatch.context() as skew_patch:
+                real_perf = time.perf_counter
+                skew_patch.setattr(
+                    zeta_pool, "time",
+                    SimpleNamespace(
+                        perf_counter=lambda: real_perf() - 864_000.0,
+                        monotonic=time.monotonic,
+                        sleep=time.sleep,
+                    ),
+                )
+                sweep = pool.run_sweep({}, {3: 0.0, 9: 0.0, 12: 0.0}, known,
+                                       deadline=zeta_pool.time.perf_counter() + 30.0)
+            assert sweep.complete and sweep.failure is None
+            assert untimed(sweep.results) == untimed(expected)
+
+        remote_worker_idx = next(w for w, host in pool.worker_host.items() if host != "host0")
+        remote_pid = pids[remote_worker_idx]
+        os.kill(remote_pid, signal.SIGKILL)
+        started = time.monotonic()
+        failed = pool.run_sweep({}, {3: 0.0, 9: 0.0, 12: 0.0}, known, deadline=started + 30.0)
+        assert time.monotonic() - started < 10.0
+        assert not failed.complete and failed.failure is not None
+
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    # Multi-host work-stealing + async-settle also anchors relative deadlines across skewed hosts.
+    ws_known = {fid: list(columns[:1]) for fid, columns in seeds.items()}
+    with ZetaPricingPool(graphs, params, work_stealing=True, async_settle=True) as ws_pool:
+        ws_seeded = ws_pool.run_seed_sweep({})
+        assert ws_seeded.complete and ws_seeded.failure is None
+        ws_pids = [ch.pid for ch in ws_pool._channels]
+        with monkeypatch.context() as skew_patch:
+            real_perf = time.perf_counter
+            skew_patch.setattr(
+                zeta_pool, "time",
+                SimpleNamespace(
+                    perf_counter=lambda: real_perf() - 864_000.0,
+                    monotonic=time.monotonic,
+                    sleep=time.sleep,
+                ),
+            )
+            ws_sweep = ws_pool.run_sweep(
+                {}, {3: 0.0, 9: 0.0, 12: 0.0}, ws_known,
+                deadline=zeta_pool.time.perf_counter() + 30.0,
+            )
+        assert ws_sweep.complete and ws_sweep.failure is None
+        expected_ws = tuple(
+            (fid, price_zeta(graphs[fid], {}, 0.0, params, known_columns=ws_known[fid]))
+            for fid in sorted(graphs)
+        )
+        assert untimed(ws_sweep.results) == untimed(expected_ws)
+    for pid in ws_pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)

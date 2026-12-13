@@ -1,7 +1,7 @@
 """Submit, track and fetch agent runs on MIT SuperCloud.
 
     uv run python -m experiments.supercloud doctor [--gpu]
-    uv run python -m experiments.supercloud submit --name NAME --cores N --hours H [--gpus G]
+    uv run python -m experiments.supercloud submit --name NAME [--nodes K] --cores N --hours H [--gpus G]
         [--gurobi] [--env NAME=VALUE ...] -- experiments.run --scenario ... --no-progress
     uv run python -m experiments.supercloud status [RUN_ID ...]
     uv run python -m experiments.supercloud fetch RUN_ID
@@ -26,11 +26,12 @@ the caps belong to the user. Template:
     gurobi_license_file = "/state/partition1/llgrid/pkg/gurobi/gurobi1201/gurobi.lic"
 
     [caps]
-    max_cores_per_job = 48
+    max_nodes_per_job = 4
+    max_cores_per_job = 192
     max_gpus_per_job = 2
     max_hours_per_job = 48
     max_jobs = 6
-    max_cores_total = 192
+    max_cores_total = 288
     max_gpus_total = 4
 """
 
@@ -72,6 +73,7 @@ ALLOWED_MODULES = ("experiments.run", "pytest", "experiments.colgen_four_round",
 FORBIDDEN_OPTIONS = {"experiments.colgen_four_round": ("--source",)}
 CPU_PARTITION = "xeon-p8"
 GPU_PARTITION = "xeon-g6-volta"
+PARTITION_CORES_PER_NODE = {CPU_PARTITION: 48, GPU_PARTITION: 40}
 MAX_SNAPSHOT_FILE_BYTES = 20_000_000  # "20 MB" in the docs and error messages
 REQUIRED_IMPORTS = ("numpy", "numba", "fcl", "pulp", "scipy", "pandas", "pyarrow", "trimesh")
 OPTIONAL_IMPORTS = ("gurobipy", "cupy")
@@ -87,7 +89,7 @@ _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _RESERVED_ENV = {"PATH", "HOME", "PYTHONHOME", "PYTHONPATH", "PYTHONSAFEPATH", "PYTHONUSERBASE",
                  "PYTHONNOUSERSITE", "PYTHONPLATLIBDIR", "PYTHONEXECUTABLE", "PYTHONSTARTUP",
                  "CC", "CXX", "CPP", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "LDSHARED"}
-_RESERVED_ENV_PREFIXES = ("GRB_", "LD_", "DYLD_")
+_RESERVED_ENV_PREFIXES = ("GRB_", "LD_", "DYLD_", "SLURM_")
 # Slurm states in which a job still holds or waits for resources; sacct may briefly not know a
 # job it has just accepted, hence "" and UNKNOWN.
 _ACTIVE_STATES = {"", "UNKNOWN", "PENDING", "CONFIGURING", "RUNNING", "COMPLETING",
@@ -137,14 +139,13 @@ class Caps:
 
     Attributes
     ------------
-    - max_cores_per_job (int): maximum CPU cores requested by a single job.
+    - max_cores_per_job (int): maximum total CPU cores (`nodes * cores`) requested by a single job.
     - max_gpus_per_job (int): maximum GPUs requested by a single job.
     - max_hours_per_job (float): maximum wall-clock hours requested by a single job.
     - max_jobs (int): maximum concurrent running plus pending agent jobs.
     - max_cores_total (int): maximum total cores across all queued agent jobs.
     - max_gpus_total (int): maximum total GPUs across all queued agent jobs.
-    - max_nodes_per_job (int | None): optional per-job node cap (>= 1) accepted for user TOML
-      compatibility; every submitted job requests a single node (--nodes=1).
+    - max_nodes_per_job (int | None): optional per-job node cap (>= 1) bounding ``--nodes``.
     """
 
     max_cores_per_job: int
@@ -183,11 +184,17 @@ class JobRequest:
     hours: float
     gurobi: bool = False
     env: tuple[tuple[str, str], ...] = ()
+    nodes: int = 1
 
     @property
     def partition(self) -> str:
         """GPU jobs need the V100 nodes; every other job goes to the CPU nodes."""
         return GPU_PARTITION if self.gpus > 0 else CPU_PARTITION
+
+    @property
+    def total_cores(self) -> int:
+        """Total CPU cores requested across all allocated nodes."""
+        return self.nodes * self.cores
 
 
 @dataclass(frozen=True)
@@ -285,10 +292,16 @@ def cap_problems(req: JobRequest, caps: Caps, live: list[LiveJob]) -> list[str]:
     - problems (list[str]): one message per broken cap.
     """
     problems = []
-    if req.cores < 1 or req.gpus < 0 or not (math.isfinite(req.hours) and req.hours > 0):
-        problems.append("cores must be >= 1, gpus >= 0 and hours a finite number > 0")
-    if req.cores > caps.max_cores_per_job:
-        problems.append(f"{req.cores} cores exceeds {caps.max_cores_per_job} cores per job")
+    if (req.nodes < 1 or req.cores < 1 or req.gpus < 0
+            or not (math.isfinite(req.hours) and req.hours > 0)):
+        problems.append("nodes must be >= 1, cores >= 1, gpus >= 0 and hours a finite number > 0")
+    if caps.max_nodes_per_job is not None and req.nodes > caps.max_nodes_per_job:
+        problems.append(f"{req.nodes} nodes exceeds {caps.max_nodes_per_job} nodes per job")
+    if req.total_cores > caps.max_cores_per_job:
+        problems.append(
+            f"{req.total_cores} cores ({req.nodes}x{req.cores}) exceeds "
+            f"{caps.max_cores_per_job} cores per job"
+        )
     if req.gpus > caps.max_gpus_per_job:
         problems.append(f"{req.gpus} GPUs exceeds {caps.max_gpus_per_job} GPUs per job")
     if req.hours > caps.max_hours_per_job:
@@ -296,8 +309,10 @@ def cap_problems(req: JobRequest, caps: Caps, live: list[LiveJob]) -> list[str]:
     if len(live) + 1 > caps.max_jobs:
         problems.append(f"{len(live)} agent jobs already queued; cap is {caps.max_jobs} in total")
     used_cores = sum(j.cores for j in live)
-    if used_cores + req.cores > caps.max_cores_total:
-        problems.append(f"{used_cores} + {req.cores} cores exceeds {caps.max_cores_total} total cores")
+    if used_cores + req.total_cores > caps.max_cores_total:
+        problems.append(
+            f"{used_cores} + {req.total_cores} cores exceeds {caps.max_cores_total} total cores"
+        )
     used_gpus = sum(j.gpus for j in live)
     if used_gpus + req.gpus > caps.max_gpus_total:
         problems.append(f"{used_gpus} + {req.gpus} GPUs exceeds {caps.max_gpus_total} total GPUs")
@@ -331,6 +346,14 @@ def check_request(req: JobRequest, cfg: SuperCloudConfig, live: list[LiveJob]) -
         if used:
             problems.append(f"{req.module} may not get {option} ({used}): the job must run the "
                             "shipped snapshot")
+    if req.nodes > 1 and req.gpus > 0:
+        problems.append("multi-node GPU jobs are not supported (--nodes > 1 requires --gpus 0)")
+    max_node_cores = PARTITION_CORES_PER_NODE.get(req.partition)
+    if max_node_cores is not None and req.cores >= 1 and req.cores > max_node_cores:
+        problems.append(
+            f"{req.partition} has at most {max_node_cores} cores per node (got --cores "
+            f"{req.cores}); use --nodes N --cores {max_node_cores} for multi-node jobs"
+        )
     if req.gurobi and not cfg.allow_gurobi:
         problems.append("Gurobi jobs are disabled (allow_gurobi = false in the config)")
     bad_env = [name for name, _ in req.env if not _ENV_NAME_RE.match(name)]
@@ -489,7 +512,7 @@ root = os.path.realpath(sys.argv[1]) + os.sep
 if not where.startswith(root):
     sys.exit(f"FATAL: freespace_sim imported from {{where}}, not this run's snapshot {{root}}")
 PYCHECK
-echo "run={run_id} job=${{SLURM_JOB_ID:-none}} host=$(hostname) start=$(date -u +%FT%TZ)"
+echo "run={run_id} job=${{SLURM_JOB_ID:-none}} nodes=${{SLURM_JOB_NUM_NODES:-1}} host=$(hostname) start=$(date -u +%FT%TZ)"
 {launch}
 """
 
@@ -500,7 +523,7 @@ def sbatch_args(req: JobRequest, run_id: str, run_dir: str) -> list[str]:
 
     Parameters
     ------------
-    - req (JobRequest): supplies cores, GPUs, hours and therefore the partition.
+    - req (JobRequest): supplies nodes, cores, GPUs, hours and therefore the partition.
     - run_id (str): the job is named ``JOB_PREFIX + run_id`` so caps and cancel can find it.
     - run_dir (str): working directory; the log goes to ``run_dir/.supercloud/slurm-<job>.log``.
 
@@ -508,9 +531,11 @@ def sbatch_args(req: JobRequest, run_id: str, run_dir: str) -> list[str]:
     --------
     - args (list[str]): arguments for ``sbatch``, before the script.
     """
-    args = ["-J", JOB_PREFIX + run_id, "-p", req.partition, "-c", str(req.cores),
-            "-t", str(math.ceil(req.hours * 60)), "-D", run_dir,
-            "-o", f"{run_dir}/.supercloud/slurm-%j.log"]
+    args = ["-J", JOB_PREFIX + run_id, "-p", req.partition]
+    if req.nodes > 1:
+        args += ["-N", str(req.nodes), "--ntasks-per-node=1"]
+    args += ["-c", str(req.cores), "-t", str(math.ceil(req.hours * 60)), "-D", run_dir,
+             "-o", f"{run_dir}/.supercloud/slurm-%j.log"]
     if req.gpus:
         args += ["--gres", f"gpu:volta:{req.gpus}"]
     return args
@@ -753,7 +778,8 @@ def submit(cfg: SuperCloudConfig, req: JobRequest, worktree: Path) -> dict:
             "run_id": run_id, "sha": sha, "base_sha": _git(worktree, "rev-parse", f"{sha}^"),
             "branch": _git(worktree, "rev-parse", "--abbrev-ref", "HEAD"),
             "worktree": str(worktree), "module": req.module, "args": list(req.args),
-            "cores": req.cores, "gpus": req.gpus, "hours": req.hours, "gurobi": req.gurobi,
+            "nodes": req.nodes, "cores": req.cores, "total_cores": req.total_cores,
+            "gpus": req.gpus, "hours": req.hours, "gurobi": req.gurobi,
             "env": dict(req.env), "partition": req.partition, "run_dir": run_dir,
             "submitted_at": datetime.now(UTC).isoformat(timespec="seconds"),
         }
@@ -775,7 +801,7 @@ def submit(cfg: SuperCloudConfig, req: JobRequest, worktree: Path) -> dict:
             nonlocal accepted
             record["job_id"], accepted = job_id, True
             print(f"submitted run {run_id} as job {job_id} (snapshot {sha[:12]}, "
-                  f"{req.partition})", flush=True)
+                  f"{req.partition}, {req.nodes}x{req.cores} cores)", flush=True)
             try:
                 with open(ledger / "runs.jsonl", "a") as fh:
                     fh.write(json.dumps(record) + "\n")
@@ -1048,8 +1074,10 @@ def main(argv: list[str] | None = None) -> int:
                        help="also compile and run a CUDA kernel on a V100 node (queues a job)")
     p_sub = sub.add_parser("submit", help="snapshot this worktree and submit one job")
     p_sub.add_argument("--name", required=True, help="short label, part of the run id")
+    p_sub.add_argument("--nodes", type=int, default=1,
+                       help="compute nodes (CPU jobs only; total cores = nodes * cores)")
     p_sub.add_argument("--cores", type=int, required=True,
-                       help="CPU cores; also buys memory (xeon-p8: 4 GB per core)")
+                       help="CPU cores per node (xeon-p8: up to 48, 4 GB per core)")
     p_sub.add_argument("--gpus", type=int, default=0, help="V100 GPUs (about 20 cores each)")
     p_sub.add_argument("--hours", type=float, required=True, help="wall-time limit")
     p_sub.add_argument("--gurobi", action="store_true",
@@ -1083,7 +1111,7 @@ def main(argv: list[str] | None = None) -> int:
             if any(len(pair) != 2 for pair in env):
                 raise SuperCloudError(f"--env takes NAME=VALUE, got {args.env}")
             req = JobRequest(args.name, module, mod_args, args.cores, args.gpus, args.hours,
-                             args.gurobi, env)
+                             args.gurobi, env, nodes=args.nodes)
             submit(cfg, req, worktree)  # prints the "submitted run ... as job ..." line itself
             return 0
         if args.cmd == "status":

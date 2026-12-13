@@ -98,6 +98,14 @@ ZETA_DEFAULTS: dict[str, Any] = dict(
     arrival_snap_s=1.0, speed_fraction=0.05, early_return=True,
     queue_destination_check=True, endpoint_dp_check=True,
 )
+ZETA_SEED_MODES: tuple[str, ...] = (
+    "default",
+    "unshifted_lanes",
+    "single_straight",
+    "straight_fcfs",
+    "astar_fcfs",
+    "zeta_fcfs",
+)
 
 
 def json_safe(value: Any) -> Any:
@@ -373,6 +381,10 @@ def size_search_memory(
     --------
     - output (tuple): updated parameters and the sizing evidence written to the report.
     """
+    from freespace_sim.planner.colgen.worker_hosts import (
+        allocated_worker_hosts,
+        workers_per_host_counts,
+    )
     from freespace_sim.planner.colgen.zeta_pool import search_label_cap, search_memory_bytes
 
     for name, value in (("memory-limit-gib", memory_limit_gib),
@@ -390,13 +402,19 @@ def size_search_memory(
     reserve = int(parent_reserve_gib * 2**30 if parent_reserve_gib is not None
                   else max(8 * 2**30, n_flights * 20 * 2**20))
     workers = max(1, min(params.n_pricing_workers, n_flights))
-    budget = search_memory_bytes(limit, workers, n_flights, parent_reserve_bytes=reserve)
+    hosts = allocated_worker_hosts()
+    n_nodes = max(1, min(len(hosts), workers))
+    budget = search_memory_bytes(
+        limit, workers, n_flights, parent_reserve_bytes=reserve, n_nodes=n_nodes,
+    )
     requested = params.zeta_search_memory_bytes
     if requested is not None:
         budget = min(budget, requested)
     return replace(params, zeta_search_memory_bytes=budget), {
         "memory_limit_bytes": limit, "memory_limit_source": source,
         "parent_reserve_bytes": reserve, "effective_workers": workers,
+        "worker_nodes": n_nodes,
+        "workers_per_node": list(workers_per_host_counts(workers, n_nodes)),
         "requested_search_memory_bytes": requested,
         "search_memory_bytes": budget, "search_label_cap": search_label_cap(budget),
     }
@@ -424,6 +442,254 @@ def write_new(path: Path, data: bytes) -> None:
         raise SystemExit(f"{path} exists; measurements never overwrite a report") from None
     finally:
         temporary.unlink()
+
+
+def _first_free_shift(
+    base_col: Any,
+    zg: Any,
+    model: Any,
+    loads: Any,
+    row_index: Any,
+    is_expired: Any,
+) -> tuple[Any | None, int, bool]:
+    """
+    Find the earliest departure step at or after ``base_col.departure_step`` fitting ``loads``.
+
+    Parameters
+    ------------
+    - base_col (Column): candidate trajectory at its base departure step.
+    - zg (ZetaGraph): flight graph owning ``latest_departure_step`` and canonicalization.
+    - model (CostModel): objective cost model.
+    - loads (Counter): running row occupancy across already-accepted FCFS flights.
+    - row_index (RowIndex): capacity lookup per row.
+    - is_expired (Callable[[], bool]): deadline predicate checked before each step.
+
+    Return
+    --------
+    - output (tuple[Column | None, int, bool]): ``(chosen_column, shift_steps, base_rejected)``.
+    """
+    for step in range(base_col.departure_step, zg.fg.latest_departure_step + 1):
+        if is_expired():
+            break
+        cand_raw = (
+            base_col if step == base_col.departure_step else replace(base_col, departure_step=step)
+        )
+        cand = zg.canonical_column(cand_raw, model)
+        if cand is None:
+            return None, 0, step == base_col.departure_step
+        if all(loads[row] < row_index.cap(row) for row in cand.claims):
+            return cand, step - base_col.departure_step, False
+    return None, 0, False
+
+
+def prepare_zeta_seeds(
+    mode: str,
+    reqs: Any,
+    config: Any,
+    statics: Any,
+    solve_params: Any,
+    options: Any,
+    *,
+    fcfs_leg_seconds: float | None = None,
+) -> tuple[Any, dict[int, tuple[Any, ...]] | None, dict[str, Any]]:
+    """
+    Build requested initial seed columns and adjusted parameters for a Zeta CG solve.
+
+    Parameters
+    ------------
+    - mode (str): one of ``ZETA_SEED_MODES``.
+    - reqs (Sequence[FlightRequest]): cohort flight requests in any order.
+    - config (SimConfig): simulator configuration shared by seeding and solve.
+    - statics (Iterable): permanent terminal walls.
+    - solve_params (ColGenParams): baseline solver parameters.
+    - options (ZetaOptions): Zeta search domain options.
+    - fcfs_leg_seconds (float | None): per-flight timeout when ``mode == 'zeta_fcfs'``.
+
+    Return
+    --------
+    - output (tuple[ColGenParams, dict[int, tuple[Column, ...]] | None, dict[str, Any]]):
+      updated solver parameters, optional explicit ``seed_columns`` mapping, and preparation stats.
+    """
+    if mode not in ZETA_SEED_MODES:
+        raise ValueError(f"unsupported zeta seed mode: {mode!r}")
+    if mode == "default":
+        return solve_params, None, {"mode": "default", "prep_s": 0.0}
+    if mode == "unshifted_lanes":
+        return (
+            replace(solve_params, seed_nominal_routes=True, seed_ladder_steps=0),
+            None,
+            {"mode": "unshifted_lanes", "prep_s": 0.0},
+        )
+
+    from collections import Counter
+    from freespace_sim.planner.colgen.network import FlightGraphInfeasible, RowIndex, build_flight_graph
+    from freespace_sim.planner.colgen.objective import cost_model
+    from freespace_sim.planner.colgen.zeta import ZetaGraph, _column
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool
+    from freespace_sim.planner.colgen.zeta_solver import _terminal_catalog, tighten_zeta_options
+
+    prep_started = time.monotonic()
+    budget_s = max(1.0, solve_params.time_limit_s - solve_params.effective_ip_reserve_s)
+    mono_deadline = prep_started + budget_s
+    perf_deadline = time.perf_counter() + budget_s
+    fcfs_ordered = sorted(reqs, key=lambda request: request.sort_key())
+    model = cost_model(config, solve_params)
+    catalog = _terminal_catalog(fcfs_ordered, statics, config)
+    row_index = RowIndex()
+    for _point, terminal in catalog.entries:
+        row_index.register_terminal(terminal)
+    fgs: dict[int, Any] = {}
+    zgs: dict[int, Any] = {}
+    for request in fcfs_ordered:
+        try:
+            fg = build_flight_graph(request, config, catalog, solve_params)
+            fgs[request.flight_id] = fg
+            zgs[request.flight_id] = ZetaGraph(fg, config, row_index, options)
+        except FlightGraphInfeasible:
+            continue
+
+    if not zgs:
+        return (
+            replace(solve_params, seed_nominal_routes=True, seed_ladder_steps=0),
+            None,
+            {
+                "mode": mode,
+                "prep_s": time.monotonic() - prep_started,
+                "seeded_flights": 0,
+                "jointly_claim_feasible": True,
+            },
+        )
+
+    supplied: dict[int, tuple[Any, ...]] = {}
+    shifted_flights = 0
+    total_shift_steps = 0
+    jointly_feasible = True
+    extra: dict[str, Any] = {}
+
+    if mode in ("single_straight", "straight_fcfs"):
+        base_seed_params = replace(solve_params, seed_nominal_routes=True, seed_ladder_steps=0)
+        if solve_params.n_pricing_workers > 0 and len(zgs) > 1:
+            with ZetaPricingPool(zgs, base_seed_params) as seed_pool:
+                sweep = seed_pool.run_seed_sweep({}, frozenset(), perf_deadline)
+            if sweep.failure is not None:
+                raise RuntimeError(f"seed pool failed: {sweep.failure} ({sweep.failure_detail})")
+            primaries = {fid: seed.columns[0] for fid, seed in sweep.results if seed.columns}
+        else:
+            primaries = {}
+            for fid, zg in zgs.items():
+                cols = zg.seed_columns(base_seed_params, deadline=perf_deadline)
+                if cols:
+                    primaries[fid] = cols[0]
+        if mode == "single_straight":
+            supplied = {fid: (col,) for fid, col in primaries.items()}
+            loads = Counter(row for cols in supplied.values() for row in cols[0].claims)
+            jointly_feasible = all(load <= row_index.cap(row) for row, load in loads.items())
+        else:
+            loads = Counter()
+            for request in fcfs_ordered:
+                fid = request.flight_id
+                zg = zgs.get(fid)
+                primary = primaries.get(fid)
+                if zg is None or primary is None:
+                    continue
+                chosen, shift_steps, _ = _first_free_shift(
+                    primary, zg, model, loads, row_index, lambda: time.perf_counter() >= perf_deadline,
+                )
+                if chosen is not None:
+                    if shift_steps > 0:
+                        shifted_flights += 1
+                        total_shift_steps += shift_steps
+                    loads.update(chosen.claims)
+                    supplied[fid] = (chosen,)
+    elif mode == "astar_fcfs":
+        from freespace_sim.planner.colgen.warm_start import astar_initial_routes
+
+        astar_bases, astar_stats = astar_initial_routes(
+            fcfs_ordered, config, list(catalog.entries), fgs, model, mono_deadline,
+        )
+        loads = Counter()
+        zeta_rejected = 0
+        for request in fcfs_ordered:
+            fid = request.flight_id
+            base_col = astar_bases.get(fid)
+            zg = zgs.get(fid)
+            if base_col is None or zg is None:
+                continue
+            chosen, shift_steps, rejected = _first_free_shift(
+                base_col, zg, model, loads, row_index, lambda: time.monotonic() >= mono_deadline,
+            )
+            if rejected:
+                zeta_rejected += 1
+            if chosen is not None:
+                if shift_steps > 0:
+                    shifted_flights += 1
+                    total_shift_steps += shift_steps
+                loads.update(chosen.claims)
+                supplied[fid] = (chosen,)
+        extra = {"astar_stats": astar_stats, "zeta_domain_rejected": zeta_rejected}
+    elif mode == "zeta_fcfs":
+        from freespace_sim.planner.zeta.fcfs import run_fcfs
+        from freespace_sim.planner.zeta.planner import ZetaPlannerParams
+
+        fcfs_options = tighten_zeta_options(options, solve_params.zeta_search_memory_bytes)
+        leg_s = 10.0 if fcfs_leg_seconds is None else fcfs_leg_seconds
+        routes, _fcfs_intents, fcfs_stats = run_fcfs(
+            config,
+            list(fcfs_ordered),
+            tuple(catalog.entries),
+            ZetaPlannerParams(
+                options=fcfs_options,
+                objective=solve_params.objective,
+                max_air_overrun_hops=solve_params.max_air_overrun_hops,
+                time_limit_s=leg_s,
+            ),
+            deadline=mono_deadline,
+        )
+        jointly_feasible = fcfs_stats["violated_rows"] == 0
+        for route in routes.values():
+            col = _column(route)
+            if col is not None:
+                supplied[col.flight_id] = (col,)
+                if col.flight_id in zgs and col.departure_step > zgs[col.flight_id].fg.base_step:
+                    shifted_flights += 1
+                    total_shift_steps += col.departure_step - zgs[col.flight_id].fg.base_step
+        extra = {
+            "fcfs_leg_seconds": leg_s,
+            "fcfs_elapsed_s": fcfs_stats["elapsed_s"],
+            "fcfs_pricing_wall_s": fcfs_stats["pricing_wall_s"],
+            "fcfs_searches_complete": fcfs_stats["searches_complete"],
+        }
+
+    if not supplied:
+        raise RuntimeError(f"--zeta-seed {mode} produced no valid seed columns")
+
+    prep_s = time.monotonic() - prep_started
+    physical_cost = math.fsum(cols[0].delay_s for cols in supplied.values())
+    seed_info = {
+        "mode": mode,
+        "prep_s": prep_s,
+        "flights": len(reqs),
+        "seeded_flights": len(supplied),
+        "unseeded_flights": len(reqs) - len(supplied),
+        "shifted_flights": shifted_flights,
+        "total_shift_steps": total_shift_steps,
+        "jointly_claim_feasible": jointly_feasible,
+        "seeded_physical_cost": physical_cost,
+        "seeded_objective_cost": physical_cost + (len(reqs) - len(supplied)) * solve_params.M,
+        **extra,
+    }
+    remaining_s = max(1.0, solve_params.time_limit_s - prep_s)
+    effective_reserve = (
+        None if solve_params.ip_reserve_s is None else min(solve_params.ip_reserve_s, 0.5 * remaining_s)
+    )
+    next_params = replace(
+        solve_params,
+        seed_nominal_routes=False,
+        seed_ladder_steps=0,
+        time_limit_s=remaining_s,
+        ip_reserve_s=effective_reserve,
+    )
+    return next_params, supplied, seed_info
 
 
 def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
@@ -465,12 +731,18 @@ def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
         shared += ["--param", pair]
     if args.flight_records:
         shared.append("--flight-records")
+    zeta_seed = getattr(args, "zeta_seed", "default")
+    fcfs_leg_seconds = getattr(args, "zeta_fcfs_leg_seconds", None)
     for arm, out in zip(arms, outputs):
         command = [sys.executable, "-m", "experiments.colgen_full_cohort", *shared,
                    "--pricing", arm, "--out", str(out)]
         if arm == "zeta":
             for pair in args.zeta_option:
                 command += ["--zeta-option", pair]
+            if zeta_seed != "default":
+                command += ["--zeta-seed", zeta_seed]
+            if fcfs_leg_seconds is not None:
+                command += ["--zeta-fcfs-leg-seconds", str(fcfs_leg_seconds)]
         subprocess.run(command, check=True)
 
 
@@ -506,6 +778,10 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
                         help="ColGenParams override NAME=VALUE (repeatable; applies to both arms)")
     parser.add_argument("--zeta-option", action="append", default=[],
                         help="ZetaOptions override NAME=VALUE (repeatable; zeta arm only)")
+    parser.add_argument("--zeta-seed", choices=ZETA_SEED_MODES, default="default",
+                        help="Zeta initial-column seeding strategy (zeta arm only)")
+    parser.add_argument("--zeta-fcfs-leg-seconds", type=float, default=None,
+                        help="per-leg timeout for --zeta-seed zeta_fcfs (default 10.0)")
     parser.add_argument("--flight-records", action="store_true",
                         help="keep per-flight pricing records in each round's history")
     parser.add_argument("--options-file", type=Path, default=None,
@@ -519,6 +795,13 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     arms = args.pricing.split(",")
     if not arms or any(arm not in ("dp", "zeta") for arm in arms):
         raise SystemExit("--pricing takes dp, zeta, or a comma-separated sequence of them")
+    if (args.zeta_seed != "default" or args.zeta_fcfs_leg_seconds is not None) and "zeta" not in arms:
+        raise SystemExit("--zeta-seed applies only to --pricing zeta")
+    if args.zeta_fcfs_leg_seconds is not None:
+        if args.zeta_seed != "zeta_fcfs":
+            raise SystemExit("--zeta-fcfs-leg-seconds applies only with --zeta-seed zeta_fcfs")
+        if not (math.isfinite(args.zeta_fcfs_leg_seconds) and args.zeta_fcfs_leg_seconds > 0):
+            raise SystemExit("--zeta-fcfs-leg-seconds must be finite and positive")
     param_overrides, zeta_overrides, options_record = resolve_overrides(args)
     _mark("option_imports_resolved")
     if len(arms) > 1:
@@ -563,13 +846,38 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     input_s = time.monotonic() - started
     _mark("input_rebuilt")
 
+    zeta_seed_prep: dict[str, Any] | None = None
+    effective_params: Any = params
     if args.pricing == "zeta":
         from freespace_sim.planner.colgen.zeta_solver import solve_zeta
         from freespace_sim.planner.zeta.native import prepare_compiled_loop
 
         def solve(reqs: Any, config: Any, statics: Any, solve_params: Any) -> Any:
             """Run the Zeta pricing solve."""
-            return solve_zeta(reqs, config, statics, solve_params, options=options)
+            nonlocal zeta_seed_prep, effective_params
+            if args.zeta_seed == "default" or reqs is not requests:
+                return solve_zeta(reqs, config, statics, solve_params, options=options)
+            next_params, supplied, prep_info = prepare_zeta_seeds(
+                args.zeta_seed,
+                reqs,
+                config,
+                statics,
+                solve_params,
+                options,
+                fcfs_leg_seconds=args.zeta_fcfs_leg_seconds,
+            )
+            zeta_seed_prep = prep_info
+            effective_params = next_params
+            if supplied is None:
+                return solve_zeta(reqs, config, statics, next_params, options=options)
+            return solve_zeta(
+                reqs,
+                config,
+                statics,
+                next_params,
+                options=options,
+                seed_columns=supplied,
+            )
     else:
         from freespace_sim.planner.colgen.solver import ColGenSolver
 
@@ -614,6 +922,13 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
             if options is not None and options.endpoint_dp_check:
                 from freespace_sim.planner.zeta.endpoint_dp import warm_endpoint_dp
                 warm_endpoint_dp()
+            if options is not None and args.zeta_seed == "astar_fcfs":
+                from freespace_sim import sim
+                sim.run(
+                    replace(warm_cfg, planner="astar"),
+                    requests=list(warm_requests[:1]),
+                    planner_name="astar",
+                )
             warm_result = solve(warm_requests, warm_cfg, (), warm_params)
             if _events is not None:
                 _mark("warm_result", stats={k: v for k, v in warm_result.stats.items()
@@ -633,6 +948,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
 
     if args.stop_after:
         setup = {"stopped_after": args.stop_after, "pricing": args.pricing, "flights": len(requests),
+                 "zeta_seed": args.zeta_seed if args.pricing == "zeta" else None,
                  "input_sha256": hashlib.sha256(input_bytes).hexdigest(), "params": asdict(params),
                  "zeta_options": asdict(options) if options is not None else None,
                  "entry_to_setup_end_s": time.monotonic() - entry_started,
@@ -676,9 +992,11 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         "input": str(args.input), "input_sha256": hashlib.sha256(input_bytes).hexdigest(),
         "workers": args.workers, "gurobi_threads": os.environ.get("COLGEN_GUROBI_THREADS"),
         "lp_gap_applied": lp_gap_applied,
-        "params": asdict(params), "param_overrides": overrides,
+        "params": asdict(effective_params), "param_overrides": overrides,
         "zeta_options": None if options is None else asdict(options),
         "zeta_option_overrides": zeta_overrides if options is not None else None,
+        "zeta_seed": args.zeta_seed if args.pricing == "zeta" else None,
+        "zeta_seed_prep": zeta_seed_prep,
         "options_file": options_record,
         "memory_sizing": sizing,
         "entry_to_audit_s": entry_to_audit_s,

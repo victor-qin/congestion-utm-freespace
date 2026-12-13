@@ -325,6 +325,7 @@ def search_compact(
         from .leg_cache import get_footprint, get_timing
     cache_size = cache_peak = cache_hits = cache_misses = 0
     sequence_cache: dict[tuple[int, int, int, bool, bool], int] = {}
+    sink_cache = {}
     # Spatial geometry is independent of the current dual vector and survives LP rounds.
     if not hasattr(graph, "_compact_geometry"):
         graph._compact_geometry = {}
@@ -463,33 +464,6 @@ def search_compact(
             limit = min(best, cut)
             early_candidate_ready = improves
 
-    def check_destination(label: int, *, queued: bool = False) -> None:
-        """Rebuild and validate the sink with the same canonical claims at insertion and pop."""
-        context = labels.int_view[2, label]
-        dep, oi, di, _goal, _ground, _fold = contexts[context]
-        path = labels.path(label, cells)
-        column = Route(fg.request.flight_id, dep, 0, oi, di, path, 0.0)
-        canonical = graph.canonical_route(column, model)
-        if canonical is None:
-            if queued:
-                checked_terminals.add(label)
-            return
-        sink_rows = graph.rows(graph.endpoint(False, labels.float_view[0, label]))
-        paid = set(paid_arrays[labels.int_view[3, label]])
-        paid.update(table.ids[row] for row in sink_rows if row in prices)
-        canonical_paid = {table.ids[row] for row in canonical.claims if row in prices}
-        if history is None:
-            matches = paid == canonical_paid
-        else:
-            cutoff = labels.float_view[0, label] - max(0.0, cfg.time_buffer_s)
-            canonical_live = ({row for row in canonical_paid if row_ends[row] > cutoff}
-                              if graph.options.expire_history else canonical_paid)
-            matches = (paid == canonical_live and labels.retired[label]
-                       + history.charge(paid) == history.charge(canonical_paid))
-        if not matches:
-            raise AssertionError("compiled and canonical reservation prices disagree")
-        accept(canonical, queued=queued, already_canonical=True, label=label)
-
     def bound(context: int, length: float, remaining: float, positive: float) -> float:
         """Use the reference's admissible geometric and all-negative-credit relaxation."""
         _dep, _oi, _di, _goal, ground, fold = contexts[context]
@@ -498,6 +472,66 @@ def search_compact(
             detour: float = max(0.0, length + remaining + fold - graph.reference)
             cost += model.air_weight * detour / cfg.nominal_speed_mps
         return price_floor(cost, positive, negative, price_error, tol)
+
+    def check_destination(label: int, *, queued: bool = False) -> None:
+        """Rebuild and validate the sink with the same canonical claims at insertion and pop."""
+        context = labels.int_view[2, label]
+        stamp: float = labels.float_view[0, label]
+        sink_entry = sink_cache.get(stamp)
+        if sink_entry is None:
+            sink_rows = graph.rows(graph.endpoint(False, stamp))
+            sink_blocked = not sink_rows.isdisjoint(forbidden_rows)
+            cutoff = stamp - max(0.0, cfg.time_buffer_s)
+            sink_priced = tuple(table.ids[row] for row in sink_rows if row in prices)
+            sink_live_pos = tuple(
+                rid for rid in sink_priced
+                if table.positive[rid] > 0.0
+                and (not graph.options.expire_history or row_ends[rid] > cutoff)
+            )
+            sink_entry = (sink_blocked, sink_priced, sink_live_pos)
+            sink_cache[stamp] = sink_entry
+        sink_blocked, sink_priced, sink_live_pos = sink_entry
+        if sink_blocked:
+            if queued:
+                checked_terminals.add(label)
+            return
+        paid = set(paid_arrays[labels.int_view[3, label]])
+        if math.isfinite(best) or (snap is not None and math.isfinite(reported_cost)):
+            sink_added = (
+                math.fsum(float(table.positive[rid]) for rid in sink_live_pos if rid not in paid)
+                if sink_live_pos
+                else 0.0
+            )
+            sink_floor = bound(
+                context, labels.float_view[1, label], 0.0, labels.float_view[2, label] + sink_added,
+            )
+            if sink_floor >= best and (
+                snap is None or snapped_lower_bound(sink_floor, snap) >= reported_cost
+            ):
+                if queued:
+                    checked_terminals.add(label)
+                return
+        dep, oi, di, _goal, _ground, _fold = contexts[context]
+        path = labels.path(label, cells)
+        column = Route(fg.request.flight_id, dep, 0, oi, di, path, 0.0)
+        canonical = graph.canonical_route(column, model)
+        if canonical is None:
+            if queued:
+                checked_terminals.add(label)
+            return
+        paid.update(sink_priced)
+        canonical_paid = {table.ids[row] for row in canonical.claims if row in prices}
+        if history is None:
+            matches = paid == canonical_paid
+        else:
+            cutoff = stamp - max(0.0, cfg.time_buffer_s)
+            canonical_live = ({row for row in canonical_paid if row_ends[row] > cutoff}
+                              if graph.options.expire_history else canonical_paid)
+            matches = (paid == canonical_live and labels.retired[label]
+                       + history.charge(paid) == history.charge(canonical_paid))
+        if not matches:
+            raise AssertionError("compiled and canonical reservation prices disagree")
+        accept(canonical, queued=queued, already_canonical=True, label=label)
 
     def intern_paid(paid: np.ndarray) -> int:
         """Intern immutable sorted row-id sets, with byte equality rather than hash-only equality."""

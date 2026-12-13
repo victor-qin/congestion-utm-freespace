@@ -26,6 +26,8 @@ def run_fcfs(
     requests: list[FlightRequest],
     terms: tuple,
     params: ZetaPlannerParams,
+    *,
+    deadline: float | None = None,
 ) -> tuple[dict[int, Route], dict[int, OperationalIntent], dict[str, Any]]:
     """File each request in simulator order and audit the resulting buffered row loads.
 
@@ -35,6 +37,7 @@ def run_fcfs(
     - requests (list[FlightRequest]): one-way requests with unique flight ids.
     - terms (tuple): permanent ``(center, Terminal)`` catalogue registered before filing.
     - params (ZetaPlannerParams): route domain, objective and budget for each leg.
+    - deadline (float | None): optional absolute ``time.monotonic()`` cutoff across the sweep.
 
     Return
     --------
@@ -64,7 +67,19 @@ def run_fcfs(
     intents: dict[int, OperationalIntent] = {}
     records = []
     for req in sorted(requests, key=FlightRequest.sort_key):
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            leg_limit = (
+                remaining if params.time_limit_s is None else min(params.time_limit_s, remaining)
+            )
+        else:
+            leg_limit = params.time_limit_s
         uss = usses[req.uss_id]
+        uss.planner.params = (
+            params if leg_limit == params.time_limit_s else replace(params, time_limit_s=leg_limit)
+        )
         intent = uss.handle_request(req)
         result = uss.planner.last_result
         if intent.denial_reason is DenialReason.CONFLICT_AT_COMMIT:

@@ -43,6 +43,22 @@ Durable record of mistakes likely to recur between PRs. Format follows the `CONT
   alongside `"cell"` duals. Files: `freespace_sim/planner/zeta/endpoint_dp.py`,
   `tests/test_zeta_search.py`.
 
+- 2026-12-10T21:31Z [CODE/TOOL] In untargeted (`early_return=False`, `settings.target_cost is None`)
+  FCFS Zeta*, keeping `ZetaGraph.seed_routes` limited to `base_step` leaves `incumbent=None, limit=math.inf`
+  whenever earlier filings block all `base_step` seeds; `search_compact` then enqueues all departure
+  roots with no finite cutoff so `SuffixTableBound` cannot prune finite-floor states and searches deny
+  on `search_cap` even at `1,000,000` labels (resolved by branch-and-bound delayed static seed scanning
+  via `seed_ladder_steps > 0`). Delayed ladder shifts must also pre-filter against shift-invariant
+  core `forbidden_rows` claims before invoking `canonical_route`, so genuinely denied legs reject
+  saturated shifts in O(1) lookups instead of calling `ledger.any_conflict` across `seed_ladder_steps * K`
+  candidates. Separately, `queue_destination_check` gates on `early_return or settings.target_cost is None`
+  so untargeted FCFS tightens `limit` on destination insertion while targeted `early_return=False` CG
+  exact-pricing sweeps (`target_cost is not None`) keep `queued_destination_checks == 0`; meanwhile,
+  lifting the `early_return` guard on `endpoint_dp_check` and clamping large horizons to `endpoint_dp_max_states`
+  means explicit `endpoint_dp_check=True` configs now run Endpoint DP (and clamp rather than decline
+  oversized horizons) even when `early_return=False`. Files:
+  `freespace_sim/planner/zeta/{compact,search,planner,endpoint_dp}.py`, `tests/test_zeta_search.py`.
+
 - 2026-12-09T21:45Z [CODE/TOOL] Combining a reverse suffix DP table (such as the 1-leg Endpoint DP
   `SuffixTableBound`, which charges final Link `L` union customer hover) with Zeta*'s accumulated
   prefix `positive_paid` double-counts 4D buffered cell/time rows shared across `(Link L-1, Link L)`

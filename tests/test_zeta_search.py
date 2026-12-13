@@ -3842,7 +3842,13 @@ def test_endpoint_dp_p2_and_terminal_label_fixes(queued_landing_case, monkeypatc
     exact_ref = price_zeta(
         ZetaGraph(
             free_fg, base_graph.cfg, base_graph.row_index,
-            replace(free_opts, endpoint_dp_check=False, early_return=False),
+            replace(
+                free_opts,
+                endpoint_dp_check=False,
+                early_return=False,
+                merge_equivalent_histories=False,
+                merge_shorter_histories=False,
+            ),
         ),
         handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
     )
@@ -3867,13 +3873,26 @@ def test_endpoint_dp_p2_and_terminal_label_fixes(queued_landing_case, monkeypatc
         handoff_rcs.append(h_res.reduced_cost)
 
         ex_graph = ZetaGraph(
-            free_fg, base_graph.cfg, base_graph.row_index, replace(c_opts, early_return=False),
+            free_fg, base_graph.cfg, base_graph.row_index,
+            replace(
+                c_opts,
+                early_return=False,
+                merge_equivalent_histories=False,
+                merge_shorter_histories=False,
+            ),
         )
         ex_res = price_zeta(
             ex_graph, handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
         )
-        assert ex_res.complete and ex_res.reduced_cost == pytest.approx(exact_ref.reduced_cost, abs=1e-6)
+        assert ex_res.complete and ex_res.endpoint_dp_handoffs == 1
+        assert ex_res.reduced_cost == pytest.approx(exact_ref.reduced_cost, abs=1e-6)
         assert ex_res.upper_bound == pytest.approx(exact_ref.upper_bound, abs=1e-6)
+        ex_merged = price_zeta(
+            ZetaGraph(free_fg, base_graph.cfg, base_graph.row_index, replace(c_opts, early_return=False)),
+            handoff_duals, pi_handoff, free_params, known_columns=(free_seed,),
+        )
+        assert ex_merged.reduced_cost == pytest.approx(exact_ref.reduced_cost, abs=1e-6)
+        assert ex_merged.upper_bound >= exact_ref.reduced_cost - 1e-9
     assert handoff_rcs[0] == pytest.approx(handoff_rcs[1], abs=1e-9)
 
     # On a congested destination, queued sink pre-pruning matches unpruned answers across backends.

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+from numba import njit
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 from scipy.sparse import csc_matrix, diags
 
@@ -1032,6 +1033,196 @@ def _column_sort_key(column: Column) -> tuple[object, ...]:
     )
 
 
+_EMPTY_I32 = np.empty(0, dtype=np.int32)
+_EMPTY_F64 = np.empty(0, dtype=np.float64)
+
+
+class _RowBucket(list):
+    """List of column indices claiming one row while recording its dense CSR row id.
+
+    Attributes
+    ------------
+    - rid (int): dense CSR row index assigned when this row becomes bindable.
+    """
+
+    __slots__ = ("rid",)
+
+    def __init__(self, first_index: int, rid: int) -> None:
+        """Initialize a single-element bucket tracking column ``first_index`` and dense row ``rid``."""
+        super().__init__((first_index,))
+        self.rid = rid
+
+
+@njit(cache=True, nogil=True)
+def _greedy_fill_csr(
+    greedy_order: np.ndarray,
+    col_flight: np.ndarray,
+    col_obj: np.ndarray,
+    csr_offsets: np.ndarray,
+    csr_indices: np.ndarray,
+    rem_cap: np.ndarray,
+    sel_by_flight: np.ndarray,
+    accepted_out: np.ndarray,
+    n_accepted: int,
+) -> int:
+    """
+    Fill uncovered flights in deterministic greedy order subject to remaining row capacities.
+
+    Parameters
+    ------------
+    - greedy_order (np.ndarray): int32 column indices ordered descending by objective then key.
+    - col_flight (np.ndarray): int32 dense flight index per column.
+    - col_obj (np.ndarray): float64 column objective ``M - delay_s``.
+    - csr_offsets (np.ndarray): int32 CSR column claim offsets into ``csr_indices``.
+    - csr_indices (np.ndarray): int32 dense row IDs claimed by each column.
+    - rem_cap (np.ndarray): int32 remaining row capacities updated in place.
+    - sel_by_flight (np.ndarray): int32 active column index per flight (-1 if uncovered).
+    - accepted_out (np.ndarray): int32 buffer recording accepted columns in insertion order.
+    - n_accepted (int): current count of entries already populated in ``accepted_out``.
+
+    Return
+    --------
+    - output (int): updated number of accepted columns recorded in ``accepted_out``.
+    """
+    n_order = greedy_order.shape[0]
+    for pos in range(n_order):
+        idx = int(greedy_order[pos])
+        if col_obj[idx] <= 0.0:
+            continue
+        f_idx = int(col_flight[idx])
+        if sel_by_flight[f_idx] >= 0:
+            continue
+        lo = int(csr_offsets[idx])
+        hi = int(csr_offsets[idx + 1])
+        ok = True
+        for k in range(lo, hi):
+            if rem_cap[int(csr_indices[k])] < 1:
+                ok = False
+                break
+        if ok:
+            sel_by_flight[f_idx] = idx
+            accepted_out[n_accepted] = idx
+            n_accepted += 1
+            for k in range(lo, hi):
+                rem_cap[int(csr_indices[k])] -= 1
+    return n_accepted
+
+
+@njit(cache=True, nogil=True)
+def _round_heuristic_try_csr(
+    forced_arr: np.ndarray,
+    is_forced: np.ndarray,
+    perm: np.ndarray,
+    probabilities: np.ndarray,
+    greedy_order: np.ndarray,
+    col_flight: np.ndarray,
+    col_obj: np.ndarray,
+    csr_offsets: np.ndarray,
+    csr_indices: np.ndarray,
+    init_rem_cap: np.ndarray,
+    draws: np.ndarray,
+    rem_cap_work: np.ndarray,
+    sel_by_flight: np.ndarray,
+    accepted_out: np.ndarray,
+) -> tuple[int, int]:
+    """
+    Execute one randomized rounding restart followed by greedy completion using CSR rows.
+
+    Parameters
+    ------------
+    - forced_arr (np.ndarray): int32 sorted column indices with clipped probability >= 1.
+    - is_forced (np.ndarray): uint8 indicator array of forced column indices.
+    - perm (np.ndarray): int64 random column permutation for this restart.
+    - probabilities (np.ndarray): float64 clipped rounding probabilities per column.
+    - greedy_order (np.ndarray): int32 canonical greedy fill order across all columns.
+    - col_flight (np.ndarray): int32 dense flight index per column.
+    - col_obj (np.ndarray): float64 objective value per column.
+    - csr_offsets (np.ndarray): int32 CSR offsets per column.
+    - csr_indices (np.ndarray): int32 CSR dense row IDs.
+    - init_rem_cap (np.ndarray): int32 remaining row capacities after ``fixed_loads``.
+    - draws (np.ndarray): float64 uniform draws consumed in scalar ``rng.random()`` order.
+    - rem_cap_work (np.ndarray): int32 scratch buffer updated in place for this restart.
+    - sel_by_flight (np.ndarray): int32 scratch selected column per flight (-1 if none).
+    - accepted_out (np.ndarray): int32 scratch acceptance-order buffer.
+
+    Return
+    --------
+    - output (tuple[int, int]): ``(n_accepted, draws_consumed)``.
+    """
+    for r in range(init_rem_cap.shape[0]):
+        rem_cap_work[r] = init_rem_cap[r]
+    for f in range(sel_by_flight.shape[0]):
+        sel_by_flight[f] = -1
+    n_accepted = 0
+    for pos in range(forced_arr.shape[0]):
+        idx = int(forced_arr[pos])
+        f_idx = int(col_flight[idx])
+        if sel_by_flight[f_idx] >= 0 or probabilities[idx] <= 0.0:
+            continue
+        lo = int(csr_offsets[idx])
+        hi = int(csr_offsets[idx + 1])
+        ok = True
+        for k in range(lo, hi):
+            if rem_cap_work[int(csr_indices[k])] < 1:
+                ok = False
+                break
+        if ok:
+            sel_by_flight[f_idx] = idx
+            accepted_out[n_accepted] = idx
+            n_accepted += 1
+            for k in range(lo, hi):
+                rem_cap_work[int(csr_indices[k])] -= 1
+    draw_cursor = 0
+    for pos in range(perm.shape[0]):
+        idx = int(perm[pos])
+        f_idx = int(col_flight[idx])
+        if sel_by_flight[f_idx] >= 0 or probabilities[idx] <= 0.0:
+            continue
+        if is_forced[idx] == 0:
+            u = draws[draw_cursor]
+            draw_cursor += 1
+            if u >= probabilities[idx]:
+                continue
+        lo = int(csr_offsets[idx])
+        hi = int(csr_offsets[idx + 1])
+        ok = True
+        for k in range(lo, hi):
+            if rem_cap_work[int(csr_indices[k])] < 1:
+                ok = False
+                break
+        if ok:
+            sel_by_flight[f_idx] = idx
+            accepted_out[n_accepted] = idx
+            n_accepted += 1
+            for k in range(lo, hi):
+                rem_cap_work[int(csr_indices[k])] -= 1
+    n_accepted = _greedy_fill_csr(
+        greedy_order, col_flight, col_obj, csr_offsets, csr_indices,
+        rem_cap_work, sel_by_flight, accepted_out, n_accepted,
+    )
+    return n_accepted, draw_cursor
+
+
+def warm_master_kernels() -> None:
+    """Pre-compile or load cached Numba CSR kernels used by ``RestrictedMaster``."""
+    off = np.array([0, 1], dtype=np.int32)
+    idx1 = np.zeros(1, dtype=np.int32)
+    u8_1 = np.zeros(1, dtype=np.uint8)
+    i64_1 = np.zeros(1, dtype=np.int64)
+    f1 = np.zeros(1, dtype=np.float64)
+    cap1 = np.ones(1, dtype=np.int32)
+    work1 = np.empty(1, dtype=np.int32)
+    sel1 = np.full(1, -1, dtype=np.int32)
+    acc1 = np.empty(1, dtype=np.int32)
+    _round_heuristic_try_csr(
+        idx1, u8_1, i64_1, f1, idx1, idx1, f1, off, idx1, cap1, _EMPTY_F64, work1, sel1, acc1,
+    )
+    _round_heuristic_try_csr(
+        _EMPTY_I32, u8_1, i64_1, np.array([0.5], dtype=np.float64), idx1, idx1, f1,
+        off, idx1, _EMPTY_I32, np.array([0.25], dtype=np.float64), _EMPTY_I32, sel1, acc1,
+    )
+
+
 class RestrictedMaster:
     """Restricted trajectory master with lazily materialized capacity rows."""
 
@@ -1152,6 +1343,19 @@ class RestrictedMaster:
         self.last_ip_setup_s = 0.0
         self._warm_start: np.ndarray | None = None
         self._heuristic_selection: dict[int, Column] = {}
+        self._flight_to_idx: dict[int, int] = {fid: idx for idx, fid in enumerate(self.flight_ids)}
+        self._csr_row_caps: list[int] = []
+        self._csr_offsets: list[int] = [0]
+        self._csr_indices_buf = np.empty(4096, dtype=np.int32)
+        self._csr_nnz = 0
+        self._col_flight_idx: list[int] = []
+        self._col_sort_keys: list[tuple[object, ...] | None] = []
+        self._cached_csr_n_cols = -1
+        self._cached_csr_offsets = _EMPTY_I32
+        self._cached_csr_indices = _EMPTY_I32
+        self._cached_col_flight = _EMPTY_I32
+        self._cached_col_obj = _EMPTY_F64
+        self._cached_greedy_order = _EMPTY_I32
 
     @property
     def backend(self) -> LpBackend:
@@ -1276,22 +1480,40 @@ class RestrictedMaster:
         has_fixed = bool(fixed_loads)
         row_first_flight = self._row_first_flight
         row_flight_sets = self._row_flight_sets
+        csr_row_caps = self._csr_row_caps
+        csr_nnz = self._csr_nnz
+        claim_len = len(normalized_claims)
+        csr_need = csr_nnz + claim_len
+        csr_indices_buf = self._csr_indices_buf
+        if csr_need > csr_indices_buf.shape[0]:
+            new_cap = max(csr_need, csr_indices_buf.shape[0] * 2)
+            grown = np.empty(new_cap, dtype=np.int32)
+            grown[:csr_nnz] = csr_indices_buf[:csr_nnz]
+            csr_indices_buf = grown
+            self._csr_indices_buf = csr_indices_buf
+        write_pos = csr_nnz
         fid = column.flight_id
         for row in normalized_claims:
             bucket = columns_by_row.get(row)
             if bucket is None:
-                columns_by_row[row] = [index]
+                row_cap = (
+                    (1 if row[0] == "cell" else term_caps[row[1]])
+                    if term_caps is not None and row[0] in ("cell", "term") and (row[0] == "cell" or row[1] in term_caps)
+                    else self.row_index.cap(row)
+                )
+                rid = len(csr_row_caps)
+                csr_row_caps.append(row_cap)
+                columns_by_row[row] = _RowBucket(index, rid)
             else:
+                rid = bucket.rid  # type: ignore[attr-defined]
+                row_cap = csr_row_caps[rid]
                 bucket.append(index)
+            csr_indices_buf[write_pos] = rid
+            write_pos += 1
             # Bindability, maintained here for the same reason `_columns_by_row` is: this is
             # the one place a column is committed, and the checks above have already run.
             if row in bindable:
                 continue
-            row_cap = (
-                (1 if row[0] == "cell" else term_caps[row[1]])
-                if term_caps is not None
-                else self.row_index.cap(row)
-            )
             headroom = row_cap - (fixed_loads.get(row, 0) if has_fixed else 0)
             if headroom <= 0:
                 bindable.add(row)
@@ -1311,6 +1533,10 @@ class RestrictedMaster:
                     if len(seen) > headroom:
                         bindable.add(row)
                         del row_flight_sets[row]
+        self._csr_nnz = write_pos
+        self._csr_offsets.append(write_pos)
+        self._col_flight_idx.append(self._flight_to_idx[fid])
+        self._col_sort_keys.append(None)
         self._column_indices[column] = index
         self._columns_by_flight.setdefault(column.flight_id, []).append(index)
         self._objectives.append(objective)
@@ -1652,17 +1878,67 @@ class RestrictedMaster:
         """True if adding ``column`` keeps every row it claims within capacity given ``loads``."""
         return all(loads.get(row, 0) + 1 <= self.row_index.cap(row) for row in column.claims)
 
+    def _sort_key_of(self, index: int) -> tuple[object, ...]:
+        """Return and cache the canonical tie-break sort key for column ``index``."""
+        cached = self._col_sort_keys[index]
+        if cached is None:
+            cached = _column_sort_key(self._columns[index])
+            self._col_sort_keys[index] = cached
+        return cached
+
+    def _csr_arrays(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return contiguous CSR and greedy-order arrays for the current append-only column pool."""
+        n_cols = len(self._columns)
+        if self._cached_csr_n_cols != n_cols:
+            if n_cols == 0:
+                self._cached_csr_offsets = np.zeros(1, dtype=np.int32)
+                self._cached_csr_indices = _EMPTY_I32
+                self._cached_col_flight = _EMPTY_I32
+                self._cached_col_obj = _EMPTY_F64
+                self._cached_greedy_order = _EMPTY_I32
+            else:
+                self._cached_csr_offsets = np.asarray(self._csr_offsets, dtype=np.int32)
+                self._cached_csr_indices = self._csr_indices_buf[:self._csr_nnz]
+                self._cached_col_flight = np.asarray(self._col_flight_idx, dtype=np.int32)
+                self._cached_col_obj = np.asarray(self._objectives, dtype=np.float64)
+                self._cached_greedy_order = np.asarray(
+                    sorted(
+                        range(n_cols),
+                        key=lambda index: (-self._objectives[index], self._sort_key_of(index)),
+                    ),
+                    dtype=np.int32,
+                )
+            self._cached_csr_n_cols = n_cols
+        return (
+            self._cached_csr_offsets,
+            self._cached_csr_indices,
+            self._cached_col_flight,
+            self._cached_col_obj,
+            self._cached_greedy_order,
+        )
+
+    def _initial_rem_caps(self) -> np.ndarray:
+        """Build remaining integer row capacities over tracked CSR rows after ``fixed_loads``."""
+        if not self._csr_row_caps:
+            return _EMPTY_I32
+        rem = np.asarray(self._csr_row_caps, dtype=np.int32).copy()
+        columns_by_row = self._columns_by_row
+        for row, load in self.fixed_loads.items():
+            bucket = columns_by_row.get(row)
+            if bucket is not None:
+                rem[bucket.rid] -= int(load)  # type: ignore[attr-defined]
+        return rem
+
     def _greedy_order(self) -> list[int]:
         """Column indices, best objective first, ties broken canonically.
 
         Shared by `round_heuristic`'s fill and `complete_selection` so the two greedy
         passes cannot drift apart on the ordering that decides what each one picks.
         """
-
-        return sorted(
-            range(len(self._columns)),
-            key=lambda index: (-self._objectives[index], _column_sort_key(self._columns[index])),
-        )
+        _, _, _, _, greedy_order = self._csr_arrays()
+        return greedy_order.tolist()
 
     def complete_selection(self, pinned: Mapping[int, Column]) -> dict[int, Column]:
         """Keep ``pinned`` exactly, and fill every flight it does not name around it.
@@ -1703,20 +1979,37 @@ class RestrictedMaster:
         if over:
             raise ValueError(f"pinned selection violates {len(over)} capacity claims")
 
-        selected = dict(pinned_columns)
-        for index in self._greedy_order():
-            column = self._columns[index]
-            # A column whose objective is non-positive is worse than leaving the flight
-            # unassigned, so `round_heuristic` skips it and so does this.
-            if self._objectives[index] <= 0.0 or column.flight_id in selected:
-                continue
-            if self._can_add(column, loads):
-                selected[column.flight_id] = column
-                loads.update(column.claims)
+        if not self._columns:
+            return {
+                flight_id: pinned_columns[flight_id]
+                for flight_id in self.flight_ids
+                if flight_id in pinned_columns
+            }
+        csr_offsets, csr_indices, col_flight, col_obj, greedy_order = self._csr_arrays()
+        rem_cap = self._initial_rem_caps()
+        sel_by_flight = np.full(len(self.flight_ids), -1, dtype=np.int32)
+        accepted = np.empty(len(self.flight_ids), dtype=np.int32)
+        n_acc = 0
+        columns_by_row = self._columns_by_row
+        flight_to_idx = self._flight_to_idx
+        for flight_id, column in pinned_columns.items():
+            col_idx = self._column_indices[column]
+            sel_by_flight[flight_to_idx[flight_id]] = col_idx
+            accepted[n_acc] = col_idx
+            n_acc += 1
+            for row in column.claims:
+                bucket = columns_by_row.get(row)
+                if bucket is not None:
+                    rem_cap[bucket.rid] -= 1  # type: ignore[attr-defined]
+        _greedy_fill_csr(
+            greedy_order, col_flight, col_obj, csr_offsets, csr_indices,
+            rem_cap, sel_by_flight, accepted, n_acc,
+        )
+        columns = self._columns
         return {
-            flight_id: selected[flight_id]
-            for flight_id in self.flight_ids
-            if flight_id in selected
+            flight_id: columns[int(col_idx)]
+            for flight_id, col_idx in zip(self.flight_ids, sel_by_flight, strict=True)
+            if col_idx >= 0
         }
 
     def round_heuristic(
@@ -1743,8 +2036,9 @@ class RestrictedMaster:
         - output (dict[int, Column]): the best selection found, keyed by flight id.
         """
 
+        n_cols = len(self._columns)
         values = np.asarray(x, dtype=float)
-        if values.shape != (len(self._columns),):
+        if values.shape != (n_cols,):
             raise ValueError("x has the wrong number of columns")
         if not np.all(np.isfinite(values)):
             raise ValueError("x must contain finite values")
@@ -1755,9 +2049,26 @@ class RestrictedMaster:
         probabilities = np.clip(values, 0.0, 1.0)
         probabilities[probabilities <= epsilon] = 0.0
         probabilities[probabilities >= 1.0 - epsilon] = 1.0
-        greedy_order = self._greedy_order()
 
-        best: dict[int, Column] = {}
+        csr_offsets, csr_indices, col_flight, col_obj, greedy_order = self._csr_arrays()
+        init_rem_cap = self._initial_rem_caps()
+        forced = sorted(
+            (index for index, value in enumerate(probabilities) if value >= 1.0),
+            key=lambda index: (-values[index], self._sort_key_of(index)),
+        )
+        forced_arr = np.asarray(forced, dtype=np.int32) if forced else _EMPTY_I32
+        is_forced = np.zeros(n_cols, dtype=np.uint8)
+        if forced_arr.shape[0]:
+            is_forced[forced_arr] = 1
+        m_frac = int(np.count_nonzero((probabilities > 0.0) & (probabilities < 1.0)))
+
+        n_flights = len(self.flight_ids)
+        rem_cap_work = np.empty_like(init_rem_cap)
+        sel_by_flight = np.empty(n_flights, dtype=np.int32)
+        accepted_out = np.empty(n_flights, dtype=np.int32)
+        objectives_list = self._objectives
+
+        best_sel: np.ndarray | None = None
         best_objective = -math.inf
         best_signature: tuple[tuple[object, ...], ...] | None = None
         # PER-TRY OUTCOMES.  The stage has produced exactly one observable -- "no
@@ -1768,59 +2079,55 @@ class RestrictedMaster:
         try_objectives: list[float] = []
         try_covered: list[int] = []
         for _ in range(tries):
-            selected: dict[int, Column] = {}
-            loads: Counter[RowKey] = Counter(self.fixed_loads)
-
-            forced = sorted(
-                (index for index, value in enumerate(probabilities) if value >= 1.0),
-                key=lambda index: (-values[index], _column_sort_key(self._columns[index])),
+            perm = rng.permutation(n_cols)
+            if m_frac > 0:
+                bg_state = rng.bit_generator.state
+                draws = rng.random(m_frac)
+            else:
+                bg_state = None
+                draws = _EMPTY_F64
+            n_accepted, draw_cursor = _round_heuristic_try_csr(
+                forced_arr, is_forced, perm, probabilities, greedy_order,
+                col_flight, col_obj, csr_offsets, csr_indices, init_rem_cap,
+                draws, rem_cap_work, sel_by_flight, accepted_out,
             )
-            random_order = rng.permutation(len(self._columns)).tolist()
-            for index in forced + random_order:
-                column = self._columns[index]
-                if column.flight_id in selected or probabilities[index] <= 0.0:
-                    continue
-                if index not in forced and rng.random() >= probabilities[index]:
-                    continue
-                if not self._can_add(column, loads):
-                    continue
-                selected[column.flight_id] = column
-                loads.update(column.claims)
-
-            for index in greedy_order:
-                column = self._columns[index]
-                if self._objectives[index] <= 0.0 or column.flight_id in selected:
-                    continue
-                if self._can_add(column, loads):
-                    selected[column.flight_id] = column
-                    loads.update(column.claims)
-
-            objective = self.objective_of(selected)
+            if m_frac > 0 and draw_cursor != m_frac:
+                rng.bit_generator.state = bg_state
+                if draw_cursor > 0:
+                    rng.random(draw_cursor)
+            objective = float(sum(objectives_list[int(accepted_out[pos])] for pos in range(n_accepted)))
             try_objectives.append(objective)
-            try_covered.append(len(selected))
-            signature = tuple(
-                _column_sort_key(selected[flight_id])
-                for flight_id in self.flight_ids
-                if flight_id in selected
-            )
-            if objective > best_objective + 1e-9 or (
-                abs(objective - best_objective) <= 1e-9
-                and (best_signature is None or signature < best_signature)
-            ):
-                best = selected
+            try_covered.append(n_accepted)
+            if objective > best_objective + 1e-9:
+                best_sel = sel_by_flight.copy()
                 best_objective = objective
-                best_signature = signature
+                best_signature = None
+            elif abs(objective - best_objective) <= 1e-9:
+                cand_signature = tuple(self._sort_key_of(int(c)) for c in sel_by_flight if c >= 0)
+                if best_sel is not None and best_signature is None:
+                    best_signature = tuple(self._sort_key_of(int(c)) for c in best_sel if c >= 0)
+                if best_signature is None or cand_signature < best_signature:
+                    best_sel = sel_by_flight.copy()
+                    best_objective = objective
+                    best_signature = cand_signature
         # `n_forced` is the other half of the diagnosis: it is how much of the LP's
         # solution was integral enough to commit outright, so `n_forced == 0` means the
         # rounding had no LP guidance at all and every try was a near-uniform draw.
         self.last_round_stats = {
             "n_forced": len(forced),
-            "n_columns": len(self._columns),
-            "n_flights": len(self.flight_ids),
+            "n_columns": n_cols,
+            "n_flights": n_flights,
             "try_objectives": tuple(try_objectives),
             "try_covered": tuple(try_covered),
         }
-        return {flight_id: best[flight_id] for flight_id in self.flight_ids if flight_id in best}
+        if best_sel is None:
+            return {}
+        columns = self._columns
+        return {
+            flight_id: columns[int(col_idx)]
+            for flight_id, col_idx in zip(self.flight_ids, best_sel, strict=True)
+            if col_idx >= 0
+        }
 
     def lns_heuristic(
         self,

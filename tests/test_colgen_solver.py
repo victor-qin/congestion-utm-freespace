@@ -966,6 +966,90 @@ def test_rounding_honours_fixed_and_unmaterialized_claims():
     _assert_claim_feasible(rounded, rows)
 
 
+def test_csr_round_heuristic_and_complete_selection_bit_exact_with_rng_state():
+    """Verify CSR-compiled round_heuristic and complete_selection match exact Python RNG/tie-breaks."""
+    from collections import Counter
+    from freespace_sim.planner.colgen.master import _column_sort_key
+
+    params = _params(M=500.0)
+    term_row = RowKey.term("T1", 0)
+    rows = RowIndex(terminal_capacities={"T1": 2})
+    fixed = {term_row: 1, RowKey.cell((9, 9), 0, 0): 1}
+    master = RestrictedMaster((10, 20, 30, 40), rows, params, seed=7, fixed_loads=fixed)
+    shared = RowKey.cell((0, 0), 0, 0)
+    columns = [
+        _synthetic_column(10, 0.0, frozenset({shared, term_row}), departure_step=0),
+        _synthetic_column(10, 0.0, frozenset({RowKey.cell((1, 0), 0, 0)}), departure_step=1),
+        _synthetic_column(20, 2.0, frozenset({shared}), departure_step=0),
+        _synthetic_column(20, 4.0, frozenset({term_row}), departure_step=1),
+        _synthetic_column(30, 1.0, frozenset({RowKey.cell((2, 0), 0, 0), term_row}), departure_step=0),
+        _synthetic_column(30, 1.0, frozenset({RowKey.cell((2, 1), 0, 0)}), departure_step=2),
+        _synthetic_column(40, 0.0, frozenset({RowKey.cell((9, 9), 0, 0)}), departure_step=0),
+    ]
+    for col in columns:
+        master.add_column(col)
+
+    greedy_order = sorted(
+        range(len(columns)),
+        key=lambda i: (-(params.M - columns[i].delay_s), _column_sort_key(columns[i])),
+    )
+    for x in (
+        np.array([1.0, 0.35, 0.72, 1.0, 0.5, 0.5, 0.8]),
+        # Integral/clamped vector exercises the m_frac == 0 path without rng.random() draws.
+        np.array([1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]),
+    ):
+        probabilities = np.clip(x, 0.0, 1.0)
+        probabilities[probabilities <= params.epsilon] = 0.0
+        probabilities[probabilities >= 1.0 - params.epsilon] = 1.0
+        ref_rng = np.random.default_rng(12345)
+        best_ref: dict[int, Column] = {}
+        best_obj = -math.inf
+        best_sig = None
+        ref_objs = []
+        ref_cov = []
+        for _ in range(25):
+            sel: dict[int, Column] = {}
+            loads: Counter[RowKey] = Counter(fixed)
+            forced = sorted(
+                (i for i, v in enumerate(probabilities) if v >= 1.0),
+                key=lambda i: (-x[i], _column_sort_key(columns[i])),
+            )
+            rand_order = ref_rng.permutation(len(columns)).tolist()
+            for i in forced + rand_order:
+                c = columns[i]
+                if c.flight_id in sel or probabilities[i] <= 0.0:
+                    continue
+                if i not in forced and ref_rng.random() >= probabilities[i]:
+                    continue
+                if all(loads.get(r, 0) + 1 <= rows.cap(r) for r in c.claims):
+                    sel[c.flight_id] = c
+                    loads.update(c.claims)
+            for i in greedy_order:
+                c = columns[i]
+                if (params.M - c.delay_s) <= 0.0 or c.flight_id in sel:
+                    continue
+                if all(loads.get(r, 0) + 1 <= rows.cap(r) for r in c.claims):
+                    sel[c.flight_id] = c
+                    loads.update(c.claims)
+            obj = float(sum(params.M - col.delay_s for col in sel.values()))
+            ref_objs.append(obj)
+            ref_cov.append(len(sel))
+            sig = tuple(_column_sort_key(sel[fid]) for fid in master.flight_ids if fid in sel)
+            if obj > best_obj + 1e-9 or (abs(obj - best_obj) <= 1e-9 and (best_sig is None or sig < best_sig)):
+                best_ref, best_obj, best_sig = sel, obj, sig
+        expected_ref = {fid: best_ref[fid] for fid in master.flight_ids if fid in best_ref}
+
+        csr_rng = np.random.default_rng(12345)
+        actual = master.round_heuristic(x, csr_rng, 25)
+
+        assert actual == expected_ref
+        assert csr_rng.bit_generator.state == ref_rng.bit_generator.state
+        assert master.last_round_stats["try_objectives"] == tuple(ref_objs)
+        assert master.last_round_stats["try_covered"] == tuple(ref_cov)
+    completed = master.complete_selection({10: columns[0]})
+    assert completed == {10: columns[0], 30: columns[5]}
+
+
 def _assert_60deg_initial_heuristic(result):
     # The 2-flight crossing: the seeding heuristic already lands the optimum, so it reports
     # both flights placed and the full 16 s of ground delay the final schedule keeps.

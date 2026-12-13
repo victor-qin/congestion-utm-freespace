@@ -543,8 +543,8 @@ def search_compact(
             bound_lookups += 1
             if parent >= 0:
                 floor = max(floor, labels.floors[parent])
-            floor = max(floor, suffix_bound.floor_ids(
-                cells[node], contexts[context], stamp, length, positive,
+            floor = max(floor, suffix_bound.floor_indexed(
+                node, context, stamp, length, positive,
                 paid, terminal, first, heading,
             ))
             if floor >= limit:
@@ -889,6 +889,7 @@ def search_compact(
         activate_at = -1
         prune_only = False
         prepared_bound.bind(table.rows, prices, negative, price_error, tol)  # type: ignore[attr-defined]
+        prepared_bound.bind_search_tables(cells, contexts)  # type: ignore[attr-defined]
         suffix_bound = prepared_bound
         pending = queue.live_entries()
         queue = ClosestFirstQueue()
@@ -904,8 +905,8 @@ def search_compact(
             lbl_pos = float(labels.float_view[2, lbl])
             lbl_hdg = 0 if lbl_term else heading_of(lbl)
             bound_lookups += 1
-            sb_val = suffix_bound.floor_ids(
-                cells[lbl_node], contexts[lbl_ctx], lbl_stamp, lbl_len,
+            sb_val = suffix_bound.floor_indexed(
+                lbl_node, lbl_ctx, lbl_stamp, lbl_len,
                 lbl_pos, lbl_paid, lbl_term, lbl_first, lbl_hdg,
             )
             new_lbl_floor = (

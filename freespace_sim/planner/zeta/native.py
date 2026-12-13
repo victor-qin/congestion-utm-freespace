@@ -127,7 +127,7 @@ def _load(deadline: float | None) -> tuple[Callable, tuple[str, str]]:
         "platform": sys.platform, "machine": platform.machine(),
         "compiler": compiler, "compiler_version": _run(compiler + ["--version"], deadline),
         "flags": flags, "directives": directives,
-        "package_layout": 9,
+        "package_layout": 10,
     }
     fingerprint = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()[:24]
     short_name = "_zeta_loop_" + fingerprint

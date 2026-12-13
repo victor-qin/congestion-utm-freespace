@@ -2324,6 +2324,14 @@ def _validate_static_dp_header(graph: ZetaGraph) -> None:
     """
     fg, cfg, options = graph.fg, graph.cfg, graph.options
     _require(len(fg.levels) == 1, "unsupported_levels")
+    _require(
+        not (
+            fg.origin_terminal is not None
+            and fg.dest_terminal is not None
+            and fg.origin_terminal.id == fg.dest_terminal.id
+        ),
+        "shared_origin_dest_terminal",
+    )
     _require(bool(graph.origins) and bool(graph.destinations), "unsupported_endpoints")
     if fg.origin_terminal is None:
         _require(len(graph.origins) == 1 and graph.origins[0][0] is None, "unsupported_endpoints")
@@ -3935,6 +3943,18 @@ def _certificates_with_handoff(
                     base_tick,
                     ticks,
                 )
+                for u_i, j_i in np.argwhere(blocked_idx >= 0):
+                    u_int = int(u_i)
+                    j_int = int(j_i)
+                    if (
+                        _static_edge_footprints(
+                            graph, dp_static, u_int, int(targets[u_int, j_int]), False, False,
+                        )
+                        is None
+                    ):
+                        blocked_idx[u_int, j_int] = -1
+                if not np.any(blocked_idx >= 0):
+                    blocked_ticks = np.zeros((0, ticks), dtype=np.uint8)
             need_general_scan = (not all_templates_safe) or (dp_static.n_nonstandard_timing > 0)
         if need_general_scan:
             pitch = float(cfg.corridor_segment_len_m)
@@ -4050,6 +4070,7 @@ def _certificates_with_handoff(
         min_phys_units[lane] = max(0, int((contribution * Fraction(safe_dist)) // scale) - max_route_edges)
 
     captured_bound: SuffixTableBound | None = None
+    stage1_table_captured = False
     table: np.ndarray | None = None
     active: np.ndarray | None = None
     ground_weight_frac = Fraction(model.ground_weight)
@@ -4132,7 +4153,7 @@ def _certificates_with_handoff(
                 "route_too_short_for_refinement",
             )
         begin = time.perf_counter()
-        if table is None or captured_bound is not None:
+        if table is None or stage1_table_captured:
             table = np.full((ticks, len(cells), allowed.shape[0]), INF, dtype=np.int64)
             active = np.zeros((ticks, len(cells)), dtype=np.uint8)
         else:
@@ -4215,7 +4236,8 @@ def _certificates_with_handoff(
             propagate(table, active, min_ticks_to_goal, targets, durations, costs, headings, allowed)
 
         bound_builder: Callable[[], SuffixTableBound] | None = None
-        if retain_bound and suffix_links == 1 and captured_bound is None:
+        if retain_bound and suffix_links == 1 and not stage1_table_captured:
+            stage1_table_captured = True
             stage1_table = table
             stage1_suffix_keys = (
                 frozenset(pos_rows[int(i)] for i in np.flatnonzero(suffix_mask))

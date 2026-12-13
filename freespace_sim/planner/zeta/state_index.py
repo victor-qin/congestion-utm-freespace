@@ -8,6 +8,8 @@ import struct
 import cython
 import numpy as np
 
+from .priority import TIE_BAND
+
 
 if not cython.compiled:
     def _zeta_state_bits(value: float) -> int:
@@ -25,6 +27,10 @@ if not cython.compiled:
     def _zeta_nextafter_down(x: float) -> float:
         """Step one ULP toward negative infinity."""
         return math.nextafter(x, -math.inf)
+
+    def _zeta_rint(x: float) -> float:
+        """Round to nearest integer using round-half-to-even, matching C rint()."""
+        return float(round(x))
 
     def _zeta_price_floor(
         cost: float, positive: float, negative: float, error: float, tolerance: float,
@@ -196,7 +202,7 @@ class _NativeClosestFirstQueue:
     ------------
     - last_kind, last_wlabel, last_index (int): unpacked work tuple from the most recent pop_step.
     - entry_count, next_serial, live_count (int): allocated entry high-water mark, monotonic serial, and live label count.
-    - cutoff (float): upper bound of the active closest-first eligibility band.
+    - cutoff, tie_band (float): active closest-first eligibility upper bound and relative floor tie band.
     """
 
     def __init__(self) -> None:
@@ -212,6 +218,7 @@ class _NativeClosestFirstQueue:
         self.elig_size = 0
         self.live_count = 0
         self.cutoff = -math.inf
+        self.tie_band = float(TIE_BAND)
         self.e_floor = memoryview(np.empty(cap, dtype=np.float64))
         self.e_dist = memoryview(np.empty(cap, dtype=np.float64))
         self.e_serial = memoryview(np.empty(cap, dtype=np.int64))
@@ -489,7 +496,7 @@ class _NativeClosestFirstQueue:
     def pop_step(self, floor: cython.double, limit: cython.double) -> None:
         """Select the closest eligible entry and store its unpacked work fields on self."""
         lim_down: cython.double = _zeta_nextafter_down(limit)
-        band: cython.double = floor + 1e-3
+        band: cython.double = floor + self.tie_band
         self.cutoff = band if band < lim_down else lim_down
         eid: cython.longlong
         lbl: cython.longlong
@@ -682,7 +689,7 @@ class _NativeSuffixBound:
             return -math.inf
         if stamp < cython.cast(cython.double, self.base_tick) - 1.0 or stamp > cython.cast(cython.double, self.base_tick + self.ticks) + 1.0:
             return -math.inf
-        rounded_stamp: cython.double = _zeta_rint(stamp)  # noqa: F821
+        rounded_stamp: cython.double = _zeta_rint(stamp)
         if abs(stamp - rounded_stamp) > 1e-9:
             return -math.inf
         tick: cython.Py_ssize_t = cython.cast(cython.longlong, rounded_stamp) - self.base_tick
@@ -728,11 +735,14 @@ class _NativeSuffixBound:
             paid_view: cython.longlong[::1] = paid
             n_paid = paid_view.shape[0]
             if n_paid > 0:
-                ov = _zeta_numpy_exact_indexed_sum(  # noqa: F821
-                    cython.address(row_prices[0]),
-                    cython.address(paid_view[0]),
-                    n_paid,
-                )
+                if cython.compiled:
+                    ov = _zeta_numpy_exact_indexed_sum(  # noqa: F821
+                        cython.address(row_prices[0]),
+                        cython.address(paid_view[0]),
+                        n_paid,
+                    )
+                else:
+                    ov = float(np.asarray(row_prices)[np.asarray(paid_view)].sum())
         return _zeta_suffix_combine(
             self.ctx_ground[context], length, fold_val, self.reference,
             self.coeff_pos, self.coeff_neg, eff_units, self.quantum,

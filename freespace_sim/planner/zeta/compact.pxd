@@ -216,6 +216,7 @@ cdef class _NativeClosestFirstQueue:
     cdef public long long last_kind, last_wlabel, last_index
     cdef long long entry_count, next_serial, raw_size, out_size, elig_size, live_count
     cdef double cutoff
+    cdef public double tie_band
     cdef double[::1] e_floor, e_dist
     cdef long long[::1] e_serial, e_label, e_kind, e_wlabel, e_index
     cdef long long[::1] live_serial, raw_heap, out_heap, elig_heap

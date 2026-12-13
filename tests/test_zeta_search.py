@@ -5086,8 +5086,9 @@ def test_fcfs_endpoint_dp_whole_corridor_inbound_and_template_parity() -> None:
     from freespace_sim.planner.zeta.compact import _RowTable
     from freespace_sim.planner.zeta.endpoint_dp import _verified_footprint_template, run_endpoint_dp_check
     from freespace_sim.planner.zeta.price_floor import prepare_price_floor
+    from freespace_sim.planner.zeta.priority import TIE_BAND
 
-    graph, graph_off, _model, settings, seed0, _s1, late_route, _final_cell, hover_cell, forbidden = (
+    graph, graph_off, model, settings, seed0, _s1, late_route, _final_cell, hover_cell, forbidden = (
         _fcfs_endpoint_dp_fixture()
     )
     fcfs_opts = graph.options
@@ -5344,3 +5345,172 @@ def test_fcfs_endpoint_dp_whole_corridor_inbound_and_template_parity() -> None:
     assert out_skip.declined_reason is None and out_skip.route is not None
     assert out_skip.suffix_bound is None
     assert out_skip.cost_floor == pytest.approx(res_opt.priced_cost, abs=1e-7)
+
+    # Finding 1 regression: 2-end escalation + non-stopping handoff must keep Stage-1 SuffixTableBound
+    # intact when defer_bound=True (`skip_bound_on_stop=True`, used by `search()`).
+    esc_base_dep = seed0.departure_step
+    esc_forb: set[RowKey] = set()
+    for d in range(esc_base_dep, esc_base_dep + 4):
+        for s in graph.seed_routes(model):
+            sr = graph.canonical_route(replace(s, departure_step=d), model)
+            if sr is None:
+                continue
+            for vol in graph.intent(sr).volumes[1:3]:
+                for r in graph.rows(vol):
+                    if r.kind == "cell" and r not in late_route.claims:
+                        esc_forb.add(r)
+    esc_prices = {
+        RowKey(("cell", mid_q_only, mid_r_only + r_off, hover_cell[3], s_idx)): 6.0
+        for r_off in range(-6, 7)
+        for s_idx in range(mid_step_lo, mid_step_hi + 40)
+    }
+    out_esc_defer = run_endpoint_dp_check(
+        graph, esc_prices, settings, esc_forb, incumbent_cost=math.inf, skip_bound_on_stop=True,
+    )
+    out_esc_eager = run_endpoint_dp_check(
+        graph, esc_prices, settings, esc_forb, incumbent_cost=math.inf, skip_bound_on_stop=False,
+    )
+    assert out_esc_defer.declined_reason is None and out_esc_defer.two_end_used is True
+    assert out_esc_defer.suffix_bound is not None and out_esc_eager.suffix_bound is not None
+    assert np.array_equal(out_esc_defer.suffix_bound.table, out_esc_eager.suffix_bound.table)
+    res_esc_on = search(graph, esc_prices, settings, forbidden_rows=esc_forb)
+    res_esc_off = search(graph_off, esc_prices, settings, forbidden_rows=esc_forb)
+    assert res_esc_on.route is not None and res_esc_on.reason == res_esc_off.reason
+    assert res_esc_on.endpoint_dp_handoffs == 1
+    assert res_esc_on.lower_bound <= res_esc_off.priced_cost + 1e-7
+    assert res_esc_on.priced_cost == pytest.approx(res_esc_off.priced_cost, abs=1e-7)
+    esc_rt = _RowTable(esc_prices, esc_forb)
+    esc_neg, esc_err = prepare_price_floor(esc_prices.values())
+    out_esc_defer.suffix_bound.bind(esc_rt.rows, esc_prices, esc_neg, esc_err, tol=1e-7)
+    opt_esc_col = graph.canonical_column(
+        Column(101, res_esc_on.route.departure_step, 0, res_esc_on.route.origin_lane_idx, None, res_esc_on.route.cell_path, 0.0),  # type: ignore[union-attr]
+        model,
+    )
+    assert opt_esc_col is not None
+    for st in _replay_prefix_states(graph, opt_esc_col, esc_prices, esc_rt):
+        assert out_esc_defer.suffix_bound.floor_ids(
+            st["cell"], st["context"], st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type]
+            st["paid"], st["terminal"], st["first"], st["heading"],  # type: ignore[arg-type]
+        ) <= res_esc_off.priced_cost + 1e-7
+
+    # Finding 2 regression: fast template vs general CSR scan parity when forbidden_rows touches
+    # cells near the origin terminal where interior links (`is_first=False`) hit terminal walls.
+    assert any(
+        graph.parts(u, v, False, False) is None
+        for u in graph.cells
+        if math.dist(graph.point(u)[:2], graph.fg.request.origin[:2]) <= 2.5 * graph.options.connection_radius_m
+        for v in graph.neighbors(u)
+    )
+    wall_forb = {
+        RowKey(("cell", cq, cr, hover_cell[3], s_idx))
+        for cq, cr in graph.cells
+        if math.dist(graph.point((cq, cr))[:2], graph.fg.request.origin[:2]) <= 2.5 * graph.options.connection_radius_m
+        for s_idx in range(graph.fg.base_step, graph.fg.base_step + 12)
+    }
+    wall_fast = run_endpoint_dp_check(graph, {}, settings, wall_forb, incumbent_cost=math.inf)
+    wall_gen = run_endpoint_dp_check(general_hybrid_graph, {}, settings, wall_forb, incumbent_cost=math.inf)
+    assert wall_fast.suffix_bound is not None and wall_gen.suffix_bound is not None
+    assert np.array_equal(wall_fast.suffix_bound.table, wall_gen.suffix_bound.table)
+
+    # Findings 3 & 4 regression: pure-Python `state_index._NativeSuffixBound.floor_at` handles
+    # positive `paid` overlaps cleanly and `_NativeClosestFirstQueue` honors `priority.TIE_BAND`.
+    from freespace_sim.planner.zeta import state_index as py_state_index
+
+    ret_pq, ret_pr = ret_seed0.cell_path[-2]
+    rp_prices = {
+        **ret_term_prices,
+        **{
+            RowKey(("cell", ret_pq + dq, ret_pr + dr, 0, s_idx)): 3.0
+            for dq in range(-1, 2)
+            for dr in range(-2, 3)
+            for s_idx in range(ret_fg.base_step, ret_fg.latest_departure_step + 150)
+        },
+    }
+    out_rp = run_endpoint_dp_check(ret_graph, rp_prices, ret_settings, incumbent_cost=math.inf)
+    assert out_rp.declined_reason is None and out_rp.suffix_bound is not None
+    ret_p_rt = _RowTable(rp_prices, frozenset())
+    ret_p_neg, ret_p_err = prepare_price_floor(rp_prices.values())
+    out_rp.suffix_bound.bind(ret_p_rt.rows, rp_prices, ret_p_neg, ret_p_err, tol=1e-7)
+    opt_rp_col = Column(
+        202, ret_seed0.departure_step, 0, None, ret_seed0.dest_lane_idx,
+        ret_seed0.cell_path, 0.0,
+    )
+    ret_p_states = _replay_prefix_states(ret_graph, opt_rp_col, rp_prices, ret_p_rt)
+    assert any(
+        float(st["positive"]) > 0.0
+        and len(st["paid"]) > 0
+        and float(out_rp.suffix_bound._suffix_row_prices[st["paid"]].sum()) > 0.0  # type: ignore[index]
+        for st in ret_p_states
+    )
+    ret_p_contexts = [ret_p_states[0]["context"]]  # type: ignore[list-item]
+    out_rp.suffix_bound.bind_search_tables(ret_cells, ret_p_contexts)  # type: ignore[arg-type]
+    py_sb = py_state_index._NativeSuffixBound(out_rp.suffix_bound, ret_p_contexts, ret_cells)
+    for st in ret_p_states:
+        expected_fl = out_rp.suffix_bound.floor_indexed(
+            ret_cell_idx[st["cell"]], 0, st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type,index]
+            st["paid"], st["terminal"], st["first"], st["heading"],  # type: ignore[arg-type]
+        )
+        assert py_sb.floor_at(
+            ret_cell_idx[st["cell"]], 0, st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type,index]
+            st["paid"], st["terminal"], st["first"], st["heading"],  # type: ignore[arg-type]
+        ) == expected_fl
+    queue_impls = [py_state_index._NativeClosestFirstQueue]
+    if importlib.util.find_spec("Cython") is not None:
+        import sys
+        from freespace_sim.planner.zeta.native import prepare_compiled_loop
+
+        native_mod_name, _ = prepare_compiled_loop()
+        queue_impls.append(sys.modules[native_mod_name]._NativeClosestFirstQueue)
+    for q_cls in queue_impls:
+        q = q_cls()
+        assert q.tie_band == TIE_BAND
+        q.push(10.0, 500.0, 0, (0, 0, 0))
+        q.push(10.0 + 0.5 * TIE_BAND, 100.0, 1, (0, 1, 0))
+        q.push(10.0 + 1.5 * TIE_BAND, 10.0, 2, (0, 2, 0))
+        assert q.pop(10.0, 100.0) == (0, 1, 0)
+
+    # Finding 5 regression: decline when origin and dest share a terminal ID, while supporting
+    # customer-to-customer (`origin_terminal=None, dest_terminal=None`) flights end-to-end.
+    shared_hub_rows = network_mod.RowIndex()
+    shared_hub_rows.register_terminal(ret_hub)
+    shared_req = FlightRequest(204, ret_origin, ret_dest, 200.0, 200.0, origin_terminal=ret_hub, dest_terminal=ret_hub)
+    shared_fg = build_flight_graph(shared_req, ret_cfg, [(ret_origin, ret_hub), (ret_dest, ret_hub)], base_params)
+    shared_graph = ZetaGraph(shared_fg, ret_cfg, shared_hub_rows, fcfs_opts)
+    out_shared = run_endpoint_dp_check(shared_graph, {}, ret_settings, incumbent_cost=math.inf)
+    assert out_shared.declined_reason == "shared_origin_dest_terminal"
+
+    cc_rows = network_mod.RowIndex()
+    cc_req = FlightRequest(205, ret_origin, ret_dest, 200.0, 200.0, origin_terminal=None, dest_terminal=None)
+    cc_fg = build_flight_graph(cc_req, ret_cfg, [], base_params)
+    cc_graph = ZetaGraph(cc_fg, ret_cfg, cc_rows, fcfs_opts)
+    cc_graph_off = ZetaGraph(cc_fg, ret_cfg, cc_rows, replace(fcfs_opts, endpoint_dp_check=False))
+    cc_seed0 = cc_graph.seed_routes(ret_model)[0]
+    cc_mid_idx = len(cc_seed0.cell_path) // 2
+    cc_mid_q, cc_mid_r = cc_seed0.cell_path[cc_mid_idx]
+    cc_mid_steps = sorted(r.step for r in cc_graph.rows(cc_graph.intent(cc_seed0).volumes[cc_mid_idx]) if r.kind == "cell")
+    cc_forb = {
+        RowKey(("cell", cc_mid_q, cc_mid_r + r_off, 0, s_idx))
+        for r_off in range(-4, 5)
+        if r_off != 1
+        for s_idx in range(min(cc_mid_steps), max(cc_mid_steps) + 20)
+    }
+    cc_prices = {
+        RowKey(("cell", cc_mid_q, cc_mid_r + 1, 0, s_idx)): 4.0
+        for s_idx in range(min(cc_mid_steps), max(cc_mid_steps) + 20)
+    }
+    out_cc = run_endpoint_dp_check(cc_graph, cc_prices, ret_settings, cc_forb, incumbent_cost=math.inf)
+    assert out_cc.declined_reason is None and out_cc.suffix_bound is not None
+    res_cc_on = search(cc_graph, cc_prices, ret_settings, forbidden_rows=cc_forb)
+    res_cc_off = search(cc_graph_off, cc_prices, ret_settings, forbidden_rows=cc_forb)
+    assert res_cc_on.route is not None and res_cc_on.reason == res_cc_off.reason
+    assert res_cc_on.lower_bound <= res_cc_off.priced_cost + 1e-7
+    assert res_cc_on.priced_cost == pytest.approx(res_cc_off.priced_cost, abs=1e-7)
+    cc_rt = _RowTable(cc_prices, cc_forb)
+    cc_neg, cc_err = prepare_price_floor(cc_prices.values())
+    out_cc.suffix_bound.bind(cc_rt.rows, cc_prices, cc_neg, cc_err, tol=1e-7)
+    opt_cc_col = Column(205, res_cc_on.route.departure_step, 0, None, None, res_cc_on.route.cell_path, 0.0)  # type: ignore[union-attr]
+    for st in _replay_prefix_states(cc_graph, opt_cc_col, cc_prices, cc_rt):
+        assert out_cc.suffix_bound.floor_ids(
+            st["cell"], st["context"], st["stamp"], st["length"], st["positive"],  # type: ignore[arg-type]
+            st["paid"], st["terminal"], st["first"], st["heading"],  # type: ignore[arg-type]
+        ) <= res_cc_off.priced_cost + 1e-7

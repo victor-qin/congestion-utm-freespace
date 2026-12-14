@@ -2265,6 +2265,60 @@ def _endpoint_spec(graph: ZetaGraph, origin: bool) -> _EndpointSpec:
     return _EndpointSpec(None, spatial, hover_s, dwell_s)
 
 
+def _has_base_topology_methods(graph: ZetaGraph) -> bool:
+    """
+    Return whether ``graph`` inherits unoverridden ``point`` and ``neighbors`` methods.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): flight graph inspected for fast static DP topology building.
+
+    Return
+    --------
+    - output (bool): True when ``graph`` is a ``ZetaGraph`` using base ``point`` and ``neighbors``.
+    """
+    from .search import ZetaGraph as _ZetaGraph
+
+    if not isinstance(graph, _ZetaGraph):
+        return False
+    cls = type(graph)
+    gdict = graph.__dict__
+    return (
+        cls.point is _ZetaGraph.point
+        and cls.neighbors is _ZetaGraph.neighbors
+        and "point" not in gdict
+        and "neighbors" not in gdict
+    )
+
+
+def _has_base_wall_methods(graph: ZetaGraph) -> bool:
+    """
+    Return whether ``graph`` inherits unoverridden geometry, wall, and exit-disk checks.
+
+    Parameters
+    ------------
+    - graph (ZetaGraph): flight graph inspected for wall-AABB blocked-edge prefiltering.
+
+    Return
+    --------
+    - output (bool): True when ``parts``, ``_hits_static_wall``, and ``_cuts_own_disk`` are base.
+    """
+    from .search import ZetaGraph as _ZetaGraph
+
+    if not _has_base_topology_methods(graph):
+        return False
+    cls = type(graph)
+    gdict = graph.__dict__
+    return (
+        cls.parts is _ZetaGraph.parts
+        and cls._hits_static_wall is _ZetaGraph._hits_static_wall
+        and cls._cuts_own_disk is _ZetaGraph._cuts_own_disk
+        and "parts" not in gdict
+        and "_hits_static_wall" not in gdict
+        and "_cuts_own_disk" not in gdict
+    )
+
+
 def _dp_options_key(graph: ZetaGraph) -> tuple[object, ...]:
     """
     Build a cache key covering every ZetaOptions and validator knob affecting DP topology.
@@ -2278,6 +2332,7 @@ def _dp_options_key(graph: ZetaGraph) -> tuple[object, ...]:
     - output (tuple[object, ...]): hashable key invalidating ``_EndpointDPStatic`` on option changes.
     """
     opt = graph.options
+    gdict = graph.__dict__
     return (
         opt.connection_mode,
         opt.connection_radius_m,
@@ -2288,8 +2343,13 @@ def _dp_options_key(graph: ZetaGraph) -> tuple[object, ...]:
         opt.leg_cache,
         float(graph.cfg.dt_s),
         float(graph.cfg.time_buffer_s),
-        "point" in graph.__dict__,
-        "neighbors" in graph.__dict__,
+        _has_base_topology_methods(graph),
+        _has_base_wall_methods(graph),
+        id(gdict["point"]) if "point" in gdict else None,
+        id(gdict["neighbors"]) if "neighbors" in gdict else None,
+        id(gdict["parts"]) if "parts" in gdict else None,
+        id(gdict["_hits_static_wall"]) if "_hits_static_wall" in gdict else None,
+        id(gdict["_cuts_own_disk"]) if "_cuts_own_disk" in gdict else None,
     )
 
 
@@ -2435,10 +2495,7 @@ def _build_static_dp(
             allowed_idx[j_idx, : len(valid_h)] = valid_h
     allowed_seed_idx = tuple(allowed_seed_idx_list)
 
-    use_fast_static = (
-        "point" not in graph.__dict__
-        and "neighbors" not in graph.__dict__
-    )
+    use_fast_static = _has_base_topology_methods(graph)
     fast_standard_edges = False
     outgoing: tuple[tuple[object, ...], ...] = ()
     reverse: defaultdict[int, list[tuple[int, int, object]]] = defaultdict(list)
@@ -3371,6 +3428,7 @@ class EndpointDPOutcome:
     - elapsed_s (float): wall seconds spent inside the Endpoint DP check.
     - two_end_used (bool): whether adaptive 2-end refinement (first 2 + last 2 links) was executed.
     - declined_reason (str | None): eligibility guard or deadline reason if the DP check declined.
+    - build_suffix_bound (Callable[[], SuffixTableBound | None] | None): deferred 1-leg table builder when skipped eagerly.
     """
 
     route: Route | None
@@ -3381,6 +3439,7 @@ class EndpointDPOutcome:
     elapsed_s: float
     two_end_used: bool = False
     declined_reason: str | None = None
+    build_suffix_bound: Callable[[], SuffixTableBound | None] | None = None
 
 
 def _endpoint_row_union(graph: ZetaGraph, route: Route) -> set[RowKey]:
@@ -4004,17 +4063,10 @@ def _certificates_with_handoff(
                 )
                 flagged = np.argwhere(blocked_idx >= 0)
                 if flagged.shape[0] > 0:
-                    from .search import ZetaGraph as _ZetaGraph
-
                     can_prefilter_walls = (
-                        type(graph) is _ZetaGraph
+                        _has_base_wall_methods(graph)
                         and dp_static.wall_xy_boxes is not None
                         and dp_static.in_corridor.shape[0] == n_cells_cnt
-                        and "point" not in graph.__dict__
-                        and "neighbors" not in graph.__dict__
-                        and "parts" not in graph.__dict__
-                        and "_hits_static_wall" not in graph.__dict__
-                        and "_cuts_own_disk" not in graph.__dict__
                     )
                     if can_prefilter_walls:
                         u_arr = flagged[:, 0]
@@ -4870,6 +4922,7 @@ def run_endpoint_dp_check(
     total_states = 0
     two_end_used = False
     captured_bound: SuffixTableBound | None = None
+    deferred_bound: Callable[[], SuffixTableBound | None] | None = None
     best_route: Route | None = None
     best_floor = -math.inf
     best_upper = math.inf
@@ -5020,7 +5073,15 @@ def run_endpoint_dp_check(
                             or (not math.isfinite(active_best_non_er) and best_floor == math.inf)
                         ):
                             caller_will_stop = True
-                if not caller_will_stop:
+                if caller_will_stop:
+                    def _deferred_bound() -> SuffixTableBound | None:
+                        try:
+                            return bound_builder()  # type: ignore[operator]
+                        except (_DeclineEndpointDP, TimeoutError):
+                            return None
+
+                    deferred_bound = _deferred_bound
+                else:
                     captured_bound = bound_builder()  # type: ignore[operator]
     except (_DeclineEndpointDP, TimeoutError) as exc:
         return EndpointDPOutcome(
@@ -5042,4 +5103,5 @@ def run_endpoint_dp_check(
         total_states,
         time.perf_counter() - started,
         two_end_used=two_end_used,
+        build_suffix_bound=deferred_bound,
     )

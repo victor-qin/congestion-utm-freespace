@@ -1244,6 +1244,9 @@ def search_compact(
                         )
                     endpoint_dp_floor = math.inf
                 handoff_bound = dp_outcome.suffix_bound if graph.options.endpoint_dp_table_handoff else None
+                handoff_builder = (
+                    dp_outcome.build_suffix_bound if graph.options.endpoint_dp_table_handoff else None
+                )
                 dp_outcome = None
                 if early_return:
                     if endpoint_dp_floor > -math.inf:
@@ -1267,6 +1270,17 @@ def search_compact(
                     if active_route is None and endpoint_dp_floor == math.inf:
                         endpoint_dp_stops += 1
                         return finish(True, "infeasible", math.inf)
+                if handoff_bound is None and handoff_builder is not None:
+                    handoff_started = time.perf_counter()
+                    handoff_bound = handoff_builder()
+                    handoff_elapsed = time.perf_counter() - handoff_started
+                    endpoint_dp_s += handoff_elapsed
+                    bound_build_s += handoff_elapsed
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        handoff_builder = None
+                        handoff_bound = None
+                        return finish(False, "deadline", floor)
+                handoff_builder = None
                 if handoff_bound is not None:
                     endpoint_dp_handoffs += 1
                     install_suffix_bound(handoff_bound)

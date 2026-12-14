@@ -5084,7 +5084,12 @@ def test_fcfs_endpoint_dp_whole_corridor_inbound_and_template_parity() -> None:
     import importlib.util
     from freespace_sim.planner.zeta import SearchSettings, search
     from freespace_sim.planner.zeta.compact import _RowTable
-    from freespace_sim.planner.zeta.endpoint_dp import _verified_footprint_template, run_endpoint_dp_check
+    from freespace_sim.planner.zeta.endpoint_dp import (
+        _has_base_wall_methods,
+        _verified_footprint_template,
+        run_endpoint_dp_check,
+    )
+    from freespace_sim.planner.zeta.search import ZetaGraph as BaseZetaGraph
     from freespace_sim.planner.zeta.price_floor import prepare_price_floor
     from freespace_sim.planner.zeta.priority import TIE_BAND
 
@@ -5344,6 +5349,13 @@ def test_fcfs_endpoint_dp_whole_corridor_inbound_and_template_parity() -> None:
     )
     assert out_skip.declined_reason is None and out_skip.route is not None
     assert out_skip.suffix_bound is None
+    assert out_skip.build_suffix_bound is not None
+    deferred_sb = out_skip.build_suffix_bound()
+    out_skip_eager = run_endpoint_dp_check(
+        graph, {}, settings, forbidden, incumbent_cost=math.inf, skip_bound_on_stop=False,
+    )
+    assert deferred_sb is not None and out_skip_eager.suffix_bound is not None
+    assert np.array_equal(deferred_sb.table, out_skip_eager.suffix_bound.table)
     assert out_skip.cost_floor == pytest.approx(res_opt.priced_cost, abs=1e-7)
 
     # Finding 1 regression: 2-end escalation + non-stopping handoff must keep Stage-1 SuffixTableBound
@@ -5414,39 +5426,76 @@ def test_fcfs_endpoint_dp_whole_corridor_inbound_and_template_parity() -> None:
     assert wall_fast.cost_floor == wall_gen.cost_floor
 
     # Combined near-terminal walled cells + open mid-corridor blocked cells on fresh graphs
-    # exercises the XY obstacle AABB prefilter alongside both walled and open edges.
-    wall_mid_forb = wall_forb | mid_only_forbidden
-    fresh_fast = ZetaGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
-    fresh_gen = ZetaGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
-    orig_fresh_neighbors = fresh_gen.neighbors
-    fresh_gen.neighbors = lambda cell: orig_fresh_neighbors(cell)
-    wm_fast = run_endpoint_dp_check(fresh_fast, {}, settings, wall_mid_forb, incumbent_cost=math.inf)
-    wm_gen = run_endpoint_dp_check(fresh_gen, {}, settings, wall_mid_forb, incumbent_cost=math.inf)
-    assert wm_fast.suffix_bound is not None and wm_gen.suffix_bound is not None
-    assert np.array_equal(wm_fast.suffix_bound.table, wm_gen.suffix_bound.table)
-    assert wm_fast.cost_floor == wm_gen.cost_floor
+    # exercises the XY obstacle AABB prefilter on both base ZetaGraph and colgen subclass
+    # alongside the unprefiltered fallback loop for subclasses or method overrides.
+    class _FallbackWallGraph(BaseZetaGraph):
+        def _cuts_own_disk(self, a: tuple[float, float, float], b: tuple[float, float, float]) -> bool:
+            return super()._cuts_own_disk(a, b)
 
-    # Monkeypatching `parts` on a ZetaGraph instance away from walls/terminals must disable the
-    # obstacle prefilter and fall back to checking flagged interior edges directly.
+    wall_mid_forb = wall_forb | mid_only_forbidden
+    base_fast = BaseZetaGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
+    cg_fast = ZetaGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
+    sub_fallback = _FallbackWallGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
+    fresh_gen = BaseZetaGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
+    orig_fresh_neighbors = fresh_gen.neighbors
+    fresh_gen.neighbors = lambda cell: orig_fresh_neighbors(cell)  # type: ignore[method-assign]
+    assert _has_base_wall_methods(base_fast) is True
+    assert _has_base_wall_methods(cg_fast) is True
+    assert _has_base_wall_methods(sub_fallback) is False
+    assert _has_base_wall_methods(fresh_gen) is False
+
+    wm_base = run_endpoint_dp_check(base_fast, {}, settings, wall_mid_forb, incumbent_cost=math.inf)
+    wm_cg = run_endpoint_dp_check(cg_fast, {}, settings, wall_mid_forb, incumbent_cost=math.inf)
+    wm_sub = run_endpoint_dp_check(sub_fallback, {}, settings, wall_mid_forb, incumbent_cost=math.inf)
+    wm_gen = run_endpoint_dp_check(fresh_gen, {}, settings, wall_mid_forb, incumbent_cost=math.inf)
+    skipped_open = {k for k in sub_fallback._edges if not k[2] and not k[3]} - set(base_fast._edges)
+    assert skipped_open
+    assert skipped_open.isdisjoint(cg_fast._edges)
+    for wm_out in (wm_base, wm_cg, wm_sub):
+        assert wm_out.suffix_bound is not None and wm_gen.suffix_bound is not None
+        assert np.array_equal(wm_out.suffix_bound.table, wm_gen.suffix_bound.table)
+        assert wm_out.cost_floor == wm_gen.cost_floor
+        assert wm_out.route == wm_gen.route
+
+    # Monkeypatching `parts` on a fresh uncached ZetaGraph instance (and post-cache on `base_fast`)
+    # must invalidate `_endpoint_dp_static`, disable the prefilter, and match general fallback parity.
     block_u, block_v = seed0.cell_path[10], seed0.cell_path[11]
-    assert fresh_fast.parts(block_u, block_v, False, False) is not None
-    orig_fast_parts = fresh_fast.parts
-    orig_gen_parts = fresh_gen.parts
-    fresh_fast.parts = (  # type: ignore[method-assign]
+    ov_fast_g = BaseZetaGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
+    ov_gen_g = BaseZetaGraph(graph.fg, graph.cfg, graph.row_index, fcfs_opts)
+    orig_ov_gen_neighbors = ov_gen_g.neighbors
+    ov_gen_g.neighbors = lambda cell: orig_ov_gen_neighbors(cell)  # type: ignore[method-assign]
+    assert ov_fast_g.parts(block_u, block_v, False, False) is not None
+    orig_fast_parts = ov_fast_g.parts
+    orig_gen_parts = ov_gen_g.parts
+    ov_fast_g.parts = (  # type: ignore[method-assign]
         lambda src, dst, first, last: (
             None if (src == block_u and dst == block_v and not first and not last) else orig_fast_parts(src, dst, first, last)
         )
     )
-    fresh_gen.parts = (  # type: ignore[method-assign]
+    ov_gen_g.parts = (  # type: ignore[method-assign]
         lambda src, dst, first, last: (
             None if (src == block_u and dst == block_v and not first and not last) else orig_gen_parts(src, dst, first, last)
         )
     )
-    ov_fast = run_endpoint_dp_check(fresh_fast, {}, settings, mid_only_forbidden, incumbent_cost=math.inf)
-    ov_gen = run_endpoint_dp_check(fresh_gen, {}, settings, mid_only_forbidden, incumbent_cost=math.inf)
+    assert not _has_base_wall_methods(ov_fast_g)
+    ov_fast = run_endpoint_dp_check(ov_fast_g, {}, settings, mid_only_forbidden, incumbent_cost=math.inf)
+    ov_gen = run_endpoint_dp_check(ov_gen_g, {}, settings, mid_only_forbidden, incumbent_cost=math.inf)
     assert ov_fast.suffix_bound is not None and ov_gen.suffix_bound is not None
     assert np.array_equal(ov_fast.suffix_bound.table, ov_gen.suffix_bound.table)
     assert ov_fast.cost_floor == ov_gen.cost_floor
+    assert out_mid_forb.suffix_bound is not None
+    assert not np.array_equal(ov_fast.suffix_bound.table, out_mid_forb.suffix_bound.table)
+
+    orig_base_parts = base_fast.parts
+    base_fast.parts = (  # type: ignore[method-assign]
+        lambda src, dst, first, last: (
+            None if (src == block_u and dst == block_v and not first and not last) else orig_base_parts(src, dst, first, last)
+        )
+    )
+    ov_post = run_endpoint_dp_check(base_fast, {}, settings, mid_only_forbidden, incumbent_cost=math.inf)
+    assert ov_post.suffix_bound is not None
+    assert np.array_equal(ov_post.suffix_bound.table, ov_gen.suffix_bound.table)
+    assert ov_post.cost_floor == ov_gen.cost_floor
 
     # Findings 3 & 4 regression: pure-Python `state_index._NativeSuffixBound.floor_at` handles
     # positive `paid` overlaps cleanly and `_NativeClosestFirstQueue` honors `priority.TIE_BAND`.

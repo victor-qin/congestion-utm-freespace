@@ -116,7 +116,7 @@ class SearchSettings:
     gain_stop: float = 0.0
     max_routes: int = 1
     max_spatial_overlap: float = 0.65
-    extra_route_expansions: int = 512
+    extra_route_expansions: int = 256
 
     def __post_init__(self) -> None:
         """Reject invalid numerical stopping controls before entering native code."""

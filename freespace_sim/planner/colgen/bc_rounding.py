@@ -10,23 +10,11 @@ from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
 
+from .master import _column_sort_key
 from .translate import Column
 
 if TYPE_CHECKING:
     from .master import RestrictedMaster
-
-
-def _column_tie_key(column: Column) -> tuple[object, ...]:
-    """Return a deterministic tie-break key for column ordering."""
-    return (
-        column.flight_id,
-        column.delay_s,
-        column.departure_step,
-        column.level,
-        -1 if column.origin_lane_idx is None else column.origin_lane_idx,
-        -1 if column.dest_lane_idx is None else column.dest_lane_idx,
-        column.cell_path,
-    )
 
 
 def bc_round_heuristic(
@@ -34,6 +22,8 @@ def bc_round_heuristic(
     x: Sequence[float],
     rng: np.random.Generator,
     n_tries: int | None = None,
+    *,
+    deadline: float | None = None,
 ) -> dict[int, Column]:
     """Round a fractional master LP solution using ATFM alpha-quantiles and 1/2-flight polish.
 
@@ -48,6 +38,7 @@ def bc_round_heuristic(
     - x (Sequence[float]): finite LP primal solution vector aligned with ``master._columns``.
     - rng (np.random.Generator): pseudo-random generator for randomized ``alpha`` restarts.
     - n_tries (int | None): randomized trial count; ``None`` uses ``master.params.n_heuristic_tries``.
+    - deadline (float | None): optional ``time.perf_counter()`` cutoff across trials and polish.
 
     Return
     --------
@@ -151,7 +142,7 @@ def bc_round_heuristic(
         pool = [c for c in master._columns_by_flight.get(fid, ()) if usable[c]]
         if not pool:
             continue
-        pool.sort(key=lambda c: (col_cost[c], kappa[c], _column_tie_key(columns[c])))
+        pool.sort(key=lambda c: (col_cost[c], kappa[c], _column_sort_key(columns[c])))
         best_cols[f_idx] = pool
         min_cost[f_idx] = col_cost[pool[0]]
         regret[f_idx] = (
@@ -216,7 +207,18 @@ def bc_round_heuristic(
         *,
         by_arrival: bool,
     ) -> tuple[float, list[int]]:
-        """Greedily assign flights in ``flight_order`` around ``alphas`` quantile targets."""
+        """Greedily assign flights in ``flight_order`` around ``alphas`` quantile targets.
+
+        Parameters
+        ------------
+        - flight_order (Sequence[int]): active flight indices sorted by priority rule.
+        - alphas (Sequence[float]): cumulative-flow quantile thresholds per flight index.
+        - by_arrival (bool): rank support columns by arrival step when True, else departure step.
+
+        Return
+        --------
+        - output (tuple[float, list[int]]): total objective and selected column index per flight.
+        """
         loads = [0] * n_rows
         sel = [-1] * n_flights
         obj = 0.0
@@ -273,6 +275,8 @@ def bc_round_heuristic(
 
     # 1. Deterministic Balakrishnan & Chandran alpha-point & regret/contention bank.
     for alpha in (0.15, 0.30, 0.50, 0.65, 0.80, 0.92):
+        if n_trials > 0 and deadline is not None and time.perf_counter() >= deadline:
+            break
         alphas = [alpha] * n_flights
         # (a) Chronological alpha-arrival ordering (integral flights first).
         arr_targets = {f: _alpha_target(f, alpha, True)[1] for f in active_flights}
@@ -282,6 +286,8 @@ def bc_round_heuristic(
             key=lambda f: (p_max[f] < 0.98, arr_targets[f], dep_targets[f], -regret[f], flight_ids[f]),
         )
         _record_trial(*_run_trial(order_chron, alphas, by_arrival=True))
+        if deadline is not None and time.perf_counter() >= deadline:
+            break
         # (b) Bottleneck contention & regret ordering.
         order_cont = sorted(
             active_flights,
@@ -290,25 +296,20 @@ def bc_round_heuristic(
         _record_trial(*_run_trial(order_cont, alphas, by_arrival=False))
 
     half_alphas = [0.5] * n_flights
-    _record_trial(*_run_trial(
-        sorted(active_flights, key=lambda f: (p_max[f] < 0.98, exp_dep[f], -regret[f], flight_ids[f])),
-        half_alphas,
-        by_arrival=False,
-    ))
-    _record_trial(*_run_trial(
-        sorted(active_flights, key=lambda f: (p_max[f] < 0.98, exp_arr[f], -regret[f], flight_ids[f])),
-        half_alphas,
-        by_arrival=True,
-    ))
-    _record_trial(*_run_trial(
-        sorted(active_flights, key=lambda f: (-p_max[f], -regret[f], exp_dep[f], flight_ids[f])),
-        half_alphas,
-        by_arrival=False,
-    ))
+    for order_half, half_by_arr in (
+        (sorted(active_flights, key=lambda f: (p_max[f] < 0.98, exp_dep[f], -regret[f], flight_ids[f])), False),
+        (sorted(active_flights, key=lambda f: (p_max[f] < 0.98, exp_arr[f], -regret[f], flight_ids[f])), True),
+        (sorted(active_flights, key=lambda f: (-p_max[f], -regret[f], exp_dep[f], flight_ids[f])), False),
+    ):
+        if n_trials > 0 and deadline is not None and time.perf_counter() >= deadline:
+            break
+        _record_trial(*_run_trial(order_half, half_alphas, by_arrival=half_by_arr))
 
     # 2. Randomized alpha-point restart bank.
     rand_tries = max(16, tries)
     for t_idx in range(rand_tries):
+        if n_trials > 0 and deadline is not None and time.perf_counter() >= deadline:
+            break
         if t_idx % 2 == 0:
             alpha0 = float(rng.uniform(0.10, 0.90))
             jitter = rng.uniform(-0.15, 0.15, size=n_flights)
@@ -341,7 +342,17 @@ def bc_round_heuristic(
             _record_trial(*_run_trial(order_r, alphas_r, by_arrival=False))
 
     def _polish_schedule(initial_sel: list[int]) -> tuple[float, list[int], int, int]:
-        """Apply 1-flight greedy improvements and 2-flight unblocking swaps."""
+        """Apply 1-flight greedy improvements and 2-flight unblocking swaps.
+
+        Parameters
+        ------------
+        - initial_sel (list[int]): starting per-flight column assignments from one trial.
+
+        Return
+        --------
+        - output (tuple[float, list[int], int, int]): polished objective, assignments,
+          1-flight move count, and 2-flight swap count.
+        """
         sel = list(initial_sel)
         loads = [0] * n_rows
         holders: list[set[int]] = [set() for _ in range(n_rows)]
@@ -382,6 +393,8 @@ def bc_round_heuristic(
                     reverse=True,
                 )
                 for _ex, _fid, f_idx in excess_order:
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        return
                     old_c = _remove(f_idx)
                     old_cost = benefit if old_c < 0 else col_cost[old_c]
                     picked = old_c
@@ -410,6 +423,8 @@ def bc_round_heuristic(
                 reverse=True,
             )
             for _ex, _fid, f_idx in excess_order:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    return
                 old_f = _remove(f_idx)
                 old_cost_f = benefit if old_f < 0 else col_cost[old_f]
                 # Prefer LP-supported cheaper columns plus top overall pool columns.
@@ -448,6 +463,8 @@ def bc_round_heuristic(
                     if not common:
                         continue
                     for g_idx in sorted(common):
+                        if deadline is not None and time.perf_counter() >= deadline:
+                            break
                         old_g = _remove(g_idx)
                         if old_g < 0:
                             continue
@@ -489,9 +506,11 @@ def bc_round_heuristic(
     best_swaps_1f = 0
     best_swaps_2f = 0
     for _trial_obj, trial_sel in top_trials:
+        if best_sig is not None and deadline is not None and time.perf_counter() >= deadline:
+            break
         p_obj, p_sel, s1, s2 = _polish_schedule(trial_sel)
         sig = tuple(
-            _column_tie_key(columns[p_sel[f]])
+            _column_sort_key(columns[p_sel[f]])
             for f in range(n_flights)
             if p_sel[f] >= 0
         )

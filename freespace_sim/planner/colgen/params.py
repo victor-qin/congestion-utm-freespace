@@ -300,28 +300,24 @@ class ColGenParams:
     # GC settlement with parent LP solving in solve_zeta while staying synchronous
     # when ZetaPricingPool is constructed directly.
     zeta_async_settle: bool | None = None
-    # Idea 1a: half-width H >= 0 of departure-step micro-ladder shifts synthesized around
+    # Half-width H >= 0 of departure-step micro-ladder shifts synthesized around
     # each newly priced improving spatial route (0 disables).
     zeta_detour_ladder_steps: int = 0
-    # Idea 1a: retain only shifted rungs whose reduced cost exceeds epsilon under current duals.
+    # Retain only shifted rungs whose reduced cost exceeds epsilon under current duals.
     zeta_detour_ladder_improving_only: bool = False
-    # Idea 1b: maximum interior 2D hex-cell Jaccard overlap between distinct spatial routes
+    # Maximum interior 2D hex-cell Jaccard overlap between distinct spatial routes
     # returned in one flight's pricing call when `columns_per_flight > 1`.
     zeta_spatial_overlap_max: float = 0.65
-    # Idea 1b: maximum extra A* expansions after the first improving route when extracting
-    # multiple spatially distinct routes under `early_return=True`.
+    # Maximum extra search expansions after the first improving route when extracting
+    # multiple spatially distinct routes under `early_return=True` (or after optimality
+    # under `early_return=False`).
     zeta_multi_route_expansions: int = 256
-    # Idea 2a: run one post-LP Fix-and-Price diving sweep on unfixed fractional flights
-    # before pre-IP rounding and final MIP.
-    zeta_fix_and_price: bool = False
-    # Idea 2a: primal LP weight threshold for tentatively fixing near-integral columns.
-    zeta_fix_threshold: float = 0.95
-    # Idea 2b: pre-IP LP rounding algorithm ("legacy" or "bc").
-    zeta_rounding_mode: str = "bc"
-    # Idea 3: optional Round-1 gain_stop threshold decaying by `zeta_pricing_gain_stop_decay`
+    # Pre-IP LP rounding algorithm ("legacy" or "bc").
+    zeta_rounding_mode: str = "legacy"
+    # Optional Round-1 gain_stop threshold decaying by `zeta_pricing_gain_stop_decay`
     # per round down to `zeta_pricing_gain_stop`. None keeps constant `zeta_pricing_gain_stop`.
     zeta_pricing_gain_stop_init: float | None = None
-    # Idea 3: per-round multiplicative decay factor in (0, 1] for `zeta_pricing_gain_stop_init`.
+    # Per-round multiplicative decay factor in (0, 1] for `zeta_pricing_gain_stop_init`.
     zeta_pricing_gain_stop_decay: float = 0.25
 
     def __setstate__(self, state: list[object]) -> None:
@@ -712,9 +708,8 @@ class ColGenParams:
             raise ValueError("zeta_pricing_gain_stop must be nonnegative")
         if not 0.0 <= self.epsilon < 0.5:
             raise ValueError("epsilon must be in [0, 0.5)")
-        for name in ("zeta_detour_ladder_improving_only", "zeta_fix_and_price"):
-            if not isinstance(getattr(self, name), bool):
-                raise TypeError(f"{name} must be a boolean")
+        if not isinstance(self.zeta_detour_ladder_improving_only, bool):
+            raise TypeError("zeta_detour_ladder_improving_only must be a boolean")
         for name in ("zeta_detour_ladder_steps", "zeta_multi_route_expansions"):
             value = getattr(self, name)
             if isinstance(value, bool):
@@ -726,7 +721,7 @@ class ColGenParams:
             if normalized_int < 0:
                 raise ValueError(f"{name} must be non-negative")
             object.__setattr__(self, name, normalized_int)
-        for name in ("zeta_spatial_overlap_max", "zeta_fix_threshold", "zeta_pricing_gain_stop_decay"):
+        for name in ("zeta_spatial_overlap_max", "zeta_pricing_gain_stop_decay"):
             value = getattr(self, name)
             if isinstance(value, bool):
                 raise TypeError(f"{name} must be a real number")

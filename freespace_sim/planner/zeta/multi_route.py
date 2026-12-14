@@ -2,10 +2,37 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 
-from .model import Cell, Route
+from ..hexgrid import hex_distance
+from .model import Cell, Route, SearchSettings
+from .price_floor import PriceSnap
+
+
+def corners_spatial_key(cell_path: Sequence[Cell]) -> tuple[Cell, ...]:
+    """Reduce a cell waypoint sequence by dropping forward-collinear interior knots.
+
+    Parameters
+    ------------
+    - cell_path (Sequence[Cell]): ordered 2D hex waypoint cells along a trajectory.
+
+    Return
+    --------
+    - output (tuple[Cell, ...]): corner-only waypoint tuple invariant to collinear splits.
+    """
+    corners: list[Cell] = []
+    for point in cell_path:
+        while len(corners) >= 2:
+            first, last = corners[-2], corners[-1]
+            u0, u1 = last[0] - first[0], last[1] - first[1]
+            v0, v1 = point[0] - last[0], point[1] - last[1]
+            if u0 * v1 != u1 * v0 or u0 * v0 + u1 * v1 <= 0:
+                break
+            corners.pop()
+        corners.append(point)
+    return tuple(corners)
 
 
 def route_spatial_key(route: Route) -> tuple[Cell, ...]:
@@ -19,17 +46,7 @@ def route_spatial_key(route: Route) -> tuple[Cell, ...]:
     --------
     - output (tuple[Cell, ...]): corner-only waypoint tuple invariant to collinear splits.
     """
-    corners: list[Cell] = []
-    for point in route.cell_path:
-        while len(corners) >= 2:
-            first, last = corners[-2], corners[-1]
-            u0, u1 = last[0] - first[0], last[1] - first[1]
-            v0, v1 = point[0] - last[0], point[1] - last[1]
-            if u0 * v1 != u1 * v0 or u0 * v0 + u1 * v1 <= 0:
-                break
-            corners.pop()
-        corners.append(point)
-    return tuple(corners)
+    return corners_spatial_key(route.cell_path)
 
 
 def route_interior_cells(route: Route) -> frozenset[Cell]:
@@ -51,11 +68,12 @@ def route_interior_cells(route: Route) -> frozenset[Cell]:
     interior = frozenset(
         cell
         for cell in all_qr
-        if max(abs(cell[0] - o_cell[0]), abs(cell[1] - o_cell[1])) > 1
-        and max(abs(cell[0] - d_cell[0]), abs(cell[1] - d_cell[1])) > 1
+        if hex_distance(cell, o_cell) > 1 and hex_distance(cell, d_cell) > 1
     )
     if interior:
         return interior
+    if len(route.cell_path) > 2:
+        return frozenset(route.cell_path[1:-1])
     stripped = all_qr - {o_cell, d_cell}
     return stripped if stripped else all_qr
 
@@ -126,10 +144,16 @@ class SpatiallyDistinctPool:
         return tuple(entry.route for entry in self._entries)
 
     def kth_snapped_cost(self) -> float:
-        """Return the tightest valid snapped cutoff once ``max_routes`` entries are held."""
+        """Return the tightest snapped cutoff once ``max_routes`` entries are held."""
         if len(self._entries) < self.max_routes:
             return math.inf
         return max(entry.snapped_cost for entry in self._entries)
+
+    def kth_exact_cost(self) -> float:
+        """Return the worst exact cost in the pool once ``max_routes`` entries are held."""
+        if len(self._entries) < self.max_routes:
+            return math.inf
+        return max(entry.exact_cost for entry in self._entries)
 
     def _conflicts(self, skey: tuple[Cell, ...], icells: frozenset[Cell], entry: _PoolEntry) -> bool:
         if entry.spatial_key == skey:
@@ -158,19 +182,23 @@ class SpatiallyDistinctPool:
         conflicts = [
             idx for idx, entry in enumerate(self._entries) if self._conflicts(skey, icells, entry)
         ]
-        if len(conflicts) > 1:
-            return False
-        if len(conflicts) == 1:
-            idx = conflicts[0]
-            existing = self._entries[idx]
-            if existing.route == route:
+        if conflicts:
+            if any(self._entries[idx].route == route for idx in conflicts):
                 return False
-            if exact_cost < existing.exact_cost - 1e-12 or (
-                abs(exact_cost - existing.exact_cost) <= 1e-12
-                and _entry_sort_key(candidate) < _entry_sort_key(existing)
+            if all(
+                exact_cost < self._entries[idx].exact_cost - 1e-12
+                or (
+                    abs(exact_cost - self._entries[idx].exact_cost) <= 1e-12
+                    and _entry_sort_key(candidate) < _entry_sort_key(self._entries[idx])
+                )
+                for idx in conflicts
             ):
-                self._entries[idx] = candidate
+                for idx in reversed(conflicts):
+                    self._entries.pop(idx)
+                self._entries.append(candidate)
                 self._entries.sort(key=_entry_sort_key)
+                if len(self._entries) > self.max_routes:
+                    self._entries.pop()
                 return True
             return False
         self._entries.append(candidate)
@@ -181,7 +209,80 @@ class SpatiallyDistinctPool:
         return True
 
     def extras_excluding(self, primary: Route | None) -> tuple[Route, ...]:
-        """Return retained routes distinct from ``primary`` in ascending cost order."""
+        """Return up to ``max_routes - 1`` routes distinct from and non-overlapping with ``primary``."""
         if primary is None:
-            return self.routes
-        return tuple(entry.route for entry in self._entries if entry.route != primary)
+            return self.routes[: self.max_routes]
+        p_skey = route_spatial_key(primary)
+        p_icells = route_interior_cells(primary)
+        limit = max(0, self.max_routes - 1)
+        extras: list[Route] = []
+        for entry in self._entries:
+            if entry.route == primary or self._conflicts(p_skey, p_icells, entry):
+                continue
+            extras.append(entry.route)
+            if len(extras) >= limit:
+                break
+        return tuple(extras)
+
+
+def multi_route_pool_eligible(
+    exact_value: float,
+    physical_cost: float,
+    exact_dual_cost: float,
+    settings: SearchSettings,
+    *,
+    early_return: bool,
+) -> bool:
+    """Decide whether a candidate route may enter ``SpatiallyDistinctPool``.
+
+    Parameters
+    ------------
+    - exact_value (float): full-price route total ``physical_cost + exact_dual_cost``.
+    - physical_cost (float): canonical route physical delay cost.
+    - exact_dual_cost (float): full-price reservation dual charge.
+    - settings (SearchSettings): search target, epsilon, and optional improvement guard.
+    - early_return (bool): whether target-driven early return is enabled.
+
+    Return
+    --------
+    - output (bool): True when the route satisfies pool admission rules.
+    """
+    if early_return:
+        return (
+            (settings.target_cost or 0.0) - exact_value > settings.epsilon
+            and settings.accepts(physical_cost, exact_dual_cost)
+        )
+    if settings.target_cost is not None:
+        return settings.target_cost - exact_value > settings.epsilon
+    return True
+
+
+def multi_route_snapped_cutoff(
+    pool: SpatiallyDistinctPool,
+    best: float,
+    snap: PriceSnap | None = None,
+) -> float:
+    """Compute an admissible search-space cutoff once ``pool`` holds ``max_routes`` routes.
+
+    Parameters
+    ------------
+    - pool (SpatiallyDistinctPool): populated pool of distinct candidate corridors.
+    - best (float): best snapped-space route cost discovered so far.
+    - snap (PriceSnap | None): optional withheld-price summary for exact-to-snapped conversion.
+
+    Return
+    --------
+    - output (float): search-space upper limit below which no better primary or pool route exists.
+    """
+    if len(pool) < pool.max_routes:
+        return math.inf
+    kth = pool.kth_exact_cost()
+    if not math.isfinite(kth):
+        return math.inf
+    neg_mass = 0.0 if snap is None else snap.negative_mass
+    scale = 0.0 if snap is None else snap.scale
+    guard = max(1e-11, 16.0 * math.ulp(abs(kth) + scale + abs(neg_mass)))
+    cutoff = kth + guard
+    if neg_mass < 0.0:
+        cutoff = math.nextafter(cutoff - neg_mass, math.inf)
+    return max(best, cutoff)

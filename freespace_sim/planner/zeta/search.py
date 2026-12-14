@@ -39,7 +39,9 @@ from .history_guard import HistoryGuard
 from .price_floor import (
     prepare_price_floor, price_floor, snap_certificate, snap_prices, snapped_lower_bound,
 )
-from .multi_route import SpatiallyDistinctPool
+from .multi_route import (
+    SpatiallyDistinctPool, multi_route_pool_eligible, multi_route_snapped_cutoff,
+)
 from .timing import edge_end_times
 from ..turn_rule import path_turns_valid
 from .turns import TurnClasses
@@ -1141,6 +1143,7 @@ def _search(
         else None
     )
     first_hit_expanded = -1
+    opt_expanded = -1
     proven_optimal = False
     claim_prices: dict[frozenset[RowKey], float] = {}
     route_prices = graph.route_coverage.bind(prices) if graph.options.route_coverage_cache else None
@@ -1217,14 +1220,14 @@ def _search(
                                  snapped_negative_mass=0.0 if snap is None else snap.negative_mass,
                                  extra_routes=extra_routes)
 
-    def accept(column: Route, *, known: bool = False) -> None:
+    def accept(column: Route, *, known: bool = False, seed_fallback: bool = False) -> None:
         """Validate supplied or discovered incumbents before using their cutoff."""
         nonlocal best, incumbent, early_candidate_ready, limit, first_hit_expanded
         nonlocal reported, reported_cost, reported_improves
         canonical = graph.canonical_route(column, model)
         if canonical is None or not canonical.claims.isdisjoint(forbidden_rows):
             return
-        if early_return and known:
+        if (early_return or distinct_pool is not None) and known:
             known_canonical.add(canonical)
         # Equal reservation unions have the same price only within this frozen-dual call.
         dual_cost = claim_prices.get(canonical.claims)
@@ -1243,10 +1246,11 @@ def _search(
             improves = (pricing_margin - exact_value > settings.epsilon
                         and settings.accepts(canonical.physical_cost, exact_cost))
             if distinct_pool is not None and not known and canonical not in known_canonical:
-                eligible = (improves if (early_return or settings.target_cost is not None)
-                            else settings.accepts(canonical.physical_cost, exact_cost))
-                if eligible:
-                    if first_hit_expanded < 0:
+                if multi_route_pool_eligible(
+                    exact_value, canonical.physical_cost, exact_cost,
+                    settings, early_return=early_return,
+                ):
+                    if first_hit_expanded < 0 and not seed_fallback:
                         first_hit_expanded = expanded
                     distinct_pool.try_add(exact_value, value, canonical)
             if exact_value < reported_cost:
@@ -1262,13 +1266,12 @@ def _search(
             else:
                 if value < best:
                     best, incumbent = value, canonical
-                if known:
-                    limit = min(limit, min(best, cut))
-                elif len(distinct_pool) >= settings.max_routes:
-                    limit = min(limit, distinct_pool.kth_snapped_cost())
-                if early_return and not known and reported_improves and (
-                    len(distinct_pool) >= settings.max_routes or settings.extra_route_expansions == 0
-                ):
+                if len(distinct_pool) >= settings.max_routes:
+                    limit = min(limit, multi_route_snapped_cutoff(distinct_pool, best, snap))
+                if (early_return and not known and not seed_fallback
+                        and reported_improves and reported not in known_canonical
+                        and (len(distinct_pool) >= settings.max_routes
+                             or settings.extra_route_expansions == 0)):
                     early_candidate_ready = True
             return
         if distinct_pool is None:
@@ -1281,25 +1284,22 @@ def _search(
                                          and (settings.target_cost or 0.0) - best > settings.epsilon
                                          and settings.accepts(canonical.physical_cost, dual_cost))
             return
-        improves_dual = ((settings.target_cost or 0.0) - value > settings.epsilon
-                         and settings.accepts(canonical.physical_cost, dual_cost))
         if not known and canonical not in known_canonical:
-            eligible = (improves_dual if (early_return or settings.target_cost is not None)
-                        else settings.accepts(canonical.physical_cost, dual_cost))
-            if eligible:
-                if first_hit_expanded < 0:
+            if multi_route_pool_eligible(
+                value, canonical.physical_cost, dual_cost, settings, early_return=early_return,
+            ):
+                if first_hit_expanded < 0 and not seed_fallback:
                     first_hit_expanded = expanded
                 distinct_pool.try_add(value, value, canonical)
         if value < best:
             best, incumbent = value, canonical
-        if known:
-            limit = min(limit, min(best, cut))
-        elif len(distinct_pool) >= settings.max_routes:
-            limit = min(limit, distinct_pool.kth_snapped_cost())
-        if early_return and not known and canonical not in known_canonical and (
-            len(distinct_pool) >= settings.max_routes or settings.extra_route_expansions == 0
-        ) and ((settings.target_cost or 0.0) - best > settings.epsilon
-               and settings.accepts(incumbent.physical_cost, claim_prices[incumbent.claims])):
+        if len(distinct_pool) >= settings.max_routes:
+            limit = min(limit, multi_route_snapped_cutoff(distinct_pool, best, None))
+        if (early_return and not known and not seed_fallback
+                and incumbent is not None and incumbent not in known_canonical
+                and (len(distinct_pool) >= settings.max_routes or settings.extra_route_expansions == 0)
+                and (settings.target_cost or 0.0) - best > settings.epsilon
+                and settings.accepts(incumbent.physical_cost, claim_prices[incumbent.claims])):
             early_candidate_ready = True
 
     def bound(label: _Label, node: Cell | None = None, length: float | None = None) -> float:
@@ -1418,7 +1418,7 @@ def _search(
         accept(column, known=True)
     if incumbent is None:
         for column in graph.seed_routes(model, deadline, forbidden_rows):
-            accept(column)
+            accept(column, seed_fallback=True)
 
     if early_candidate_ready:
         # Roots are not built yet; retain the same global floor used on interrupted setup.
@@ -1468,17 +1468,27 @@ def _search(
                     if graph.options.max_labels is not None and generated >= graph.options.max_labels:
                         return finish(False, "search_cap", global_floor)
 
+    break_floor = math.inf
     while queue:
         floor = queue.floor()
         if floor >= best - tol:
+            if not proven_optimal:
+                proven_optimal = True
+                opt_expanded = expanded
+            target_exhausted = (
+                settings.target_cost is not None
+                and snapped_lower_bound(floor, snap) >= pricing_margin - settings.epsilon
+            )
             if (distinct_pool is None or len(distinct_pool) >= settings.max_routes
-                    or floor >= limit - tol
+                    or floor >= limit - tol or target_exhausted
                     or (early_return and first_hit_expanded >= 0
-                        and expanded - first_hit_expanded >= settings.extra_route_expansions)):
+                        and expanded - first_hit_expanded >= settings.extra_route_expansions)
+                    or (not early_return and opt_expanded >= 0
+                        and expanded - opt_expanded >= settings.extra_route_expansions)):
                 return finish(True, "optimal", min(best, floor))
-            proven_optimal = True
         if floor >= limit:
             # Every remaining prefix reaches the pricing target (target_cutoff).
+            break_floor = floor
             break
         # All departure roots and deferred continuations are represented in this bound.
         uncertainty = 0.0 if history is None else history.merge_error_bound
@@ -1491,23 +1501,26 @@ def _search(
             return finish(True, "no_improvement", floor)
         if early_candidate_ready:
             return finish(proven_optimal, "optimal" if proven_optimal else "improving_column",
-                          best if proven_optimal else floor)
-        if (distinct_pool is not None and early_return and first_hit_expanded >= 0
-                and expanded - first_hit_expanded >= settings.extra_route_expansions):
+                          min(best, floor))
+        if (distinct_pool is not None
+                and ((early_return and first_hit_expanded >= 0
+                      and expanded - first_hit_expanded >= settings.extra_route_expansions)
+                     or (not early_return and proven_optimal and opt_expanded >= 0
+                         and expanded - opt_expanded >= settings.extra_route_expansions))):
             return finish(proven_optimal, "optimal" if proven_optimal else "improving_column",
-                          best if proven_optimal else floor)
+                          min(best, floor))
         if early_return and certified_upper < gain_stop:
             return finish(proven_optimal, "optimal" if proven_optimal else "gain_bound",
-                          best if proven_optimal else floor)
+                          min(best, floor))
         if deadline is not None and time.perf_counter() >= deadline:
             return finish(proven_optimal, "optimal" if proven_optimal else "deadline",
-                          best if proven_optimal else floor)
+                          min(best, floor))
         if ((graph.options.max_expansions is not None
              and expanded >= graph.options.max_expansions)
                 or (graph.options.max_labels is not None
                     and generated >= graph.options.max_labels)):
             return finish(proven_optimal, "optimal" if proven_optimal else "search_cap",
-                          best if proven_optimal else floor)
+                          min(best, floor))
         entry = queue.pop(floor, limit)
         if isinstance(entry, _Scan):
             successor_pops += 1
@@ -1569,7 +1582,7 @@ def _search(
         for target in legal:
             extend(label, target)
     if proven_optimal:
-        return finish(True, "optimal", best)
+        return finish(True, "optimal", min(best, break_floor))
     if best > limit:
         # Exhausted below the target: nothing improves, but the incumbent is not proven optimal.
         return finish(True, "no_improvement", limit)

@@ -27,7 +27,7 @@ from .completion_geometry import distance_error, geometry
 from .geometry import _hex_polygon, volume_spatial_cells
 from .leg_cache import get_footprint, get_timing
 from .model import Cell, Route, SearchSettings
-from .multi_route import SpatiallyDistinctPool
+from .multi_route import SpatiallyDistinctPool, corners_spatial_key, multi_route_pool_eligible
 from .timing import edge_end_times
 
 if TYPE_CHECKING:
@@ -3490,6 +3490,8 @@ def _certificates_with_handoff(
     retain_bound: bool = True,
     defer_bound: bool = False,
     collect_extra_limit: int = 0,
+    collect_extra_target: int = 0,
+    extra_margin: float | None = None,
 ) -> Iterator[tuple[dict[str, object], Route | None, SuffixTableBound | None]]:
     """
     Run the 1-leg (and optional 2-end) Endpoint DP while optionally capturing the 1-leg SuffixTableBound.
@@ -3507,7 +3509,10 @@ def _certificates_with_handoff(
     - prefix_schedule (tuple[int, ...] | None): matching prefix link counts per stage.
     - retain_bound (bool): whether to materialize and retain the 1-leg SuffixTableBound.
     - defer_bound (bool): whether to defer SuffixTableBound construction to a lazy builder callback.
-    - collect_extra_limit (int): maximum distinct candidate branches reconstructed when > 0.
+    - collect_extra_limit (int): maximum candidate branches inspected when > 0.
+    - collect_extra_target (int): early stop cap on spatially distinct extra witnesses when > 0.
+    - extra_margin (float | None): cost ceiling used to pre-filter extra candidate branches;
+      defaults to ``margin`` when ``None``.
 
     Return
     --------
@@ -4627,6 +4632,7 @@ def _certificates_with_handoff(
         root: tuple[int, int | None] | None = None
         legal_roots = 0
         winning_first: tuple[tuple[int, ...], int, int, frozenset[int]] | None = None
+        extra_cut = margin if extra_margin is None else extra_margin
         extra_branches: dict[tuple[int | None, int], tuple[float, int, int | None, tuple[tuple[int, ...], int, int, frozenset[int]]]] = {}
         for dep_idx, departure in enumerate(range(fg.base_step, last_departure + 1)):
             _check_deadline(deadline)
@@ -4696,7 +4702,7 @@ def _certificates_with_handoff(
                         if cand_lat >= 2**52:
                             continue
                         cand_fl = math.nextafter(cand_lat * quantum - rounding_guard, -math.inf)
-                        if cand_fl < margin:
+                        if cand_fl < extra_cut:
                             bkey = (lane, int(tgt_b))
                             prev_b = extra_branches.get(bkey)
                             if prev_b is None or cand_fl < prev_b[0]:
@@ -4751,8 +4757,26 @@ def _certificates_with_handoff(
             cand_first: tuple[tuple[int, ...], int, int, frozenset[int]],
             *,
             strict: bool,
+            cand_floor: float = -math.inf,
+            best_skey_costs: Mapping[tuple[Cell, ...], float] | None = None,
         ) -> tuple[Route | None, int, set[RowKey], list[tuple[float, RowKey]], float, float, float] | None:
-            """Reconstruct and canonicalize one witness route from a DP prefix."""
+            """Reconstruct and canonicalize one witness route from an Endpoint DP prefix.
+
+            Parameters
+            ------------
+            - cand_root (tuple[int, int | None]): ``(departure_step, origin_lane_idx)`` root.
+            - cand_first (tuple[tuple[int, ...], int, int, frozenset[int]]): starting prefix nodes,
+              tick offset, heading index, and paid positive row IDs.
+            - strict (bool): enforce internal witness invariants and escalate diagnostics when True.
+            - cand_floor (float): lower bound on the branch's canonical cost for spatial deduplication.
+            - best_skey_costs (Mapping[tuple[Cell, ...], float] | None): best canonical cost seen so
+              far per corner spatial key to skip dominated canonical rebuilds on extra branches.
+
+            Return
+            --------
+            - output (tuple[Route | None, int, set[RowKey], list[tuple[float, RowKey]], float, float, float] | None):
+              reconstructed route bundle, or ``None`` when non-strict branch filtering rejects it.
+            """
             prefix_nodes, tick, heading, prefix_paid_ids = cand_first
             prefix_paid = (
                 frozenset(pos_rows[r] for r in prefix_paid_ids) if prefix_paid_ids else _EMPTY_FROZENSET
@@ -4845,7 +4869,12 @@ def _certificates_with_handoff(
                     return None
                 break
 
-            candidate = Route(flight, cand_root[0], 0, cand_root[1], winning_di, tuple(path), 0.0)
+            path_tuple = tuple(path)
+            if not strict and best_skey_costs is not None:
+                prev_best_cost = best_skey_costs.get(corners_spatial_key(path_tuple))
+                if prev_best_cost is not None and cand_floor >= prev_best_cost - 1e-8:
+                    return None
+            candidate = Route(flight, cand_root[0], 0, cand_root[1], winning_di, path_tuple, 0.0)
             route_out = graph.canonical_route(candidate, model)
             if strict:
                 need_escalation_probe = bool(forbidden_rows) and stage_index + 1 < len(suffix_depths)
@@ -4938,7 +4967,7 @@ def _certificates_with_handoff(
                 if lat2 >= 2**52:
                     continue
                 fl2 = math.nextafter(lat2 * quantum - rounding_guard, -math.inf)
-                if fl2 < margin:
+                if fl2 < extra_cut:
                     two_hop.append((
                         fl2, w_dep, w_lane,
                         ((*w_prefix, int(tgt2)), nt2, int(headings[j2]), w_pos_ids),
@@ -4947,20 +4976,37 @@ def _certificates_with_handoff(
             branch_candidates.extend(sorted(two_hop, key=lambda item: item[0])[:8])
             branch_candidates.sort(key=lambda item: item[0])
             extra_witnesses: list[Route] = []
+            best_skey_costs: dict[tuple[Cell, ...], float] = {}
+            if route is not None:
+                best_skey_costs[corners_spatial_key(route.cell_path)] = route_cost
             seen_paths: set[tuple[int, int | None, tuple[Cell, ...]]] = (
                 {(route.departure_step, route.origin_lane_idx, route.cell_path)}
                 if route is not None
                 else set()
             )
-            for _fl, b_dep, b_lane, b_first in branch_candidates[:collect_extra_limit]:
+            extra_target = collect_extra_target if collect_extra_target > 0 else collect_extra_limit
+            for b_fl, b_dep, b_lane, b_first in branch_candidates[:collect_extra_limit]:
+                if len(extra_witnesses) >= extra_target:
+                    break
                 if (b_dep, b_lane) == root and b_first[0] == winning_first[0]:
                     continue
                 if deadline is not None and time.perf_counter() >= deadline:
                     break
-                recon = _reconstruct_witness((b_dep, b_lane), b_first, strict=False)
+                recon = _reconstruct_witness(
+                    (b_dep, b_lane),
+                    b_first,
+                    strict=False,
+                    cand_floor=b_fl,
+                    best_skey_costs=best_skey_costs,
+                )
                 if recon is None or recon[0] is None:
                     continue
                 extra_r = recon[0]
+                extra_cost = recon[4]
+                skey = corners_spatial_key(extra_r.cell_path)
+                prev_skey_cost = best_skey_costs.get(skey)
+                if prev_skey_cost is None or extra_cost < prev_skey_cost - 1e-12:
+                    best_skey_costs[skey] = extra_cost
                 sig = (extra_r.departure_step, extra_r.origin_lane_idx, extra_r.cell_path)
                 if sig in seen_paths:
                     continue
@@ -5078,12 +5124,9 @@ def run_endpoint_dp_check(
             return
         c_cost = math.fsum(exact_prices.get(row, 0.0) for row in cand.claims)
         total_c = cand.physical_cost + c_cost
-        eligible = (
-            (margin - total_c > settings.epsilon and settings.accepts(cand.physical_cost, c_cost))
-            if early_return
-            else (total_c < margin and settings.accepts(cand.physical_cost, c_cost))
-        )
-        if eligible:
+        if multi_route_pool_eligible(
+            total_c, cand.physical_cost, c_cost, settings, early_return=early_return
+        ):
             distinct_pool.try_add(total_c, total_c, cand)
 
     def _upper_from_floor(floor_val: float) -> float:
@@ -5108,7 +5151,13 @@ def run_endpoint_dp_check(
         )
         depths = (1, 2) if deep_supported else (1,)
         prefixes = (0, 2) if deep_supported else (0,)
-        extra_limit = 24 if settings.max_routes > 1 else 0
+        extra_limit = 16 if settings.max_routes > 1 else 0
+        extra_target = max(4, 2 * (settings.max_routes - 1)) if settings.max_routes > 1 else 0
+        extra_margin = (
+            float(settings.target_cost) - settings.epsilon
+            if (early_return or settings.target_cost is not None)
+            else math.inf
+        )
 
         gen = _certificates_with_handoff(
             graph,
@@ -5123,6 +5172,8 @@ def run_endpoint_dp_check(
             retain_bound=opt.endpoint_dp_table_handoff,
             defer_bound=skip_bound_on_stop,
             collect_extra_limit=extra_limit,
+            collect_extra_target=extra_target,
+            extra_margin=extra_margin,
         )
         with closing(gen) as series:
             setup, _, _ = next(series)
@@ -5229,16 +5280,19 @@ def run_endpoint_dp_check(
                             and best_route is not None
                             and not opt.price_snap
                             and best_route_cost < float(incumbent_cost)
-                            and (
-                                distinct_pool is None
-                                or settings.extra_route_expansions == 0
-                                or len(distinct_pool) >= settings.max_routes
-                            )
                         ):
                             caller_will_stop = True
                     else:
                         active_best_non_er = min(float(incumbent_cost), best_route_cost)
-                        if (distinct_pool is None or len(distinct_pool) >= settings.max_routes) and (
+                        if (
+                            distinct_pool is None
+                            or len(distinct_pool) >= settings.max_routes
+                            or settings.extra_route_expansions == 0
+                            or (
+                                settings.target_cost is not None
+                                and best_floor >= float(settings.target_cost) - settings.epsilon
+                            )
+                        ) and (
                             (math.isfinite(active_best_non_er) and best_floor >= active_best_non_er - tol)
                             or (not math.isfinite(active_best_non_er) and best_floor == math.inf)
                         ):

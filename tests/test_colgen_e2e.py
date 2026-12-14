@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1032,7 +1033,7 @@ def test_colgen_small_hub_seed_sweep_has_no_filing_denials(seed):
 
 
 def test_solve_zeta_detour_micro_ladder_serial_pool_parity() -> None:
-    """Idea 1a: detour micro-ladders synthesize conflict-free adjacent departure shifts identically across serial/pool."""
+    """Detour micro-ladders synthesize conflict-free adjacent departure shifts identically across serial/pool."""
     from freespace_sim.planner.colgen.zeta import ZetaOptions
     from freespace_sim.planner.colgen.zeta_solver import solve_zeta
 
@@ -1075,71 +1076,15 @@ def test_solve_zeta_detour_micro_ladder_serial_pool_parity() -> None:
 
     assert serial.stats["served"] == 3 and pooled.stats["served"] == 3
     assert serial.stats["collision_pair"] is None and pooled.stats["collision_pair"] is None
-    assert serial.stats["detour_ladder_1a_columns"] > 0
+    assert serial.stats["detour_ladder_columns"] > 0
     assert serial.stats["global_bound_valid"] and pooled.stats["global_bound_valid"]
     assert serial.columns == pooled.columns
     assert serial.master.columns == pooled.master.columns
     assert serial.stats["objective_cost"] < no_ladder.stats["objective_cost"]
 
 
-def test_solve_zeta_fix_and_price_diving_and_cap_safety() -> None:
-    """Idea 2a: Fix-and-Price fixes near-integral flights without overloading hubs and maintains serial/pool parity."""
-    from freespace_sim.planner.colgen.zeta import ZetaOptions
-    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
-
-    cfg = SimConfig(
-        planner="colgen",
-        flight_levels_m=(100.0,),
-        airspace_ceiling_m=125.0,
-        region_size_m=(10_000.0, 10_000.0),
-        max_ground_delay_s=64.0,
-        max_detour_factor=2.5,
-        terminal_airspace_always_active=True,
-        fixed_exit_lanes=True,
-    )
-
-    def pt(cell: tuple[int, int]):
-        """Center test coordinates safely inside the 10 km x 10 km box."""
-        p = _point(cell, cfg)
-        return vec(p[0] + 5_000.0, p[1] + 5_000.0, p[2])
-
-    hub = pt((0, 0))
-    term = Terminal("fp_hub", capacity=2, radius=180.0)
-    requests = [
-        FlightRequest(1, hub, pt((8, 0)), 0.0, 0.0, origin_terminal=term),
-        FlightRequest(2, hub, pt((-8, 0)), 0.0, 0.0, origin_terminal=term),
-        FlightRequest(3, hub, pt((0, 8)), 0.0, 0.0, origin_terminal=term),
-        FlightRequest(4, pt((10, -3)), pt((14, 3)), 0.0, 0.0),
-        FlightRequest(5, pt((10, 3)), pt((14, -3)), 0.0, 0.0),
-    ]
-    params = ColGenParams(
-        solver="highs",
-        max_air_overrun_hops=1,
-        max_iterations=1,
-        time_limit_s=30.0,
-        turn_below_90=False,
-        zeta_fix_and_price=True,
-        zeta_fix_threshold=0.90,
-        zeta_pricing_gain_stop=0.0,
-    )
-    opts = ZetaOptions(backend="reference", connection_mode="hex12", turn_below_90=False)
-
-    serial = solve_zeta(requests, cfg, ((hub, term),), replace(params, n_pricing_workers=0), options=opts)
-    pooled = solve_zeta(requests, cfg, ((hub, term),), replace(params, n_pricing_workers=2), options=opts)
-
-    for res in (serial, pooled):
-        assert res.stats["fix_and_price_enabled"] is True
-        assert res.stats["fix_and_price_fixed_flights"] >= 1
-        assert res.stats["fix_and_price_priced_flights"] == 5 - res.stats["fix_and_price_fixed_flights"]
-        assert res.stats["fix_and_price_new_columns"] > 0
-        assert res.stats["served"] == 5 and res.stats["violated_rows"] == 0
-        assert res.stats["collision_pair"] is None and res.stats["global_bound_valid"]
-        assert res.stats["global_cost_lower_bound"] <= res.stats["objective_cost"] + 1e-5
-    assert serial.columns == pooled.columns
-
-
 def test_bc_round_heuristic_2flight_swap_and_solve_zeta_stats() -> None:
-    """Idea 2b: BC alpha-quantile + 2-flight unblocking swap resolves deadlocks and records standalone stats."""
+    """BC alpha-quantile + 2-flight unblocking swap resolves deadlocks and records standalone stats."""
     from freespace_sim.planner.colgen.master import RestrictedMaster
     from freespace_sim.planner.colgen.network import RowIndex, RowKey
     from freespace_sim.planner.colgen.translate import Column
@@ -1164,8 +1109,9 @@ def test_bc_round_heuristic_2flight_swap_and_solve_zeta_stats() -> None:
         master.add_column(col)
     master.materialize_rows((r_contended, r_alt_a, r_high_delay_b))
 
+    assert ColGenParams().zeta_rounding_mode == "legacy"
     x = np.array([0.55, 0.45, 0.50, 0.50])
-    bc_sel = master.bc_round_heuristic(x, np.random.default_rng(0), n_tries=4)
+    bc_sel = master.bc_round_heuristic(x, np.random.default_rng(0), n_tries=4, deadline=time.perf_counter() + 5.0)
     assert master.is_claim_feasible(bc_sel)
     assert bc_sel == {1: c_a_alt, 2: c_b_best}
     assert master.last_bc_round_stats["served"] == 2
@@ -1207,7 +1153,7 @@ def test_bc_round_heuristic_2flight_swap_and_solve_zeta_stats() -> None:
 
 
 def test_solve_zeta_adaptive_gain_stop_and_cost_ip_gap() -> None:
-    """Idea 3: adaptive gain_stop decays per round and master.backend.ip_gap scales with LP cost."""
+    """Adaptive gain_stop decays per round and master.backend.ip_gap scales only under cost gap_metric."""
     from freespace_sim.planner.colgen.zeta import ZetaOptions
     from freespace_sim.planner.colgen.zeta_solver import solve_zeta
 
@@ -1255,3 +1201,7 @@ def test_solve_zeta_adaptive_gain_stop_and_cost_ip_gap() -> None:
     assert result.master.backend.ip_gap == pytest.approx(params.ip_gap * cost_ref / total_benefit, rel=1e-6)
     if result.stats["restricted_ip_gap"] is not None:
         assert result.stats["restricted_ip_gap"] <= params.ip_gap + 1e-6
+
+    res_rev = solve_zeta(requests, cfg, (), replace(params, gap_metric="revenue"), options=opts)
+    assert res_rev.stats["gap_metric"] == "revenue"
+    assert res_rev.master.backend.ip_gap == pytest.approx(params.ip_gap)

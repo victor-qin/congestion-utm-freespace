@@ -2135,6 +2135,8 @@ class RestrictedMaster:
         x: Sequence[float],
         rng: np.random.Generator,
         n_tries: int | None = None,
+        *,
+        deadline: float | None = None,
     ) -> dict[int, Column]:
         """Run Balakrishnan & Chandran alpha-quantile LP rounding with 1/2-flight swap polish.
 
@@ -2143,6 +2145,7 @@ class RestrictedMaster:
         - x (Sequence[float]): per-column LP weights aligned with the current pool.
         - rng (np.random.Generator): generator used for randomized ``alpha`` restarts.
         - n_tries (int | None): restart count; ``None`` uses ``params.n_heuristic_tries``.
+        - deadline (float | None): optional monotonic ``time.perf_counter()`` cutoff.
 
         Return
         --------
@@ -2150,7 +2153,7 @@ class RestrictedMaster:
         """
         from .bc_rounding import bc_round_heuristic
 
-        return bc_round_heuristic(self, x, rng, n_tries=n_tries)
+        return bc_round_heuristic(self, x, rng, n_tries=n_tries, deadline=deadline)
 
     def lns_heuristic(
         self,

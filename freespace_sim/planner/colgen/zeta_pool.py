@@ -244,7 +244,17 @@ class _WirePricingResult:
 
 
 def _pack_wire_pricing_result(result: ZetaPricingResult) -> ZetaPricingResult | _WirePricingResult:
-    """Compress exact shifted micro-ladder columns for IPC transport when present."""
+    """Compress exact shifted micro-ladder columns for IPC transport when present.
+
+    Parameters
+    ------------
+    - result (ZetaPricingResult): completed worker pricing outcome with optional shifted columns.
+
+    Return
+    --------
+    - output (ZetaPricingResult | _WirePricingResult): compact wire wrapper when shifted columns
+      match anchor claims, or ``result`` unchanged when no shifted columns exist.
+    """
     if not result.shifted_columns:
         return result
     anchors: tuple[Column, ...] = (
@@ -1532,9 +1542,9 @@ class ZetaPricingPool:
         self, duals: Mapping[RowKey, float], flight_duals: Mapping[int, float],
         known_columns: Mapping[int, Sequence[Column]],
         forbidden_rows: AbstractSet[RowKey] = frozenset(), deadline: float | None = None,
-        *, active_flights: AbstractSet[int] | None = None, gain_stop: float | None = None,
+        *, gain_stop: float | None = None,
     ) -> ZetaSweepResult:
-        """Price every flight (or ``active_flights`` subset) using one frozen dual snapshot.
+        """Price every flight once in its persistent worker using one frozen dual snapshot.
 
         Parameters
         ------------
@@ -1543,8 +1553,6 @@ class ZetaPricingPool:
         - known_columns (Mapping[int, Sequence[Column]]): incumbents revalidated each call.
         - forbidden_rows (AbstractSet[RowKey]): all saturated rows, even at zero price.
         - deadline (float | None): absolute monotonic cutoff including startup and transport.
-        - active_flights (AbstractSet[int] | None): optional subset of flight IDs to price
-          without rebalancing worker ownership; ``None`` prices the entire pool.
         - gain_stop (float | None): optional per-sweep ``zeta_pricing_gain_stop`` override.
 
         Return
@@ -1554,8 +1562,7 @@ class ZetaPricingPool:
           search caps leave it reusable. Invalid caller inputs raise after cleanup.
         """
         return self._run_tasks("sweep", duals, flight_duals, known_columns,
-                               forbidden_rows, deadline, active_flights=active_flights,
-                               gain_stop=gain_stop)
+                               forbidden_rows, deadline, gain_stop=gain_stop)
 
     def run_seed_sweep(
         self, seed_columns: Mapping[int, Sequence[Column]],
@@ -1588,7 +1595,6 @@ class ZetaPricingPool:
         forbidden_rows: AbstractSet[RowKey], deadline: float | None,
         *,
         on_ordered_seed: Callable[[int, ZetaSeedResult], None] | None = None,
-        active_flights: AbstractSet[int] | None = None,
         gain_stop: float | None = None,
     ) -> ZetaSweepResult | ZetaSeedSweepResult:
         """Share bounded transport and ownership checks between seed and pricing work.
@@ -1602,8 +1608,6 @@ class ZetaPricingPool:
         - forbidden_rows (AbstractSet[RowKey]): unavailable reservations for either operation.
         - deadline (float | None): absolute cutoff including worker startup and transport.
         - on_ordered_seed (Callable | None): optional streaming seed callback in flight order.
-        - active_flights (AbstractSet[int] | None): optional subset of flight IDs for a partial
-          sweep (never triggers worker rebalancing or mutates full-sweep cost estimates).
         - gain_stop (float | None): optional override for ``zeta_pricing_gain_stop``.
 
         Return
@@ -1612,14 +1616,6 @@ class ZetaPricingPool:
         """
         if self._poisoned is not None:
             raise RuntimeError(f"Zeta pricing pool is unavailable: {self._poisoned}")
-        target_flights: set[int] | None = None
-        if active_flights is not None:
-            target_flights = {int(fid) for fid in active_flights}
-            unknown_flights = target_flights - set(self._flight_ids)
-            if unknown_flights:
-                raise ValueError(f"active_flights contains unknown flight IDs: {sorted(unknown_flights)[:5]}")
-            if not target_flights:
-                return ZetaSweepResult((), True, None, 0.0, 0.0, 0.0)
         started = time.perf_counter()
         setup_s = 0.0
         results: dict[int, ZetaPricingResult | ZetaSeedResult] = {}
@@ -1647,14 +1643,14 @@ class ZetaPricingPool:
                     (), False, failure, setup_s, time.perf_counter() - started,
                     0.0, (), dict(self._rss), detail,
                 )
-            if operation == "sweep" and target_flights is None:
+            if operation == "sweep":
                 self._rebalance()
             if gc_was_enabled:
                 gc.disable()
             duals_blob = pickle.dumps(dict(duals), protocol=pickle.HIGHEST_PROTOCOL)
             forbidden = frozenset(forbidden_rows)
             epoch = (self._uid, next(self._epochs))
-            pending = set(self._flight_ids) if target_flights is None else set(target_flights)
+            pending = set(self._flight_ids)
             unsettled = set(range(self._n_workers))
             cold_dispatched: set[int] = set()
             self._busy = True
@@ -1665,10 +1661,7 @@ class ZetaPricingPool:
 
             if self._work_stealing:
                 queues: list[deque[int]] = [
-                    deque(
-                        fid for fid in self._owned[w]
-                        if target_flights is None or fid in target_flights
-                    )
+                    deque(self._owned[w])
                     for w in range(self._n_workers)
                 ]
                 default_cost = (
@@ -1750,7 +1743,8 @@ class ZetaPricingPool:
                         )
                         channel.conn.send(ws_msg)
                         if first_item is None:
-                            channel.conn.send(("ws_end", epoch, ()))
+                            extra = tuple(sorted(deferred_drops[worker]))
+                            channel.conn.send(("ws_end", epoch, extra))
                             worker_ended.add(worker)
                     except (OSError, EOFError) as exc:
                         raise _PoolFailure("worker_lost", f"worker {worker}: {exc}") from exc
@@ -1761,8 +1755,6 @@ class ZetaPricingPool:
                         raise _PoolFailure("deadline", "deadline expired dispatching pricing tasks")
                     worker = channel.index
                     owned = self._owned[worker]
-                    if target_flights is not None:
-                        owned = tuple(fid for fid in owned if fid in target_flights)
                     if operation == "sweep":
                         tasks = tuple(
                             (fid, flight_duals[fid],
@@ -1911,11 +1903,9 @@ class ZetaPricingPool:
                         cold_s = float(build_s)
                         if fid in cold_dispatched and cold_s > 0.0:
                             self._move_cost[fid] = cold_s
-                        # Targeted re-pricing (#181) prices a subset; only full sweeps reset costs.
-                        if target_flights is None:
-                            self._cost[fid] = (
-                                max(0.0, measured_s - cold_s) if fid in cold_dispatched else measured_s
-                            )
+                        self._cost[fid] = (
+                            max(0.0, measured_s - cold_s) if fid in cold_dispatched else measured_s
+                        )
                         if result.column is not None:
                             self._worker_canonical_columns.add(result.column)
                         if result.extra_columns:
@@ -1975,18 +1965,17 @@ class ZetaPricingPool:
             if gc_was_enabled:
                 gc.enable()
         ordered = tuple(sorted(results))
-        expected_complete = len(self._flight_ids) if target_flights is None else len(target_flights)
         if operation == "seed":
             return ZetaSeedSweepResult(
                 tuple((fid, results[fid]) for fid in ordered),  # type: ignore[misc]
-                len(results) == expected_complete, failure, setup_s,
+                len(results) == len(self._flight_ids), failure, setup_s,
                 time.perf_counter() - started,
                 math.fsum(records[fid]["task_s"] for fid in ordered),
                 tuple(records[fid] for fid in ordered), dict(self._rss), detail,
             )
         return ZetaSweepResult(
             tuple((fid, results[fid]) for fid in ordered),  # type: ignore[misc]
-            len(results) == expected_complete, failure, setup_s,
+            len(results) == len(self._flight_ids), failure, setup_s,
             time.perf_counter() - started,
             math.fsum(records[fid]["task_s"] for fid in ordered),
             tuple(records[fid] for fid in ordered), dict(self._rss), detail,

@@ -3405,7 +3405,7 @@ def test_min_iterations_validation_and_enforcement(monkeypatch) -> None:
     # Backward-compatible unpickling of older ColGenParams state lacking trailing options.
     from dataclasses import fields
     legacy = ColGenParams()
-    state = [getattr(legacy, f.name) for f in fields(ColGenParams)[:-12]]
+    state = [getattr(legacy, f.name) for f in fields(ColGenParams)[:-10]]
     restored = object.__new__(ColGenParams)
     restored.__setstate__(state)
     assert restored.min_iterations == 1
@@ -3413,8 +3413,7 @@ def test_min_iterations_validation_and_enforcement(monkeypatch) -> None:
     assert restored.zeta_async_settle is None
     assert restored.zeta_detour_ladder_steps == 0
     assert restored.zeta_multi_route_expansions == 256
-    assert restored.zeta_fix_and_price is False
-    assert restored.zeta_rounding_mode == "bc"
+    assert restored.zeta_rounding_mode == "legacy"
     assert restored.zeta_pricing_gain_stop_init is None
     assert restored.zeta_pricing_gain_stop_decay == 0.25
 
@@ -5624,7 +5623,7 @@ def test_fcfs_endpoint_dp_whole_corridor_inbound_and_template_parity() -> None:
 
 
 def test_detour_micro_ladder_shift_parity_and_filtering() -> None:
-    """Idea 1a: shifted micro-ladders match canonical_column bit-for-bit and respect bounds/duals."""
+    """Shifted micro-ladders match canonical_column bit-for-bit and respect bounds/duals."""
     from freespace_sim.planner.colgen.zeta import (
         can_shift_column_steps,
         synthesize_shifted_columns,
@@ -5707,10 +5706,44 @@ def test_detour_micro_ladder_shift_parity_and_filtering() -> None:
     for col in sh_nd:
         assert col == g_nd.canonical_column(replace(anch_nd, departure_step=col.departure_step), m_nd)
 
+    # Sub-ULP terminal-dwell rounding differs across negative shifts when climb_rate is non-dyadic:
+    # can_shift_column_steps must reject fast shifting and fall back cleanly to canonical_column.
+    hub0 = Terminal("hub0", capacity=2, radius=180.0)
+    cfg_ulp = _cfg(
+        dt_s=4.0,
+        max_ground_delay_s=64.0,
+        max_detour_factor=2.5,
+        flight_levels_m=(128.0,),
+        airspace_ceiling_m=160.0,
+        hover_time_s=4.0,
+        climb_rate_mps=15.999999999999995,
+        corridor_width_m=10.0,
+        hover_radius_m=5.0,
+        fixed_exit_lanes=True,
+    )
+    def pt_ulp(cell: tuple[int, int]):
+        return _point(cell, cfg_ulp) + vec(5_000.0, 5_000.0, 0.0)
+    req_ulp = FlightRequest(1, pt_ulp((0, 0)), pt_ulp((5, 0)), 0.0, 0.0, origin_terminal=hub0)
+    params_ulp = ColGenParams(seed_ladder_steps=0, max_air_overrun_hops=2, turn_below_90=False)
+    fg_ulp = build_flight_graph(req_ulp, cfg_ulp, ((req_ulp.origin, hub0),), params_ulp)
+    rows_ulp = network_mod.RowIndex()
+    rows_ulp.register_terminal(hub0)
+    g_ulp = ZetaGraph(fg_ulp, cfg_ulp, rows_ulp, replace(opts, arrival_snap_s=1.0))
+    m_ulp = cost_model(cfg_ulp, params_ulp)
+    seed_ulp = g_ulp.seed_columns(params_ulp)[0]
+    anch_ulp = g_ulp.canonical_column(replace(seed_ulp, departure_step=16), m_ulp)
+    assert anch_ulp is not None
+    assert not can_shift_column_steps(g_ulp, anch_ulp, g_ulp.intent(anch_ulp), -15, 15)
+    sh_ulp = synthesize_shifted_columns(g_ulp, anch_ulp, m_ulp, steps=15)
+    assert any(c.departure_step == 1 for c in sh_ulp)
+    for col in sh_ulp:
+        assert col == g_ulp.canonical_column(replace(anch_ulp, departure_step=col.departure_step), m_ulp)
+
 
 @pytest.mark.parametrize("backend,compiled_loop", [("reference", False), ("compiled", True)])
 def test_multi_column_spatially_distinct_pricing(backend: str, compiled_loop: bool) -> None:
-    """Idea 1b: extract up to K spatially distinct improving routes while preserving valid upper bounds."""
+    """Extract up to K spatially distinct improving routes while preserving valid upper bounds."""
+    from freespace_sim.planner.zeta import SearchSettings, search
     from freespace_sim.planner.zeta.multi_route import route_interior_cells, route_spatial_key
 
     if backend == "compiled":
@@ -5767,8 +5800,46 @@ def test_multi_column_spatially_distinct_pricing(backend: str, compiled_loop: bo
     )
     assert res.upper_bound >= optimum_rc - 1e-7
 
+    # early_return=False with max_routes > 1 must complete, obey overlap/count caps, and never call accepts().
+    exact_graph = ZetaGraph(fg, cfg, rows, replace(opts, early_return=False))
+    exact_res = price_zeta(
+        exact_graph,
+        duals,
+        pi_f,
+        replace(multi_params, zeta_multi_route_expansions=64),
+        known_columns=(known,),
+    )
+    assert exact_res.complete and exact_res.column is not None
+    exact_returned = (exact_res.column, *exact_res.extra_columns)
+    assert len(exact_returned) <= 3
+    assert len({route_spatial_key(c) for c in exact_returned}) == len(exact_returned)
+    for idx, left in enumerate(exact_returned):
+        ic_left = route_interior_cells(left)
+        for right in exact_returned[idx + 1:]:
+            ic_right = route_interior_cells(right)
+            union = len(ic_left | ic_right)
+            assert union > 0 and (len(ic_left & ic_right) / union) <= 0.65 + 1e-9
+
+    def _forbid_accepts(_phys: float, _dual: float) -> bool:
+        raise AssertionError("accepts() must not be called when early_return=False")
+
+    direct_exact = search(
+        exact_graph,
+        duals,
+        SearchSettings(
+            model=cost_model(cfg, params),
+            epsilon=params.epsilon,
+            max_routes=3,
+            max_spatial_overlap=0.65,
+            extra_route_expansions=32,
+            improvement_guard=_forbid_accepts,
+        ),
+    )
+    assert direct_exact.complete and direct_exact.route is not None
+
     if compiled_loop:
-        # Also verify Endpoint DP witness extraction populates spatially distinct extra routes.
+        # Also verify Endpoint DP witness extraction populates spatially distinct extra routes
+        # and stops immediately without forcing SuffixTableBound handoff + 256 A* expansions.
         ep_graph, ep_params = _endpoint_dp_corridor_graph(
             dest_q=16, max_ground_delay_s=8.0, overrun_hops=4, endpoint_dp_after=1,
         )
@@ -5786,6 +5857,8 @@ def test_multi_column_spatially_distinct_pricing(backend: str, compiled_loop: bo
             known_columns=(ep_seed,),
         )
         assert ep_res.endpoint_dp_checks == 1
+        assert ep_res.endpoint_dp_stops == 1
+        assert ep_res.endpoint_dp_handoffs == 0
         assert ep_res.column is not None
         assert len(ep_res.extra_columns) >= 1
         ep_returned = (ep_res.column, *ep_res.extra_columns)

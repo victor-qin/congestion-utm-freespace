@@ -6,6 +6,7 @@ from functools import partial
 import math
 import time
 from ...types import OperationalIntent
+from ...volumes import column_dwell_s
 from ..zeta.model import Route, SearchSettings
 from ..zeta.search import ZetaGraph as RouteGraph, ZetaOptions as ZetaOptions, search
 from .network import RowKey
@@ -141,8 +142,23 @@ def _is_power_of_two(value: float) -> bool:
     return math.isfinite(value) and value > 0.0 and math.frexp(value)[0] == 0.5
 
 
+def _is_dyadic_16(value: float) -> bool:
+    """Return True if ``value`` is finite, below ``2**32``, and an integer multiple of ``2**-16``."""
+    return math.isfinite(value) and abs(value) < 2**32 and (value * 65536.0).is_integer()
+
+
 def shift_claims_fast(claims: AbstractSet[RowKey], delta_steps: int) -> frozenset[RowKey]:
-    """Translate canonical cell and terminal RowKey timestamps by ``delta_steps`` periods."""
+    """Translate canonical cell and terminal RowKey timestamps by ``delta_steps`` periods.
+
+    Parameters
+    ------------
+    - claims (AbstractSet[RowKey]): canonical cell and terminal occupancy keys.
+    - delta_steps (int): signed integer period offset to add to each key's step.
+
+    Return
+    --------
+    - output (frozenset[RowKey]): time-translated reservation keys.
+    """
     if delta_steps == 0:
         return claims if isinstance(claims, frozenset) else frozenset(claims)
     return frozenset(
@@ -187,21 +203,31 @@ def can_shift_column_steps(
     ):
         return False
     dt = float(graph.cfg.dt_s)
-    if not _is_power_of_two(dt):
+    if not _is_power_of_two(dt) or dt < 2**-16:
+        return False
+    t_buf = float(graph.cfg.time_buffer_s)
+    if t_buf < 0.0 or not _is_dyadic_16(t_buf):
         return False
     snap = float(graph.options.arrival_snap_s)
     hover_s = float(graph.cfg.hover_time_s)
     if not (
         _is_power_of_two(snap)
+        and snap >= 2**-16
         and (dt / snap).is_integer()
-        and math.isfinite(hover_s)
         and hover_s >= 0.0
+        and _is_dyadic_16(hover_s)
         and (hover_s / snap).is_integer()
     ):
         return False
     min_shift_s = min(0, min_delta_steps) * dt
     max_shift_s = max(0, max_delta_steps) * dt
     max_abs_shift_s = max(abs(min_delta_steps), abs(max_delta_steps)) * dt
+    if any(
+        abs(float(v.t_start)) + max_abs_shift_s >= 2**32
+        or abs(float(v.t_end)) + max_abs_shift_s >= 2**32
+        for v in base_intent.volumes
+    ):
+        return False
     min_t_start = min((float(v.t_start) for v in base_intent.volumes), default=0.0) + min_shift_s
     max_t_end = max((float(v.t_end) for v in base_intent.volumes), default=0.0) + max_shift_s
     wall_start_cap = 0.0 if min_delta_steps >= 0 else min(0.0, min_t_start - 1.0)
@@ -211,12 +237,18 @@ def can_shift_column_steps(
     ):
         return False
 
-    t_buf = float(graph.cfg.time_buffer_s)
+    z = float(graph.cfg.flight_levels_m[base_col.level])
+    origin_dwell_s = float(column_dwell_s(graph.fg.request.origin, graph.fg.origin_terminal, graph.cfg, z))
+    dest_dwell_s = float(column_dwell_s(graph.fg.request.dest, graph.fg.dest_terminal, graph.cfg, z))
+    inexact_timestamps: set[tuple[int, int]] = set()
+    if not _is_dyadic_16(origin_dwell_s):
+        inexact_timestamps.add((0, 1))
+
     path = base_col.cell_path
     n_edges = len(path) - 1
     sf = float(graph.options.speed_fraction)
     vol_idx = 1
-    inexact_timestamps: set[tuple[int, int]] = set()
+    stamp_exact = True
     for idx in range(n_edges):
         parts = graph.parts(path[idx], path[idx + 1], idx == 0, idx + 1 == n_edges)
         if parts is None:
@@ -224,63 +256,64 @@ def can_shift_column_steps(
         nsub = len(parts)
         if vol_idx + nsub >= len(base_intent.volumes):
             return False
+        durations = [float(p.duration) for p in parts]
         start_0 = float(base_intent.volumes[vol_idx].t_start) + t_buf
         end_0 = float(base_intent.volumes[vol_idx + nsub - 1].t_end) - t_buf
-        start_exact = start_0 * 1024.0 == round(start_0 * 1024.0)
-        snapped_edge = False
-        if snap > 0.0:
-            nominal = math.fsum(p.duration for p in parts)
-            target = start_0 + nominal
-            grid_pos = target / snap
-            rounded_grid = round(grid_pos)
-            if abs(grid_pos - rounded_grid) <= 1e-5 and (
-                target != round(target) or grid_pos != rounded_grid
-            ):
+        nominal = math.fsum(durations)
+        target = start_0 + nominal
+        grid_pos = target / snap
+        rounded_grid = round(grid_pos)
+        if abs(grid_pos - rounded_grid) <= 1e-5 and (
+            not stamp_exact or not _is_dyadic_16(nominal) or not grid_pos.is_integer()
+        ):
+            return False
+        if abs(abs(grid_pos - rounded_grid) - 0.5) <= 1e-5:
+            return False
+        before = math.floor(grid_pos)
+        lower = nominal / (1.0 + sf)
+        upper = nominal / (1.0 - sf)
+        for cand in (before * snap, (before + 1) * snap):
+            elapsed = cand - start_0
+            if abs(elapsed - lower) <= 1e-5 or abs(elapsed - upper) <= 1e-5:
                 return False
-            if abs(abs(grid_pos - rounded_grid) - 0.5) <= 1e-5:
-                return False
-            before = math.floor(grid_pos)
-            lower = nominal / (1.0 + sf)
-            upper = nominal / (1.0 - sf)
-            for cand in (before * snap, (before + 1) * snap):
-                elapsed = cand - start_0
-                if abs(elapsed - lower) <= 1e-5 or abs(elapsed - upper) <= 1e-5:
-                    return False
-            snapped_edge = (end_0 / snap == round(end_0 / snap)) and (
-                lower < end_0 - start_0 < upper
-            )
+        snapped_edge = (end_0 / snap).is_integer() and (lower < end_0 - start_0 < upper)
+        end_exact = snapped_edge or (stamp_exact and all(_is_dyadic_16(d) for d in durations))
+        sub_exact = (
+            stamp_exact
+            and snapped_edge
+            and (nsub & (nsub - 1)) == 0
+            and all(d == durations[0] for d in durations)
+            and _is_dyadic_16((end_0 - start_0) / nsub)
+        )
         for k in range(nsub):
             v_i = vol_idx + k
-            if k == 0 and not start_exact:
+            if k == 0 and not stamp_exact:
                 inexact_timestamps.add((v_i, 0))
-            if k > 0 and (not start_exact or not snapped_edge or (nsub & (nsub - 1)) != 0):
+            if k > 0 and not sub_exact:
                 inexact_timestamps.add((v_i, 0))
-            if k + 1 < nsub and (
-                not start_exact or not snapped_edge or (nsub & (nsub - 1)) != 0
-            ):
+            if k + 1 < nsub and not sub_exact:
                 inexact_timestamps.add((v_i, 1))
-            if k + 1 == nsub and not snapped_edge:
-                end_exact = end_0 * 1024.0 == round(end_0 * 1024.0)
-                if not (start_exact and end_exact):
-                    inexact_timestamps.add((v_i, 1))
-        if not snapped_edge and idx + 1 == n_edges:
-            end_exact = end_0 * 1024.0 == round(end_0 * 1024.0)
-            if not (start_exact and end_exact):
-                last_v = len(base_intent.volumes) - 1
-                inexact_timestamps.add((last_v, 0))
-                inexact_timestamps.add((last_v, 1))
+            if k + 1 == nsub and not end_exact:
+                inexact_timestamps.add((v_i, 1))
+        stamp_exact = end_exact
         vol_idx += nsub
     if vol_idx != len(base_intent.volumes) - 1:
         return False
+    last_v = len(base_intent.volumes) - 1
+    if not stamp_exact:
+        inexact_timestamps.add((last_v, 0))
+    if not (stamp_exact and _is_dyadic_16(dest_dwell_s)):
+        inexact_timestamps.add((last_v, 1))
 
+    boundary_guard_s = max(1e-5 * dt, 1e-5)
     for v_i, vol in enumerate(base_intent.volumes):
         for side, bound_t in ((0, float(vol.t_start)), (1, float(vol.t_end))):
             q = bound_t / dt
             rq = round(q)
-            if abs(q - rq) <= 1e-5:
+            if abs(bound_t - rq * dt) <= boundary_guard_s:
                 if (v_i, side) in inexact_timestamps:
                     return False
-                if bound_t != round(bound_t) or q != rq or abs(bound_t) + max_abs_shift_s >= 2**50:
+                if not _is_dyadic_16(bound_t) or not q.is_integer():
                     return False
     return True
 
@@ -423,6 +456,7 @@ def price_zeta(
     - known_columns (Sequence[Column]): supplied routes, revalidated by search.
     - forbidden_rows (AbstractSet[RowKey]): saturated reservation rows.
     - deadline (float | None): absolute cutoff covering setup and search.
+    - _include_shifts (bool): synthesize shifted micro-ladder columns when True.
 
     Return
     --------

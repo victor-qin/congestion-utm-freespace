@@ -1030,8 +1030,8 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
     assert res_default.stats["objective_cost"] == res_sync.stats["objective_cost"]
 
 
-def test_pool_active_flights_subset_and_gain_stop_override() -> None:
-    """Subset sweeps preserve ownership and measured times while honoring per-sweep gain_stop."""
+def test_pool_gain_stop_override_and_wire_shifted_columns() -> None:
+    """Per-sweep gain_stop overrides worker settings and unpacks compact wire shifted columns."""
     from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool
 
     cfg = _cfg(max_ground_delay_s=8.0, max_detour_factor=2.0)
@@ -1051,69 +1051,26 @@ def test_pool_active_flights_subset_and_gain_stop_override() -> None:
     duals = {next(iter(known[1][0].claims)): 3.0}
     flight_duals = {fid: params.M - known[fid][0].delay_s for fid in graphs}
 
-    with ZetaPricingPool(graphs, params) as pool:
-        seeded = pool.run_seed_sweep({})
-        assert seeded.complete and seeded.failure is None
-        pool._cost = {1: 42.0, 2: 7.0, 3: 1.0}
-        owners_before = pool.worker_of
-
-        # Empty active_flights is a clean no-op without losing owners or measured flight costs.
-        empty_sweep = pool.run_sweep(duals, flight_duals, known, active_flights=frozenset())
-        assert empty_sweep.complete and empty_sweep.results == ()
-        assert pool.worker_of == owners_before
-        assert pool._cost == {1: 42.0, 2: 7.0, 3: 1.0}
-
-        # Partial subset prices only active_flights, respects gain_stop, and unpacks compact wire shifts.
-        sub = pool.run_sweep(
-            duals,
-            flight_duals,
-            known,
-            active_flights={2, 3},
-            gain_stop=5.0,
-        )
-        assert sub.complete and sub.failure is None
-        assert [fid for fid, _ in sub.results] == [2, 3]
-        assert pool.worker_of == owners_before
-        assert pool._cost == {1: 42.0, 2: 7.0, 3: 1.0}
-        for fid, res in sub.results:
-            expected = price_zeta(
-                graphs[fid],
-                duals,
-                flight_duals[fid],
-                replace(params, zeta_pricing_gain_stop=5.0),
-                known_columns=known[fid],
-                _include_shifts=True,
-            )
-            assert res.reason == expected.reason and res.upper_bound == expected.upper_bound
-            assert res.shifted_columns == expected.shifted_columns
-            for col in res.shifted_columns:
-                assert col in pool._worker_canonical_columns
-
-    # Work-stealing + async-settle partial subset sweep also respects active_flights, gain_stop, and shifts.
-    with ZetaPricingPool(graphs, params, work_stealing=True, async_settle=True) as ws_pool:
-        seeded_ws = ws_pool.run_seed_sweep({})
-        assert seeded_ws.complete and seeded_ws.failure is None
-        ws_pool._cost = {1: 42.0, 2: 7.0, 3: 1.0}
-        ws_sub = ws_pool.run_sweep(
-            duals,
-            flight_duals,
-            known,
-            active_flights={2, 3},
-            gain_stop=5.0,
-        )
-        assert ws_sub.complete and ws_sub.failure is None
-        assert [fid for fid, _ in ws_sub.results] == [2, 3]
-        assert ws_pool._cost == {1: 42.0, 2: 7.0, 3: 1.0}
-        for fid, res in ws_sub.results:
-            expected = price_zeta(
-                graphs[fid],
-                duals,
-                flight_duals[fid],
-                replace(params, zeta_pricing_gain_stop=5.0),
-                known_columns=known[fid],
-                _include_shifts=True,
-            )
-            assert res.shifted_columns == expected.shifted_columns
+    for ws, asettle in ((False, False), (True, True)):
+        with ZetaPricingPool(graphs, params, work_stealing=ws, async_settle=asettle) as pool:
+            seeded = pool.run_seed_sweep({})
+            assert seeded.complete and seeded.failure is None
+            sweep = pool.run_sweep(duals, flight_duals, known, gain_stop=5.0)
+            assert sweep.complete and sweep.failure is None
+            assert [fid for fid, _ in sweep.results] == [1, 2, 3]
+            for fid, res in sweep.results:
+                expected = price_zeta(
+                    graphs[fid],
+                    duals,
+                    flight_duals[fid],
+                    replace(params, zeta_pricing_gain_stop=5.0),
+                    known_columns=known[fid],
+                    _include_shifts=True,
+                )
+                assert res.reason == expected.reason and res.upper_bound == expected.upper_bound
+                assert res.shifted_columns == expected.shifted_columns
+                for col in res.shifted_columns:
+                    assert col in pool._worker_canonical_columns
 
 
 def test_zeta_multi_host_pool_rebalances_skews_clocks_and_detects_remote_death(monkeypatch):

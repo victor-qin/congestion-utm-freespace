@@ -470,3 +470,30 @@ def test_zeta_default_names_the_native_extra_when_cython_is_missing(monkeypatch)
         get_planner("zeta", ZetaPlannerParams())
     # Opting out keeps the same pruning without the native build.
     get_planner("zeta", ZetaPlannerParams(options=zeta_planner.tuned_options(native=False)))
+
+
+def test_zeta_option_b_allows_overflight_over_parked_drone_and_blocks_pad_conflict() -> None:
+    """In FCFS Zeta, 100 m cruise overflies a parked ground dwell while pad landers wait."""
+    from freespace_sim import verify
+    from freespace_sim.sim import realized_release_s
+
+    cfg = _config(max_ground_delay_s=240.0)
+    params = _params()
+    pad = vec(480, 0, 0)
+    parked_rt = FlightRequest(1, vec(0, 0, 0), pad, 0.0, return_to_origin=True, turnaround_s=32.0)
+    overflight = FlightRequest(2, vec(480, -480, 0), vec(480, 480, 0), 28.0)
+    pad_visitor = FlightRequest(3, vec(960, 0, 0), pad, 20.0)
+
+    res = run(
+        cfg,
+        requests=[parked_rt, overflight, pad_visitor],
+        progress=False,
+        planner_params=params,
+    )
+    assert res.verified
+    assert verify.find_interflight_conflict(res.intents, cfg) is None
+    by_id = {intent.request.flight_id: intent for intent in res.intents}
+    assert by_id[1].accepted and by_id[2].accepted and by_id[3].accepted
+    assert by_id[2].ground_delay_s == 0.0
+    assert (realized_release_s(by_id[3]) or 0.0) > 0.0
+    assert by_id[3].ground_delay_s > 0.0

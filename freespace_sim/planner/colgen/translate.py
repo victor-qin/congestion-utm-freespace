@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from ...config import SimConfig
-from ...types import FlightRequest, OperationalIntent, Terminal, Vec
+from ...types import (
+    DenialReason,
+    FlightRequest,
+    OperationalIntent,
+    Terminal,
+    Vec,
+    as_terminal,
+)
+from ...verify import realized_takeoff_s
+from ...volumes import ground_dwell_reservation, terminal_radius
 from ..route_geometry import (
     _index_field as _index_field,
     _selected_lane as _selected_lane,
@@ -27,9 +36,25 @@ class Column:
     """One timed route offered to the restricted master problem.
 
     ``departure_step`` is the takeoff step, before the quantised climb and optional terminal-lane
-    traverse.  ``cell_path`` begins at the origin lane/customer cell and ends at the destination
-    lane/customer cell.  Claims are populated only by ``network.column_claims``, the single owner
+    traverse. ``cell_path`` begins at the origin lane/customer cell and ends at the destination
+    lane/customer cell. For a round trip, ``return_*`` carries the customer -> hub leg after the
+    customer pad dwell. Claims are populated only by ``network.column_claims``, the single owner
     of capacity-row membership.
+
+    Attributes
+    ------------
+    - flight_id (int): request identifier.
+    - departure_step (int): outbound takeoff clock step.
+    - level (int): cruise flight-level index.
+    - origin_lane_idx (int | None): outbound origin terminal lane index, or ``None``.
+    - dest_lane_idx (int | None): outbound destination terminal lane index, or ``None``.
+    - cell_path (tuple[Cell, ...]): outbound lateral cell sequence.
+    - delay_s (float): total itinerary delay in the planner's delay unit.
+    - claims (frozenset[RowKey]): master capacity rows claimed by this column.
+    - return_departure_step (int | None): return-leg takeoff step, or ``None`` for one-way.
+    - return_origin_lane_idx (int | None): return-leg origin terminal lane index, or ``None``.
+    - return_dest_lane_idx (int | None): return-leg destination terminal lane index, or ``None``.
+    - return_cell_path (tuple[Cell, ...]): return-leg lateral cell sequence, or ``()`` for one-way.
     """
 
     flight_id: int
@@ -40,6 +65,15 @@ class Column:
     cell_path: tuple[Cell, ...]
     delay_s: float
     claims: frozenset[RowKey] = field(default_factory=frozenset)
+    return_departure_step: int | None = None
+    return_origin_lane_idx: int | None = None
+    return_dest_lane_idx: int | None = None
+    return_cell_path: tuple[Cell, ...] = ()
+
+    @property
+    def is_round_trip(self) -> bool:
+        """Whether this column carries both an outbound leg and a return leg."""
+        return self.return_departure_step is not None
 
     def __post_init__(self) -> None:
         """Coerce every field to its canonical immutable form, raising on bad input.
@@ -55,7 +89,8 @@ class Column:
         Return
         --------
         - output (None): rewrites fields via ``object.__setattr__``; raises ``TypeError`` on a
-          non-integer field or cell, ``ValueError`` on a path shorter than two cells.
+          non-integer field or cell, ``ValueError`` on a path shorter than two cells or mismatched
+          return fields.
         """
         object.__setattr__(self, "flight_id", _index_field(self.flight_id, "flight_id"))
         object.__setattr__(
@@ -87,6 +122,47 @@ class Column:
         object.__setattr__(self, "claims", frozenset(self.claims))
         if len(self.cell_path) < 2:
             raise ValueError("a column path must contain at least two cells")
+
+        if self.return_departure_step is None:
+            if (
+                self.return_origin_lane_idx is not None
+                or self.return_dest_lane_idx is not None
+                or self.return_cell_path
+            ):
+                raise ValueError(
+                    "one-way column cannot set return lane indices or return_cell_path "
+                    "without return_departure_step"
+                )
+            object.__setattr__(self, "return_cell_path", ())
+            return
+
+        object.__setattr__(
+            self,
+            "return_departure_step",
+            _index_field(self.return_departure_step, "return_departure_step"),
+        )
+        if self.return_origin_lane_idx is not None:
+            object.__setattr__(
+                self,
+                "return_origin_lane_idx",
+                _index_field(self.return_origin_lane_idx, "return_origin_lane_idx"),
+            )
+        if self.return_dest_lane_idx is not None:
+            object.__setattr__(
+                self,
+                "return_dest_lane_idx",
+                _index_field(self.return_dest_lane_idx, "return_dest_lane_idx"),
+            )
+        try:
+            ret_path = tuple(
+                (_index_field(q, "return cell q coordinate"), _index_field(r, "return cell r coordinate"))
+                for q, r in self.return_cell_path
+            )
+        except (TypeError, ValueError) as exc:
+            raise TypeError("return column cells must be integer (q, r) pairs") from exc
+        object.__setattr__(self, "return_cell_path", ret_path)
+        if len(self.return_cell_path) < 2:
+            raise ValueError("a return column path must contain at least two cells")
 
 
 
@@ -124,6 +200,8 @@ def column_to_corners(
       and ``NotImplementedError`` for terminal endpoints without the required colgen-v1 flags.
     """
 
+    if col.is_round_trip:
+        raise ValueError("column_to_corners handles single-leg columns; use column_to_intent for round trips")
     return route_to_corners(col, req, cfg, _validate=_validate, _any_angle=_any_angle)
 
 
@@ -156,7 +234,123 @@ def column_to_intent(
       hold exceeds ``max_ground_delay_s`` or the detour exceeds ``max_detour_factor``.
     """
 
-    return route_to_intent(
-        col, req, cfg, solve_share_s, _validate=_validate, _any_angle=_any_angle,
+    if _validate and bool(req.return_to_origin) != col.is_round_trip:
+        raise ValueError(
+            f"flight {req.flight_id}: request return_to_origin={req.return_to_origin} "
+            f"does not match Column is_round_trip={col.is_round_trip}"
+        )
+
+    if not col.is_round_trip:
+        intent = route_to_intent(
+            col, req, cfg, solve_share_s, _validate=_validate, _any_angle=_any_angle,
+            planner="colgen",
+        )
+        if not intent.accepted or not intent.volumes:
+            return intent
+        if req.parked_since_s is None and req.pad_hold_after_s <= 0.0:
+            return intent
+        pre_holds = []
+        post_holds = []
+        if req.parked_since_s is not None and as_terminal(req.origin_terminal) is None:
+            takeoff = float(min(v.t_start for v in intent.volumes))
+            if takeoff > req.parked_since_s + 1e-9:
+                pre_holds.append(
+                    ground_dwell_reservation(req.origin, req.parked_since_s, takeoff - req.parked_since_s, cfg)
+                )
+        if req.pad_hold_after_s > 0.0 and as_terminal(req.dest_terminal) is None:
+            release = float(max(v.t_end for v in intent.volumes))
+            post_holds.append(ground_dwell_reservation(req.dest, release, req.pad_hold_after_s, cfg))
+        if not pre_holds and not post_holds:
+            return intent
+        return replace(intent, volumes=[*pre_holds, *intent.volumes, *post_holds])
+
+    turnaround = cfg.turnaround_s if req.turnaround_s is None else req.turnaround_s
+    out_req = replace(
+        req,
+        return_to_origin=False,
+        turnaround_s=0.0,
+        parked_since_s=None,
+        pad_hold_after_s=turnaround,
+    )
+    out_col = Column(
+        flight_id=col.flight_id,
+        departure_step=col.departure_step,
+        level=col.level,
+        origin_lane_idx=col.origin_lane_idx,
+        dest_lane_idx=col.dest_lane_idx,
+        cell_path=col.cell_path,
+        delay_s=0.0,
+    )
+    out_intent = route_to_intent(
+        out_col, out_req, cfg, 0.0, _validate=_validate, _any_angle=_any_angle,
         planner="colgen",
+    )
+    if not out_intent.accepted or not out_intent.volumes:
+        return replace(out_intent, request=req, solve_time_s=solve_share_s)
+
+    landed = float(max(v.t_end for v in out_intent.volumes))
+    assert col.return_departure_step is not None
+    back_req = replace(
+        req,
+        origin=req.dest,
+        dest=req.origin,
+        origin_terminal=req.dest_terminal,
+        dest_terminal=req.origin_terminal,
+        t_departure=landed + turnaround,
+        return_to_origin=False,
+        turnaround_s=0.0,
+        parked_since_s=landed,
+        pad_hold_after_s=0.0,
+    )
+    back_col = Column(
+        flight_id=col.flight_id,
+        departure_step=col.return_departure_step,
+        level=col.level,
+        origin_lane_idx=col.return_origin_lane_idx,
+        dest_lane_idx=col.return_dest_lane_idx,
+        cell_path=col.return_cell_path,
+        delay_s=0.0,
+    )
+    back_intent = route_to_intent(
+        back_col, back_req, cfg, 0.0, _validate=_validate, _any_angle=_any_angle,
+        planner="colgen",
+    )
+    if not back_intent.accepted or not back_intent.volumes:
+        return replace(back_intent, request=req, solve_time_s=solve_share_s)
+
+    leaves = realized_takeoff_s(back_intent)
+    parked_s = 0.0 if leaves is None else float(leaves) - landed
+    if parked_s < -1e-9:
+        raise ValueError(
+            f"flight {req.flight_id}: return leg takeoff ({leaves:.1f}s) precedes outbound "
+            f"landing release ({landed:.1f}s)"
+        )
+    dwell = []
+    if parked_s > 1e-9:
+        d_term = as_terminal(req.dest_terminal)
+        dwell = [
+            ground_dwell_reservation(
+                req.dest,
+                landed,
+                parked_s,
+                cfg,
+                radius=terminal_radius(d_term, cfg) if d_term is not None else None,
+            )
+        ]
+
+    return OperationalIntent(
+        request=req,
+        status=out_intent.status,
+        volumes=[*(out_intent.volumes or []), *dwell, *(back_intent.volumes or [])],
+        centerline=[*(out_intent.centerline or []), *(back_intent.centerline or [])],
+        leg_starts=(len(out_intent.centerline or []),),
+        ground_delay_s=out_intent.ground_delay_s + back_intent.ground_delay_s,
+        air_hold_s=out_intent.air_hold_s + back_intent.air_hold_s,
+        air_detour_m=out_intent.air_detour_m + back_intent.air_detour_m,
+        lattice_overhead_m=out_intent.lattice_overhead_m + back_intent.lattice_overhead_m,
+        altitude_change_m=out_intent.altitude_change_m + back_intent.altitude_change_m,
+        cost=out_intent.cost + back_intent.cost,
+        denial_reason=DenialReason.NONE,
+        planner="colgen",
+        solve_time_s=solve_share_s,
     )

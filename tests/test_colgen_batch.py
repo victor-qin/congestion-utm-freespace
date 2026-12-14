@@ -513,3 +513,52 @@ def test_solve_termination_is_reported_faithfully(
         assert not any(forbidden in record.message for record in caplog.records), (
             "the budget message names a cause this run does not have"
         )
+
+
+def test_run_batch_plans_round_trip_warm_start_and_rejects_air_hold():
+    """Round-trip A* intents round-trip through ``warm_start`` and ``run_batch`` without air holds."""
+    from dataclasses import replace as dc_replace
+
+    from freespace_sim import verify
+    from freespace_sim.planner.colgen import warm_start as warm_start_module
+    from freespace_sim.planner.colgen.network import build_flight_graph
+    from freespace_sim.planner.colgen.objective import cost_model
+    from freespace_sim.planner.itinerary import ItineraryPlanner
+
+    cfg = _cfg(terminal_airspace_always_active=True, fixed_exit_lanes=True)
+    hub = Terminal("hub", capacity=2, radius=180.0)
+    hub_pt = vec(0, 0, 0)
+    req_rt = FlightRequest(
+        1, hub_pt, vec(960, 0, 0), 0.0, origin_terminal=hub, return_to_origin=True, turnaround_s=16.0
+    )
+    req_ow = FlightRequest(2, vec(960, -480, 0), vec(960, 480, 0), 0.0)
+    params = ColGenParams(solver="highs")
+    terms = ((hub_pt, hub),)
+    fg_rt = build_flight_graph(req_rt, cfg, terms, params)
+    itinerary = ItineraryPlanner(get_planner("astar")).plan(req_rt, ReservationLedger(cfg), cfg)
+    assert itinerary.accepted and itinerary.leg_starts
+
+    col, why = warm_start_module.intent_to_column(itinerary, fg_rt, cfg, cost_model(cfg, params))
+    assert col is not None and col.is_round_trip, f"expected round-trip warm-start column, got {why}"
+    held_col, held_why = warm_start_module.intent_to_column(
+        dc_replace(itinerary, air_hold_s=4.0), fg_rt, cfg, cost_model(cfg, params)
+    )
+    assert held_col is None and held_why == "air hold is not representable"
+
+    ledger = ReservationLedger(cfg)
+    ledger.register_static_terminal(hub_pt, hub)
+    dss = _RecordingDSS()
+    intents, _stats = run_batch(
+        scenario_from_requests([req_rt, req_ow]),
+        cfg,
+        ledger,
+        dss,
+        terms,
+        lambda *_args: None,
+        None,
+        None,
+        params=params,
+    )
+    assert len(intents) == 2 and all(intent.accepted for intent in intents)
+    assert intents[0].leg_starts and not intents[1].leg_starts
+    assert verify.find_interflight_conflict(intents, cfg, terms) is None

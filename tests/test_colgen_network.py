@@ -2159,3 +2159,98 @@ def test_shifted_spatial_certificate_does_not_trust_changed_columns_or_claims():
     column_claims(raw, tight, cfg)
     with pytest.raises(ValueError, match="beyond graph maximum"):
         column_claims(shifted, tight, cfg)
+
+
+def test_round_trip_network_claims_option_b_and_translation_parity():
+    """Round trips emit ``level = -1`` customer-pad claims, allow cruise overflights, and translate like A*."""
+    from freespace_sim.planner.itinerary import ItineraryPlanner
+
+    cfg = _cfg()
+    params = ColGenParams(max_air_overrun_hops=2)
+    hub_center = _ground_point((0, 0), cfg)
+    hub_term = Terminal("hub", capacity=2, radius=180.0)
+    dest_pt = _ground_point((4, 0), cfg)
+    terms = ((hub_center, hub_term),)
+
+    one_way_req = FlightRequest(1, hub_center, dest_pt, 0.0, origin_terminal=hub_term)
+    one_way_fg = build_flight_graph(one_way_req, cfg, terms, params)
+    assert not one_way_fg.ground_pad_rows
+    one_way_col = seed_column(one_way_fg, cfg)
+    assert all(r.kind != "cell" or r.level != -1 for r in one_way_col.claims)
+
+    rt_req = FlightRequest(
+        2, hub_center, dest_pt, 0.0, origin_terminal=hub_term, return_to_origin=True, turnaround_s=20.0
+    )
+    rt_fg = build_flight_graph(rt_req, cfg, terms, params)
+    assert rt_fg.ground_pad_rows and rt_fg.return_graph is not None
+    rt_col = seed_column(rt_fg, cfg)
+    assert rt_col.is_round_trip
+    dwell_rows = {r for r in rt_col.claims if r.kind == "cell" and r.level == -1}
+    assert dwell_rows, "round trips must emit Option B level=-1 claims at customer pad"
+
+    # A one-way overflight cruising at level=0 across (4, 0) during the parked dwell does not collide.
+    overflight_req = FlightRequest(3, _ground_point((4, -3), cfg), _ground_point((4, 3), cfg), 0.0)
+    overflight_fg = build_flight_graph(overflight_req, cfg, terms, params).with_ground_pad_rows()
+    overflight_col = seed_column(overflight_fg, cfg)
+    arr_1 = rt_fg.outbound_arrival_step(rt_col.departure_step, rt_col.origin_lane_idx, len(rt_col.cell_path) - 1)
+    landed_s = rt_fg.outbound_release_s(arr_1, 0)
+    assert rt_col.return_departure_step is not None
+    mid_step = int(round(0.5 * (landed_s + rt_col.return_departure_step * cfg.dt_s) / cfg.dt_s))
+    overflight_at_mid = replace(
+        overflight_col,
+        departure_step=max(0, mid_step - overflight_fg.takeoff_steps[0] - 3),
+    )
+    overflight_claims = column_claims(overflight_at_mid, overflight_fg, cfg)
+    assert not any(
+        r.kind == "cell" and r.level == -1 and r.cell_coord == overflight_fg.dest_cell
+        and r.step == mid_step
+        for r in overflight_claims
+    )
+    mid_dwell_rows = {r for r in dwell_rows if r.cell_coord == rt_fg.dest_cell and r.step == mid_step}
+    assert mid_dwell_rows.isdisjoint(overflight_claims)
+
+    # Another flight trying to land at (4, 0) during the parked dwell collides on level=-1.
+    lander_req = FlightRequest(4, _ground_point((4, -4), cfg), dest_pt, float(max(0.0, mid_step * cfg.dt_s - 40.0)))
+    lander_fg = build_flight_graph(lander_req, cfg, terms, params).with_ground_pad_rows()
+    lander_col = seed_column(lander_fg, cfg)
+    for shift in range(lander_fg.base_step, lander_fg.latest_departure_step + 1):
+        shifted = replace(lander_col, departure_step=shift)
+        claims = column_claims(shifted, lander_fg, cfg)
+        if any(r.kind == "cell" and r.level == -1 and r.step == mid_step and r.cell_coord == rt_fg.dest_cell for r in claims):
+            assert not dwell_rows.isdisjoint(claims)
+            break
+    else:
+        pytest.fail("expected lander arrival window to hit parked dwell level=-1 rows")
+
+    # Shifted round-trip claims and intent translation parity with A* ItineraryPlanner.
+    shifted_rt = replace(
+        rt_col,
+        departure_step=rt_col.departure_step + 2,
+        return_departure_step=rt_col.return_departure_step + 2,
+    )
+    assert network_module.shifted_claims_are_exact(rt_col, rt_fg, cfg, rt_col.departure_step + 2)
+    assert len(column_claims(shifted_rt, rt_fg, cfg)) == len(rt_col.claims)
+
+    cg_intent = column_to_intent(rt_col, rt_req, cfg)
+    astar_intent = ItineraryPlanner(AStarPlanner()).plan(rt_req, ReservationLedger(cfg), cfg)
+    assert cg_intent.accepted and astar_intent.accepted
+    assert cg_intent.leg_starts and astar_intent.leg_starts
+    low_boxes = [
+        v
+        for v in cg_intent.volumes or ()
+        if isinstance(v.shape, CylinderSpec)
+        and v.shape.z_hi <= cfg.ground_level_m + cfg.ground_box_height_m + 1e-6
+    ]
+    assert len(low_boxes) == 1
+    assert math.isclose(low_boxes[0].t_start, landed_s, abs_tol=1e-9)
+    assert math.isclose(low_boxes[0].t_end, rt_col.return_departure_step * cfg.dt_s, abs_tol=1e-9)
+    assert cg_intent.ground_delay_s == astar_intent.ground_delay_s == 0.0
+
+    # Per-leg ground delay gating on return leg rejects over-delayed returns.
+    bad_ret = replace(
+        rt_col,
+        return_departure_step=rt_col.return_departure_step
+        + int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
+        + 1,
+    )
+    assert column_to_intent(bad_ret, rt_req, cfg).denial_reason == DenialReason.BUDGET_EXCEEDED

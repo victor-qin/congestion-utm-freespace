@@ -1472,3 +1472,190 @@ def test_solve_zeta_adaptive_gain_stop_decay_to_floor_and_dp_ip_gap() -> None:
     )
     assert res_rev.stats["gap_metric"] == "revenue"
     assert res_rev.master.backend.ip_gap == pytest.approx(expected_rev_ip_gap, rel=1e-9)
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_colgen_fixed_claims_walls_respected_and_no_claims_unchanged(monkeypatch, workers: int):
+    """Full fixed-claim rows become DP walls; partially full terminals remain priceable."""
+    from freespace_sim.planner.colgen.master import RestrictedMaster
+    from freespace_sim.planner.colgen.network import RowIndex, RowKey, build_flight_graph
+    from freespace_sim.planner.colgen.pricing import seed_column
+    from freespace_sim.planner.colgen.solver import ColGenSolver
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        max_ground_delay_s=64.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    hub_pt = _point((0, 0), cfg)
+    hub = Terminal("hub", capacity=2, radius=180.0)
+    terms = ((hub_pt, hub),)
+    requests = [
+        FlightRequest(1, hub_pt, _point((4, 0), cfg), 0.0, origin_terminal=hub),
+        FlightRequest(2, hub_pt, _point((4, 1), cfg), 0.0, origin_terminal=hub, return_to_origin=True, turnaround_s=16.0),
+    ]
+    params = ColGenParams(
+        solver="highs",
+        n_pricing_workers=workers,
+        max_air_overrun_hops=2,
+        seed_ladder_steps=4,
+    )
+
+    # Empty fixed claims preserve baseline identically across repeated runs.
+    base_a = ColGenSolver().solve(requests, cfg, terms, params)
+    base_b = ColGenSolver().solve(requests, cfg, terms, params, fixed_claims=())
+    assert dict(base_a.columns) == dict(base_b.columns)
+
+    # Build fixed claims that fill:
+    # 1. Flight 1's nominal interior cruise cell row (cap 1 -> wall),
+    # 2. Only 1 of 2 pads at hub departure step 0 (load 1 < cap 2 -> NOT a wall),
+    # 3. Flight 2's nominal customer-pad ground dwell level=-1 row (cap 1 -> wall).
+    fg1 = build_flight_graph(requests[0], cfg, terms, params).with_ground_pad_rows()
+    fg2 = build_flight_graph(requests[1], cfg, terms, params)
+    seed1 = seed_column(fg1, cfg)
+    seed2 = seed_column(fg2, cfg)
+
+    row_index = RowIndex()
+    row_index.register_terminal(hub)
+    mid_cell_row = next(
+        row for row in seed1.claims if row.kind == "cell" and row.level == 0 and row.cell_coord not in {fg1.dest_cell}
+    )
+    partial_term_row = next(row for row in seed1.claims if row.kind == "term")
+    dwell_wall_row = next(
+        row for row in seed2.claims if row.kind == "cell" and row.level == -1 and row.cell_coord == fg2.dest_cell
+    )
+    fixed_rows = (frozenset({mid_cell_row}), frozenset({partial_term_row}), frozenset({dwell_wall_row}))
+    forbidden_expected = {mid_cell_row, dwell_wall_row}
+
+    entered_pool_claims: list[frozenset[RowKey]] = []
+    real_add_column = RestrictedMaster.add_column
+
+    def recorded_add_column(self, column):
+        entered_pool_claims.append(column.claims)
+        return real_add_column(self, column)
+
+    monkeypatch.setattr(RestrictedMaster, "add_column", recorded_add_column)
+
+    result = ColGenSolver().solve(requests, cfg, terms, params, fixed_claims=fixed_rows)
+    assert set(result.columns) == {1, 2}
+    assert entered_pool_claims, "columns should enter master"
+    assert all(
+        claims.isdisjoint(forbidden_expected) for claims in entered_pool_claims
+    ), "no priced, seeded, or shifted column may claim a full fixed row"
+
+    # Multi-capacity terminal row with load=1 < cap=2 must stay usable (not blocked as a wall).
+    assert any(partial_term_row in col.claims for col in result.columns.values())
+
+    from freespace_sim.planner.colgen.translate import column_to_intent
+
+    intents = [column_to_intent(result.columns[r.flight_id], r, cfg) for r in requests]
+    assert all(i.accepted for i in intents)
+    assert verify.find_interflight_conflict(intents, cfg, terms) is None
+
+
+def test_colgen_round_trip_compiled_matches_python_and_allows_overflight(monkeypatch):
+    """Compiled 2-leg DP matches pure Python reference with duals, and Option B overflights work in colgen & A*."""
+    from freespace_sim.planner.colgen import pricing
+    from freespace_sim.planner.colgen.network import RowKey, build_flight_graph
+    from freespace_sim.planner.colgen.pricing import price_flight, seed_column
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        max_ground_delay_s=80.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    params = ColGenParams(solver="highs", max_air_overrun_hops=2)
+    rt_req = FlightRequest(
+        1, _point((0, 0), cfg), _point((4, 0), cfg), 0.0, return_to_origin=True, turnaround_s=16.0
+    )
+    fg = build_flight_graph(rt_req, cfg, (), params)
+    base_seed = seed_column(fg, cfg)
+    duals: dict[RowKey, float] = {}
+    for row in base_seed.claims:
+        if row.kind == "cell" and row.cell_coord in {(2, 0), (4, 0)} and row.level in (0, -1):
+            duals[row] = 15.0
+    assert base_seed.return_departure_step is not None
+    # Give a small negative credit on another return step to exercise non-zero max_negative_credit too.
+    duals[RowKey.cell((2, 0), 0, base_seed.return_departure_step + 4)] = -0.25
+
+    compiled_rc, compiled_col = price_flight(fg, duals, 0.0, cfg, params)
+    assert compiled_col is not None and compiled_col.is_round_trip
+
+    monkeypatch.setattr(pricing, "_dp_kernel", lambda: None)
+    py_rc, py_col = price_flight(fg, duals, 0.0, cfg, params)
+    assert py_col is not None and py_col.is_round_trip
+    assert compiled_rc == pytest.approx(py_rc, abs=1e-9)
+    assert compiled_col == py_col
+
+    # End-to-end Option B comparison between Colgen and A* FCFS: overflight over parked pad succeeds at zero wait,
+    # while another flight landing on that customer pad separates cleanly.
+    pad = _point((4, 0), cfg)
+    batch_reqs = [
+        FlightRequest(1, _point((0, 0), cfg), pad, 0.0, return_to_origin=True, turnaround_s=32.0),
+        FlightRequest(2, _point((4, -4), cfg), _point((4, 4), cfg), 24.0),
+        FlightRequest(3, _point((8, 0), cfg), pad, 20.0),
+    ]
+    for planner_name in ("colgen", "astar"):
+        run_cfg = replace(cfg, planner=planner_name)
+        kwargs = {"planner_params": params} if planner_name == "colgen" else {}
+        res = run(run_cfg, requests=batch_reqs, progress=False, **kwargs)
+        assert res.verified
+        assert verify.find_interflight_conflict(res.intents, run_cfg) is None
+        by_id = {i.request.flight_id: i for i in res.intents}
+        assert by_id[1].accepted and by_id[2].accepted and by_id[3].accepted
+        assert by_id[2].ground_delay_s == 0.0
+        assert max(by_id[1].ground_delay_s, by_id[3].ground_delay_s) > 0.0
+        if planner_name == "astar":
+            assert by_id[3].ground_delay_s > 0.0
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "scenario_name,overrides",
+    [
+        ("colgen_test", {"demand_overrides": {"return_flights": True, "turnaround_s": 16.0}}),
+        (
+            "density_faa_wing_zipline",
+            {
+                "horizon_s": 900.0,
+                "demand_duration_s": 24.0,
+                "flight_levels_m": (100.0,),
+                "demand_overrides": {"return_flights": True, "turnaround_s": 16.0},
+            },
+        ),
+    ],
+)
+def test_colgen_round_trip_scenarios_plan_verify_and_compare_to_astar(scenario_name: str, overrides: dict):
+    """Round-trip ``colgen_test`` and truncated ``density_faa_wing_zipline`` plan and verify with 0 conflicts."""
+    spec = with_overrides(get_scenario(scenario_name), planner="colgen", **overrides)
+    cfg = spec.config()
+    if scenario_name.startswith("density_"):
+        cfg = replace(cfg, airspace_ceiling_m=max(cfg.airspace_ceiling_m, 125.0))
+    demand = spec.demand_model()
+    requests = demand.generate(cfg, np.random.default_rng(cfg.seed))
+    assert requests and all(r.return_to_origin for r in requests)
+
+    colgen = run(
+        cfg,
+        requests=requests,
+        demand=demand,
+        progress=False,
+        planner_params=ColGenParams(solver="highs", time_limit_s=100.0),
+    )
+    astar = run(replace(cfg, planner="astar"), requests=requests, demand=demand, progress=False)
+
+    assert colgen.verified and astar.verified
+    assert not colgen.denied
+    assert len(colgen.accepted) == len(requests)
+    assert all(intent.leg_starts for intent in colgen.accepted)
+    static_terms = list(demand.terminals(cfg)) if cfg.terminal_airspace_always_active else []
+    assert verify.find_interflight_conflict(colgen.intents, cfg, static_terms) is None
+    cg_cost = sum(intent.cost for intent in colgen.accepted)
+    as_cost = sum(intent.cost for intent in astar.accepted)
+    assert cg_cost > 0.0 and as_cost > 0.0

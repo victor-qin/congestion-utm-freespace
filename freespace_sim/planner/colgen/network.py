@@ -6,13 +6,15 @@ remains usable without importing the column-generation package.
 
 from __future__ import annotations
 
+import math
 import operator
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from ...config import SimConfig
 from ...types import IntentStatus
 from ...conflict import volumes_conflict
-from ...volumes import column_dwell_s
+from ...volumes import column_dwell_s, terminal_radius
 from .. import hexgrid as hg
 from ..turn_rule import path_turns_valid
 from ..route_domain import (
@@ -101,6 +103,127 @@ def _column_endpoint_steps(column, fg, cfg, arrival_step, *, departure_step=None
     return tuple(windows)
 
 
+def _return_sub_column(column: Column) -> Column:
+    """Return a single-leg ``Column`` representing ``column``'s return path and lanes."""
+    from .translate import Column
+
+    assert column.return_departure_step is not None
+    return Column(
+        flight_id=column.flight_id,
+        departure_step=column.return_departure_step,
+        level=column.level,
+        origin_lane_idx=column.return_origin_lane_idx,
+        dest_lane_idx=column.return_dest_lane_idx,
+        cell_path=column.return_cell_path,
+        delay_s=0.0,
+    )
+
+
+def _dwell_claims(
+    fg: FlightGraph,
+    cfg: SimConfig,
+    arrival_step: int,
+    return_departure_step: int,
+    level: int = 0,
+) -> frozenset[RowKey]:
+    """Return customer-pad ``level = -1`` ground-hold rows between outbound release and return takeoff.
+
+    Parameters
+    ------------
+    - fg (FlightGraph): parent flight graph holding the customer destination endpoint.
+    - cfg (SimConfig): geometry and clock configuration.
+    - arrival_step (int): outbound destination arrival step.
+    - return_departure_step (int): return-leg takeoff step.
+    - level (int): cruise flight-level index.
+
+    Return
+    --------
+    - output (frozenset[RowKey]): deduplicated ground-level (``level = -1``) cell rows claimed
+      by the parked aircraft between ``outbound_release_s(arrival_step)`` and
+      ``return_departure_step * cfg.dt_s``.
+    """
+    landed_s = fg.outbound_release_s(arrival_step, level)
+    dep2_t = return_departure_step * cfg.dt_s
+    if dep2_t <= landed_s + 1e-9:
+        return frozenset()
+    steps = endpoint_claim_steps(landed_s, dep2_t, cfg, timing_steps=0)
+    radius = (
+        cfg.effective_hover_radius_m
+        if fg.dest_terminal is None
+        else terminal_radius(fg.dest_terminal, cfg)
+    )
+    cells = endpoint_claim_cells(fg.request.dest, radius, cfg)
+    return frozenset(RowKey.cell(q, r, -1, row_step) for q, r in cells for row_step in steps)
+
+
+def _certificate_key(column: Column, fg: FlightGraph) -> tuple[Any, ...]:
+    """Build the certified-claims LRU key preserving legacy 5-tuples for one-way columns."""
+    del fg
+    path = tuple(tuple(cell) for cell in column.cell_path)
+    if not column.is_round_trip:
+        return (
+            column.flight_id,
+            column.level,
+            column.origin_lane_idx,
+            column.dest_lane_idx,
+            path,
+        )
+    assert column.return_departure_step is not None
+    ret_path = tuple(tuple(cell) for cell in column.return_cell_path)
+    return (
+        column.flight_id,
+        column.level,
+        column.origin_lane_idx,
+        column.dest_lane_idx,
+        path,
+        column.return_origin_lane_idx,
+        column.return_dest_lane_idx,
+        ret_path,
+        column.return_departure_step - column.departure_step,
+    )
+
+
+def _relative_windows(
+    column: Column,
+    fg: FlightGraph,
+    cfg: SimConfig,
+    arrival_step: int,
+    *,
+    departure_step: int | None = None,
+) -> tuple[tuple[int, int] | None, ...]:
+    """Return endpoint (and round-trip dwell) claim step bounds relative to ``departure_step``."""
+    dep = column.departure_step if departure_step is None else departure_step
+    windows = _column_endpoint_steps(column, fg, cfg, arrival_step, departure_step=dep)
+    out_rel: list[tuple[int, int] | None] = [(w.start - dep, w.stop - dep) for w in windows]
+    if not column.is_round_trip:
+        if fg.request.pad_hold_after_s > 0.0 and fg.dest_terminal is None:
+            release_s = fg.outbound_release_s(arrival_step, column.level)
+            hold_steps = endpoint_claim_steps(
+                release_s, release_s + float(fg.request.pad_hold_after_s), cfg, timing_steps=0
+            )
+            out_rel.append((hold_steps.start - dep, hold_steps.stop - dep))
+        return tuple(out_rel)
+    ret_fg = fg.return_graph
+    assert ret_fg is not None and column.return_departure_step is not None
+    ret_dep = column.return_departure_step + (dep - column.departure_step)
+    ret_col = _return_sub_column(column)
+    ret_lane_steps = (
+        0 if ret_col.origin_lane_idx is None else ret_fg.origin_lanes[ret_col.origin_lane_idx].steps
+    )
+    ret_arr = ret_dep + ret_fg.takeoff_steps[column.level] + ret_lane_steps + len(ret_col.cell_path) - 1
+    ret_windows = _column_endpoint_steps(ret_col, ret_fg, cfg, ret_arr, departure_step=ret_dep)
+    landed_s = fg.outbound_release_s(arrival_step, column.level)
+    dep2_t = ret_dep * cfg.dt_s
+    dwell = (
+        endpoint_claim_steps(landed_s, dep2_t, cfg, timing_steps=0)
+        if dep2_t > landed_s + 1e-9
+        else None
+    )
+    out_rel.append(None if dwell is None else (dwell.start - dep, dwell.stop - dep))
+    out_rel.extend((w.start - dep, w.stop - dep) for w in ret_windows)
+    return tuple(out_rel)
+
+
 def shifted_claims_are_exact(column: Column, fg: FlightGraph, cfg: SimConfig, departure: int) -> bool:
     """Whether an already-certified row union translates at this endpoint clock.
 
@@ -111,36 +234,53 @@ def shifted_claims_are_exact(column: Column, fg: FlightGraph, cfg: SimConfig, de
     arrival = departure + fg.takeoff_steps[column.level] + lane_steps + len(column.cell_path) - 1
     if not fg.base_step <= departure <= fg.latest_departure_step or arrival > fg.max_step:
         return False
-    windows = _column_endpoint_steps(column, fg, cfg, arrival, departure_step=departure)
+    delta = departure - column.departure_step
+    if not column.is_round_trip and fg.request.parked_since_s is not None and delta != 0:
+        return False
     old_arrival = column.departure_step + fg.takeoff_steps[column.level] + lane_steps + len(column.cell_path) - 1
-    old_windows = _column_endpoint_steps(column, fg, cfg, old_arrival)
-    return tuple((w.start - departure, w.stop - departure) for w in windows) == tuple(
-        (w.start - column.departure_step, w.stop - column.departure_step) for w in old_windows)
+    if column.is_round_trip:
+        ret_fg = fg.return_graph
+        if ret_fg is None or column.return_departure_step is None:
+            return False
+        new_ret_dep = column.return_departure_step + delta
+        ret_base = fg.return_base_step(arrival, column.level)
+        max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
+        old_ret_base = fg.return_base_step(old_arrival, column.level)
+        if (
+            not ret_base <= new_ret_dep <= ret_base + max_ground_steps
+            or (ret_base - old_ret_base) != delta
+        ):
+            return False
+        ret_lane_steps = (
+            0
+            if column.return_origin_lane_idx is None
+            else ret_fg.origin_lanes[column.return_origin_lane_idx].steps
+        )
+        ret_arr = (
+            new_ret_dep
+            + ret_fg.takeoff_steps[column.level]
+            + ret_lane_steps
+            + len(column.return_cell_path)
+            - 1
+        )
+        if not ret_fg.base_step <= new_ret_dep <= ret_fg.latest_departure_step or ret_arr > ret_fg.max_step:
+            return False
+    return _relative_windows(column, fg, cfg, arrival, departure_step=departure) == _relative_windows(
+        column, fg, cfg, old_arrival
+    )
 
 
-def _collect_column_claims(
+def _collect_single_leg_claims(
     column: Column,
     fg: FlightGraph,
     cfg: SimConfig,
     offsets: tuple[int, int],
     corridor_start_step: int,
     windows: tuple[range, ...],
-) -> frozenset[RowKey]:
-    """Construct the complete signed-price-independent claim union without certifying it.
-
-    Parameters
-    ------------
-    - column (Column): route whose cell visits and endpoint dwell rows are collected.
-    - fg (FlightGraph): endpoint geometry and terminals.
-    - cfg (SimConfig): resource windows and flight levels.
-    - offsets (tuple[int, int]): exact derived cell window offsets.
-    - corridor_start_step (int): first enroute visit on the original lattice clock.
-    - windows (tuple[range, ...]): exact origin and destination occupancy windows.
-
-    Return
-    --------
-    - output (frozenset[RowKey]): deduplicated union; no validation cache is read or written.
-    """
+    *,
+    include_leg_holds: bool = True,
+) -> set[RowKey]:
+    """Collect cell-visit and endpoint claims for one leg without side effects."""
     claims: set[RowKey] = set()
     for visit_step, (q, r) in enumerate(column.cell_path, start=corridor_start_step):
         claims.update(
@@ -169,8 +309,121 @@ def _collect_column_claims(
             for level in range(len(fg.levels))
             for row_step in endpoint_steps
         )
+        if fg.ground_pad_rows:
+            claims.update(
+                RowKey.cell(q, r, -1, row_step)
+                for q, r in endpoint_cells
+                for row_step in endpoint_steps
+            )
 
+    if include_leg_holds:
+        if fg.origin_terminal is None and fg.request.parked_since_s is not None:
+            dep_t = column.departure_step * cfg.dt_s
+            parked_s = float(fg.request.parked_since_s)
+            if dep_t > parked_s + 1e-9:
+                cells = endpoint_claim_cells(fg.request.origin, cfg.effective_hover_radius_m, cfg)
+                steps = endpoint_claim_steps(parked_s, dep_t, cfg, timing_steps=0)
+                claims.update(
+                    RowKey.cell(q, r, -1, row_step)
+                    for q, r in cells
+                    for row_step in steps
+                )
+        if fg.dest_terminal is None and fg.request.pad_hold_after_s > 0.0:
+            arrival_step = corridor_start_step + len(column.cell_path) - 1
+            release_s = fg.outbound_release_s(arrival_step, column.level)
+            cells = endpoint_claim_cells(fg.request.dest, cfg.effective_hover_radius_m, cfg)
+            steps = endpoint_claim_steps(
+                release_s, release_s + float(fg.request.pad_hold_after_s), cfg, timing_steps=0
+            )
+            claims.update(
+                RowKey.cell(q, r, -1, row_step)
+                for q, r in cells
+                for row_step in steps
+            )
+    return claims
+
+
+def _collect_column_claims(
+    column: Column,
+    fg: FlightGraph,
+    cfg: SimConfig,
+    offsets: tuple[int, int],
+    corridor_start_step: int,
+    windows: tuple[range, ...],
+) -> frozenset[RowKey]:
+    """Construct the complete signed-price-independent claim union without certifying it.
+
+    Parameters
+    ------------
+    - column (Column): route whose cell visits and endpoint dwell rows are collected.
+    - fg (FlightGraph): endpoint geometry and terminals.
+    - cfg (SimConfig): resource windows and flight levels.
+    - offsets (tuple[int, int]): exact derived cell window offsets.
+    - corridor_start_step (int): first enroute visit on the original lattice clock.
+    - windows (tuple[range, ...]): exact origin and destination occupancy windows.
+
+    Return
+    --------
+    - output (frozenset[RowKey]): deduplicated union; no validation cache is read or written.
+    """
+    claims = _collect_single_leg_claims(
+        column,
+        fg,
+        cfg,
+        offsets,
+        corridor_start_step,
+        windows,
+        include_leg_holds=not column.is_round_trip,
+    )
+    if column.is_round_trip:
+        ret_fg = fg.return_graph
+        assert ret_fg is not None and column.return_departure_step is not None
+        ret_col = _return_sub_column(column)
+        ret_lane_steps = (
+            0
+            if ret_col.origin_lane_idx is None
+            else ret_fg.origin_lanes[ret_col.origin_lane_idx].steps
+        )
+        ret_start = ret_col.departure_step + ret_fg.takeoff_steps[column.level] + ret_lane_steps
+        ret_arr = ret_start + len(ret_col.cell_path) - 1
+        ret_windows = _column_endpoint_steps(ret_col, ret_fg, cfg, ret_arr)
+        claims.update(
+            _collect_single_leg_claims(
+                ret_col,
+                ret_fg,
+                cfg,
+                offsets,
+                ret_start,
+                ret_windows,
+                include_leg_holds=False,
+            )
+        )
+        out_arr = corridor_start_step + len(column.cell_path) - 1
+        claims.update(_dwell_claims(fg, cfg, out_arr, column.return_departure_step, column.level))
     return frozenset(claims)
+
+
+def _single_leg_intent_cfg(fg: FlightGraph, cfg: SimConfig) -> SimConfig:
+    """Widen single-leg ``max_ground_delay_s`` when validating a delayed-departure return graph.
+
+    Parameters
+    ------------
+    - fg (FlightGraph): flight graph whose ``base_step`` and ``latest_departure_step`` set the
+      legal single-leg departure window.
+    - cfg (SimConfig): simulation config supplying nominal ``dt_s`` and ``max_ground_delay_s``.
+
+    Return
+    --------
+    - output (SimConfig): ``cfg`` unchanged unless ``fg.latest_departure_step`` exceeds
+      ``fg.base_step + max_ground_steps``, in which case a copy widened to ``fg.latest_departure_step``.
+    """
+    max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
+    if fg.latest_departure_step > fg.base_step + max_ground_steps:
+        return replace(
+            cfg,
+            max_ground_delay_s=(fg.latest_departure_step - fg.base_step) * cfg.dt_s,
+        )
+    return cfg
 
 
 def column_claims(
@@ -225,6 +478,11 @@ def column_claims(
             f"column flight_id {column.flight_id} does not match graph flight "
             f"{fg.request.flight_id}"
         )
+    if bool(column.is_round_trip) != (fg.return_graph is not None):
+        raise ValueError(
+            f"column round-trip mode ({column.is_round_trip}) does not match flight graph "
+            f"({fg.return_graph is not None})"
+        )
     if not 0 <= column.level < len(fg.levels):
         raise ValueError(
             f"column level {column.level} is outside graph levels [0, {len(fg.levels)})"
@@ -252,13 +510,7 @@ def column_claims(
                 )
 
     path = tuple(tuple(cell) for cell in column.cell_path)
-    certificate_key = (
-        column.flight_id,
-        column.level,
-        column.origin_lane_idx,
-        column.dest_lane_idx,
-        path,
-    )
+    certificate_key = _certificate_key(column, fg)
     with fg._search_cache.lock:
         certificate = fg._search_cache.certified_claims.get(certificate_key)
         if certificate is not None:
@@ -273,68 +525,116 @@ def column_claims(
         delta = column.departure_step - old_departure
         if delta == 0:
             return cached_claims
-        windows = _column_endpoint_steps(column, fg, cfg, arrival)
-        relative_windows = tuple((w.start - column.departure_step, w.stop - column.departure_step)
-                                 for w in windows)
-        # Endpoint rounding depends on absolute floating-point timestamps. Only translate
-        # the full union when its windows translate exactly; otherwise rebuild rows below.
-        if relative_windows == old_windows:
-            return frozenset(
-                RowKey.cell(*row.cell_coord, row.level, row.step + delta)
-                if row.kind == "cell" else RowKey.term(row.terminal_id, row.step + delta)
-                for row in cached_claims
+        if column.is_round_trip:
+            assert fg.return_graph is not None and column.return_departure_step is not None
+            ret_base = fg.return_base_step(arrival, column.level)
+            max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
+            if not ret_base <= column.return_departure_step <= ret_base + max_ground_steps:
+                raise ValueError(
+                    f"return departure step {column.return_departure_step} is outside "
+                    f"[{ret_base}, {ret_base + max_ground_steps}]"
+                )
+            ret_fg = fg.return_graph
+            ret_lane_steps = (
+                0
+                if column.return_origin_lane_idx is None
+                else ret_fg.origin_lanes[column.return_origin_lane_idx].steps
             )
-    if len(path) < 2:
-        raise ValueError("a column path must contain at least two cells and one lateral hop")
-    if certificate is None and any(cell not in fg.corridor_cells for cell in path):
-        invalid = next(cell for cell in path if cell not in fg.corridor_cells)
-        raise ValueError(f"column cell {invalid} is outside the flight graph corridor")
-    for a, b in (() if certificate is not None else zip(path, path[1:])):
-        if hg.hex_distance(a, b) != 1:
-            raise ValueError(f"column contains a non-neighbour lateral hop {a} -> {b}")
-        if (a, b) in fg.forbidden_hops:
-            raise ValueError(f"column hop {a} -> {b} overlaps permanent static terminal airspace")
-    # Certificates are per graph, and the rule is part of graph identity, so a cached
-    # path already passed this check on first certification.
-    if certificate is None and fg.turn_below_90 and not path_turns_valid(path):
-        raise ValueError("column turns by 90 degrees or more at an interior cruise cell")
+            ret_arr = (
+                column.return_departure_step
+                + ret_fg.takeoff_steps[column.level]
+                + ret_lane_steps
+                + len(column.return_cell_path)
+                - 1
+            )
+            if (
+                not ret_fg.base_step <= column.return_departure_step <= ret_fg.latest_departure_step
+                or ret_arr > ret_fg.max_step
+            ):
+                raise ValueError(
+                    f"return column arrives at step {ret_arr}, beyond graph maximum {ret_fg.max_step}"
+                )
+        if column.is_round_trip or fg.request.parked_since_s is None:
+            relative_windows = _relative_windows(column, fg, cfg, arrival)
+            # Endpoint rounding depends on absolute floating-point timestamps. Only translate
+            # the full union when its windows translate exactly; otherwise rebuild rows below.
+            if relative_windows == old_windows:
+                return frozenset(
+                    RowKey.cell(*row.cell_coord, row.level, row.step + delta)
+                    if row.kind == "cell" else RowKey.term(row.terminal_id, row.step + delta)
+                    for row in cached_claims
+                )
 
-    origin_lane_steps = 0
-    if fg.origin_terminal is not None:
-        origin_lane = _selected_lane(fg.origin_lanes, column.origin_lane_idx, "origin")
-        if path[0] != origin_lane.cell:
-            raise ValueError(
-                f"column origin cell {path[0]} does not match selected lane {origin_lane.cell}"
-            )
-        origin_lane_steps = origin_lane.steps
-    else:
-        if column.origin_lane_idx is not None:
-            raise ValueError("origin_lane_idx must be None for a customer origin")
-        if path[0] != fg.origin_cell:
-            raise ValueError(
-                f"column origin cell {path[0]} does not match request cell {fg.origin_cell}"
-            )
+    def _validate_leg(leg_col: Column, leg_fg: FlightGraph, label: str) -> tuple[int, int]:
+        leg_path = tuple(tuple(cell) for cell in leg_col.cell_path)
+        if len(leg_path) < 2:
+            raise ValueError(f"a {label} path must contain at least two cells and one lateral hop")
+        if certificate is None and any(cell not in leg_fg.corridor_cells for cell in leg_path):
+            invalid = next(cell for cell in leg_path if cell not in leg_fg.corridor_cells)
+            raise ValueError(f"{label} cell {invalid} is outside the flight graph corridor")
+        for a, b in (() if certificate is not None else zip(leg_path, leg_path[1:])):
+            if hg.hex_distance(a, b) != 1:
+                raise ValueError(f"{label} contains a non-neighbour lateral hop {a} -> {b}")
+            if (a, b) in leg_fg.forbidden_hops:
+                raise ValueError(f"{label} hop {a} -> {b} overlaps permanent static terminal airspace")
+        if certificate is None and leg_fg.turn_below_90 and not path_turns_valid(leg_path):
+            raise ValueError(f"{label} turns by 90 degrees or more at an interior cruise cell")
 
-    if fg.dest_terminal is not None:
-        dest_lane = _selected_lane(fg.dest_lanes, column.dest_lane_idx, "dest")
-        if path[-1] != dest_lane.cell:
-            raise ValueError(
-                f"column destination cell {path[-1]} does not match selected lane {dest_lane.cell}"
-            )
-    else:
-        if column.dest_lane_idx is not None:
-            raise ValueError("dest_lane_idx must be None for a customer destination")
-        if path[-1] != fg.dest_cell:
-            raise ValueError(
-                f"column destination cell {path[-1]} does not match request cell {fg.dest_cell}"
-            )
+        origin_lane_steps = 0
+        if leg_fg.origin_terminal is not None:
+            origin_lane = _selected_lane(leg_fg.origin_lanes, leg_col.origin_lane_idx, "origin")
+            if leg_path[0] != origin_lane.cell:
+                raise ValueError(
+                    f"{label} origin cell {leg_path[0]} does not match selected lane {origin_lane.cell}"
+                )
+            origin_lane_steps = origin_lane.steps
+        else:
+            if leg_col.origin_lane_idx is not None:
+                raise ValueError("origin_lane_idx must be None for a customer origin")
+            if leg_path[0] != leg_fg.origin_cell:
+                raise ValueError(
+                    f"{label} origin cell {leg_path[0]} does not match request cell {leg_fg.origin_cell}"
+                )
 
-    corridor_start_step = column.departure_step + fg.takeoff_steps[column.level] + origin_lane_steps
-    arrival_step = corridor_start_step + len(path) - 1
-    if arrival_step > fg.max_step:
-        raise ValueError(
-            f"column arrives at step {arrival_step}, beyond graph maximum {fg.max_step}"
-        )
+        if leg_fg.dest_terminal is not None:
+            dest_lane = _selected_lane(leg_fg.dest_lanes, leg_col.dest_lane_idx, "dest")
+            if leg_path[-1] != dest_lane.cell:
+                raise ValueError(
+                    f"{label} destination cell {leg_path[-1]} does not match selected lane {dest_lane.cell}"
+                )
+        else:
+            if leg_col.dest_lane_idx is not None:
+                raise ValueError("dest_lane_idx must be None for a customer destination")
+            if leg_path[-1] != leg_fg.dest_cell:
+                raise ValueError(
+                    f"{label} destination cell {leg_path[-1]} does not match request cell {leg_fg.dest_cell}"
+                )
+
+        start = leg_col.departure_step + leg_fg.takeoff_steps[leg_col.level] + origin_lane_steps
+        arr = start + len(leg_path) - 1
+        if arr > leg_fg.max_step:
+            raise ValueError(
+                f"{label} arrives at step {arr}, beyond graph maximum {leg_fg.max_step}"
+            )
+        return start, arr
+
+    corridor_start_step, arrival_step = _validate_leg(column, fg, "column")
+    if column.is_round_trip:
+        assert fg.return_graph is not None and column.return_departure_step is not None
+        ret_fg = fg.return_graph
+        ret_base = fg.return_base_step(arrival_step, column.level)
+        max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
+        if not ret_base <= column.return_departure_step <= ret_base + max_ground_steps:
+            raise ValueError(
+                f"return departure step {column.return_departure_step} is outside "
+                f"[{ret_base}, {ret_base + max_ground_steps}]"
+            )
+        if not ret_fg.base_step <= column.return_departure_step <= ret_fg.latest_departure_step:
+            raise ValueError(
+                f"return departure step {column.return_departure_step} is outside legal range "
+                f"[{ret_fg.base_step}, {ret_fg.latest_departure_step}]"
+            )
+        _validate_leg(_return_sub_column(column), ret_fg, "return column")
 
     # The graph's additive hop slack is an enumeration bound, not permission
     # to violate the simulation's independent budgets.  Translation is the
@@ -342,7 +642,8 @@ def column_claims(
     # an ulp-level difference from making a claimed column fail at filing.
     from .translate import column_to_intent
 
-    intent = (_intent if _intent is not None else column_to_intent(column, fg.request, cfg)) if certificate is None else None
+    intent_cfg = cfg if column.is_round_trip else _single_leg_intent_cfg(fg, cfg)
+    intent = (_intent if _intent is not None else column_to_intent(column, fg.request, intent_cfg)) if certificate is None else None
     if intent is not None and intent.status is not IntentStatus.ACCEPTED:
         raise ValueError(
             f"column violates max_detour_factor or another translation budget "
@@ -372,7 +673,7 @@ def column_claims(
     )
     _store_claim_certificate(
         fg, certificate_key, column.departure_step, result,
-        tuple((w.start - column.departure_step, w.stop - column.departure_step) for w in windows),
+        _relative_windows(column, fg, cfg, arrival_step),
     )
     return result
 
@@ -414,8 +715,7 @@ def record_claim_certificate(
     --------
     - output (None): updates ``fg._search_cache.certified_claims``.
     """
-    path = tuple(tuple(cell) for cell in column.cell_path)
-    key = (column.flight_id, column.level, column.origin_lane_idx, column.dest_lane_idx, path)
+    key = _certificate_key(column, fg)
     cache = fg._search_cache
     with cache.lock:
         certificate = cache.certified_claims.get(key)
@@ -425,11 +725,8 @@ def record_claim_certificate(
         return
     lane_steps = (0 if column.origin_lane_idx is None else
                   fg.origin_lanes[column.origin_lane_idx].steps)
-    arrival = column.departure_step + fg.takeoff_steps[column.level] + lane_steps + len(path) - 1
-    windows = tuple(
-        (w.start - column.departure_step, w.stop - column.departure_step)
-        for w in _column_endpoint_steps(column, fg, cfg, arrival)
-    )
+    arrival = column.departure_step + fg.takeoff_steps[column.level] + lane_steps + len(column.cell_path) - 1
+    windows = _relative_windows(column, fg, cfg, arrival)
     if certificate is not None and certificate[2] == windows:
         return
     _store_claim_certificate(fg, key, column.departure_step, claims, windows)

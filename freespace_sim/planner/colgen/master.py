@@ -335,8 +335,17 @@ class HighsBackend:
         unknown = [row for row in column_rows if row not in self._row_rhs]
         if unknown:
             raise KeyError(f"column references unmaterialized rows: {unknown[:3]!r}")
+        self._add_column_trusted(value, flight_id, column_rows)
+
+    def _add_column_trusted(
+        self,
+        objective: float,
+        flight_id: int,
+        column_rows: Sequence[RowKey],
+    ) -> None:
+        """Register one pre-validated column claiming materialized ``column_rows``."""
         index = len(self._objectives)
-        self._objectives.append(value)
+        self._objectives.append(float(objective))
         self._column_flights.append(flight_id)
         for row in column_rows:
             self._row_columns[row].add(index)
@@ -616,12 +625,22 @@ class GurobiBackend:
             raise ValueError("column objective must be finite")
         if len(column_rows) != len(set(column_rows)):
             raise AssertionError("capacity-row coefficients must be in {0, 1}")
-        try:
-            constraints = [self._flight_rows[flight_id]] + [
-                self._capacity_rows[row] for row in column_rows
-            ]
-        except KeyError as exc:
-            raise KeyError(f"column references unmaterialized row {exc.args[0]!r}") from exc
+        for row in column_rows:
+            if row not in self._capacity_rows:
+                raise KeyError(f"column references unmaterialized row {row!r}")
+        self._add_column_trusted(value, flight_id, column_rows)
+
+    def _add_column_trusted(
+        self,
+        objective: float,
+        flight_id: int,
+        column_rows: Sequence[RowKey],
+    ) -> None:
+        """Add one pre-validated trajectory variable claiming materialized ``column_rows``."""
+        value = float(objective)
+        constraints = [self._flight_rows[flight_id]] + [
+            self._capacity_rows[row] for row in column_rows
+        ]
         coefficients = [1.0] * len(constraints)
         gp_column = self._gp.Column(coefficients, constraints)
         variable = self._model.addVar(
@@ -1015,8 +1034,27 @@ def create_backend(
         return HighsBackend(normalized_flight_ids, **kwargs)
 
 
+_INT_REPR: dict[int, str] = {i: repr(i) for i in range(-2048, 16384)}
+
+
 def _row_sort_key(row: RowKey) -> tuple[str, ...]:
     """A deterministic sort key for a capacity row (the repr of each of its parts)."""
+    n = len(row)
+    if n == 5 and row[0] == "cell":
+        q, r, lvl, step = row[1], row[2], row[3], row[4]
+        if type(q) is int and type(r) is int and type(lvl) is int and type(step) is int:
+            ir = _INT_REPR
+            return (
+                "'cell'",
+                ir.get(q) or repr(q),
+                ir.get(r) or repr(r),
+                ir.get(lvl) or repr(lvl),
+                ir.get(step) or repr(step),
+            )
+    elif n == 3 and row[0] == "term":
+        tid, step = row[1], row[2]
+        if type(step) is int:
+            return ("'term'", repr(tid), _INT_REPR.get(step) or repr(step))
     return tuple(repr(part) for part in row)
 
 
@@ -1221,6 +1259,9 @@ def warm_master_kernels() -> None:
         _EMPTY_I32, u8_1, i64_1, np.array([0.5], dtype=np.float64), idx1, idx1, f1,
         off, idx1, _EMPTY_I32, np.array([0.25], dtype=np.float64), _EMPTY_I32, sel1, acc1,
     )
+    from .bc_rounding import warm_bc_rounding_kernels
+
+    warm_bc_rounding_kernels()
 
 
 class RestrictedMaster:
@@ -1290,6 +1331,7 @@ class RestrictedMaster:
         self._columns_by_flight: dict[int, list[int]] = {}
         self._objectives: list[float] = []
         self._materialized: dict[RowKey, float] = {}
+        self._materialized_sort_keys: dict[RowKey, tuple[str, ...]] = {}
         # Transpose of the pool's claim sets: row -> dense indices of every column claiming
         # it, ascending. `materialize_rows` reads one row of this to hand the backend a
         # constraint, replacing an O(pool) rescan of `_columns` per materialization.
@@ -1384,23 +1426,8 @@ class RestrictedMaster:
 
         return dict(self.last_flight_duals)
 
-    def add_column(self, column: Column) -> int:
-        """Add a trajectory variable, returning its stable dense column index.
-
-        Idempotent: a column already in the pool returns its existing index without a second
-        backend variable. Maintains the row->columns transpose and the bindability trackers.
-
-        Parameters
-        ------------
-        - column (Column): the trajectory to add; its ``delay_s`` must be finite and
-          non-negative, and its claims are canonicalized to ``RowKey`` coefficient-1 entries.
-
-        Return
-        --------
-        - output (int): the column's stable dense index (its existing index if already
-          present).
-        """
-
+    def _insert_column(self, column: Column, *, pad_warm_start: bool) -> tuple[int, bool]:
+        """Validate, register, and index one column; returns ``(index, inserted)``."""
         if column.flight_id not in self.flight_ids:
             raise KeyError(f"column belongs to unknown flight {column.flight_id}")
         claims = column.claims
@@ -1449,18 +1476,30 @@ class RestrictedMaster:
             column = replace(column, delay_s=delay_s, claims=normalized_claims)
         existing = self._column_indices.get(column)
         if existing is not None:
-            return existing
+            return existing, False
         objective = float(self.params.M - delay_s)
         if not math.isfinite(objective):
             raise ValueError("column objective must be finite")
         materialized = self._materialized
-        materialized_claims = (
-            tuple(sorted((row for row in normalized_claims if row in materialized), key=_row_sort_key))
-            if materialized
-            else ()
-        )
+        mat_keys = self._materialized_sort_keys
+        if materialized:
+            if len(mat_keys) == len(materialized):
+                mat_list = [row for row in normalized_claims if row in mat_keys]
+                if len(mat_list) > 1:
+                    mat_list.sort(key=mat_keys.__getitem__)
+                materialized_claims = tuple(mat_list)
+            else:
+                materialized_claims = tuple(
+                    sorted((row for row in normalized_claims if row in materialized), key=_row_sort_key)
+                )
+        else:
+            materialized_claims = ()
         index = len(self._columns)
-        self._backend.add_column(objective, column.flight_id, materialized_claims)
+        trusted_add = getattr(self._backend, "_add_column_trusted", None)
+        if trusted_add is not None:
+            trusted_add(objective, column.flight_id, materialized_claims)
+        else:
+            self._backend.add_column(objective, column.flight_id, materialized_claims)
         self._columns.append(column)
         self._claim_capacities.update(capacities)
         if self.fixed_loads != self._bindability_fixed_loads:
@@ -1542,9 +1581,56 @@ class RestrictedMaster:
         self._columns_by_flight.setdefault(column.flight_id, []).append(index)
         self._objectives.append(objective)
         # Existing warm starts stay meaningful when pricing appends a column.
-        if self._warm_start is not None:
+        if pad_warm_start and self._warm_start is not None:
             self._warm_start = np.pad(self._warm_start, (0, 1))
+        return index, True
+
+    def add_column(self, column: Column) -> int:
+        """Add a trajectory variable, returning its stable dense column index.
+
+        Idempotent: a column already in the pool returns its existing index without a second
+        backend variable. Maintains the row->columns transpose and the bindability trackers.
+
+        Parameters
+        ------------
+        - column (Column): the trajectory to add; its ``delay_s`` must be finite and
+          non-negative, and its claims are canonicalized to ``RowKey`` coefficient-1 entries.
+
+        Return
+        --------
+        - output (int): the column's stable dense index (its existing index if already
+          present).
+        """
+        index, _ = self._insert_column(column, pad_warm_start=True)
         return index
+
+    def add_columns(self, columns: Iterable[Column]) -> list[int]:
+        """Add a batch of trajectory variables, returning their stable dense indices.
+
+        Produces identical pool, backend, bindability, and warm-start state to calling
+        :meth:`add_column` sequentially while avoiding repeated per-column warm-start array
+        copies.
+
+        Parameters
+        ------------
+        - columns (Iterable[Column]): trajectory columns to register in order.
+
+        Return
+        --------
+        - output (list[int]): stable dense column indices aligned with ``columns``.
+        """
+        indices: list[int] = []
+        added = 0
+        try:
+            for column in columns:
+                index, inserted = self._insert_column(column, pad_warm_start=False)
+                indices.append(index)
+                if inserted:
+                    added += 1
+        finally:
+            if added > 0 and self._warm_start is not None:
+                self._warm_start = np.pad(self._warm_start, (0, added))
+        return indices
 
     @property
     def bindable_rows(self) -> frozenset[RowKey]:
@@ -1607,7 +1693,8 @@ class RestrictedMaster:
             if row not in self._materialized:
                 normalized.add(row)
         added = 0
-        for row in sorted(normalized, key=_row_sort_key):
+        keyed = sorted(((_row_sort_key(row), row) for row in normalized), key=lambda pair: pair[0])
+        for sort_key, row in keyed:
             cap = self.row_index.cap(row)
             rhs = float(cap - self.fixed_loads.get(row, 0))
             if rhs < 0.0:
@@ -1626,6 +1713,7 @@ class RestrictedMaster:
             self._backend.add_row(row, rhs, indices)
             self.row_index.intern(row)
             self._materialized[row] = rhs
+            self._materialized_sort_keys[row] = sort_key
             added += 1
         return added
 

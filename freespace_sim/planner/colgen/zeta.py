@@ -489,7 +489,7 @@ def price_zeta(
     extra_columns = tuple(col for col in (_column(r) for r in result.extra_routes) if col is not None)
     shifted_columns: tuple[Column, ...] = ()
     if _include_shifts and params.zeta_detour_ladder_steps > 0 and column is not None:
-        seen_shifted: set[Column] = {column, *extra_columns}
+        seen_shifted: set[Column] = {column, *extra_columns, *known_columns}
         built_shifts: list[Column] = []
         for anchor in (column, *extra_columns):
             anchor_rc = model.reduced_cost(

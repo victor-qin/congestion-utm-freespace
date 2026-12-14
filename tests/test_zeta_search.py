@@ -5693,6 +5693,17 @@ def test_detour_micro_ladder_shift_parity_and_filtering() -> None:
     for col in priced.shifted_columns:
         assert abs(col.departure_step - priced.column.departure_step) <= 2
 
+    # Already-known shifted detour rungs are omitted cleanly by price_zeta.
+    known_rung = priced.shifted_columns[0]
+    priced_skip = price_zeta(
+        graph,
+        {mid_straight: 120.0},
+        params.M - straight.delay_s - 50.0,
+        replace(params, zeta_detour_ladder_steps=2, zeta_pricing_gain_stop=0.0),
+        known_columns=(straight, known_rung),
+    )
+    assert known_rung not in priced_skip.shifted_columns
+
     # Non-dyadic dt_s cleanly falls back to graph.canonical_column and still matches exact claims.
     cfg_nd = _cfg(dt_s=0.7, max_ground_delay_s=7.0, max_detour_factor=2.5, corridor_width_m=10.0, hover_radius_m=5.0)
     fg_nd, params_nd = _graph(cfg_nd, dest=(4, 0), overrun=1)

@@ -198,14 +198,14 @@ def _collect_priced_proposals(
       extra distinct routes, and count of accepted time-shifted micro-ladder columns.
     """
     proposals: list[Column] = []
-    proposal_seen: set[Column] = set(seen)
+    batch_seen: set[Column] = set()
     extra_added = 0
     ladder_added = 0
 
     def _add_if_new(col: Column) -> bool:
-        if col in proposal_seen:
+        if col in seen or col in batch_seen:
             return False
-        proposal_seen.add(col)
+        batch_seen.add(col)
         proposals.append(col)
         return True
 
@@ -469,13 +469,15 @@ def _solve_zeta(
             if fid in ingested_seed_fids:
                 return
             ingested_seed_fids.add(fid)
+            new_cols: list[Column] = []
             for column in seed_result.columns:
-                if column in seen:
-                    continue
-                master.add_column(column)
-                seen.add(column)
-                pool_by_flight[fid].append(column)
-                seed_count += 1
+                if column not in seen:
+                    seen.add(column)
+                    new_cols.append(column)
+            if new_cols:
+                master.add_columns(new_cols)
+                pool_by_flight[fid].extend(new_cols)
+                seed_count += len(new_cols)
             if seed_result.provided_primary is not None:
                 provided_primary[fid] = seed_result.provided_primary
 
@@ -682,10 +684,11 @@ def _solve_zeta(
                 global_upper = min(global_upper, max(lp_objective, raw_upper_bound))
                 pricing_bound_certified = True
             insert_started = time.monotonic()
-            for column in proposals:
-                master.add_column(column)
-                seen.add(column)
-                pool_by_flight[column.flight_id].append(column)
+            if proposals:
+                master.add_columns(proposals)
+                seen.update(proposals)
+                for column in proposals:
+                    pool_by_flight[column.flight_id].append(column)
             insertion_s += time.monotonic() - insert_started
             lp_current = not proposals
             if proposals:
@@ -813,6 +816,8 @@ def _solve_zeta(
     bc_heuristic_served: int | None = None
     bc_heuristic_swaps_1f: int | None = None
     bc_heuristic_swaps_2f: int | None = None
+    bc_heuristic_unserved_repaired: int | None = None
+    bc_heuristic_submip_repaired: int | None = None
     bc_heuristic_wall_s: float | None = None
     if params.zeta_rounding_mode == "bc" and x_final is not None:
         bc_budget_s = (deadline - 0.5 * reserve) - time.monotonic()
@@ -827,6 +832,8 @@ def _solve_zeta(
             bc_heuristic_served = bc_stats.get("served")
             bc_heuristic_swaps_1f = bc_stats.get("swaps_1f")
             bc_heuristic_swaps_2f = bc_stats.get("swaps_2f")
+            bc_heuristic_unserved_repaired = bc_stats.get("unserved_repaired")
+            bc_heuristic_submip_repaired = bc_stats.get("submip_repaired")
             bc_heuristic_wall_s = bc_stats.get("wall_s")
             incumbent = _keep_incumbent(master, incumbent, bc_selection)
     pre_ip_incumbent_cost = len(flight_ids) * params.M - master.objective_of(incumbent)
@@ -951,6 +958,8 @@ def _solve_zeta(
         "bc_heuristic_served": bc_heuristic_served,
         "bc_heuristic_swaps_1f": bc_heuristic_swaps_1f,
         "bc_heuristic_swaps_2f": bc_heuristic_swaps_2f,
+        "bc_heuristic_unserved_repaired": bc_heuristic_unserved_repaired,
+        "bc_heuristic_submip_repaired": bc_heuristic_submip_repaired,
         "bc_heuristic_wall_s": bc_heuristic_wall_s,
         "pre_ip_incumbent_cost": pre_ip_incumbent_cost,
         "gain_bound_searches": sum(row["gain_bound_searches"] for row in history),

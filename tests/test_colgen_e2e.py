@@ -1117,6 +1117,84 @@ def test_bc_round_heuristic_2flight_swap_and_solve_zeta_stats() -> None:
     assert master.last_bc_round_stats["served"] == 2
     assert master.last_bc_round_stats["best_cost"] == pytest.approx(4.0)
 
+    # Multi-blocker + 1-hop ejection chain: Flight 3 is blocked separately by Flight 1 and
+    # Flight 2 (common = empty so 1-blocker swap fails), and Flight 1's alternate claims r3
+    # currently held by Flight 4. BC repairs all 4 flights while legacy greedy leaves 1 unserved.
+    m_chain = RestrictedMaster((1, 2, 3, 4), RowIndex(), ColGenParams(solver="highs", M=1000.0, n_heuristic_tries=4))
+    r1 = RowKey.cell(0, 1, 0, 1)
+    r2 = RowKey.cell(0, 2, 0, 1)
+    r3 = RowKey.cell(0, 3, 0, 1)
+    r_free = RowKey.cell(0, 9, 0, 5)
+    c1_blk = Column(1, 0, 0, None, None, ((0, 0), (1, 0)), 1.0, frozenset({r1}))
+    c1_hop = Column(1, 1, 0, None, None, ((0, 0), (3, 0)), 5.0, frozenset({r3}))
+    c2_blk = Column(2, 0, 0, None, None, ((1, 0), (2, 0)), 1.0, frozenset({r2}))
+    c2_alt = Column(2, 2, 0, None, None, ((1, 0), (9, 0)), 8.0, frozenset({r_free}))
+    c3_only = Column(3, 0, 0, None, None, ((0, 0), (2, 0)), 2.0, frozenset({r1, r2}))
+    c4_blk = Column(4, 0, 0, None, None, ((3, 0), (4, 0)), 1.0, frozenset({r3}))
+    c4_alt = Column(4, 2, 0, None, None, ((3, 0), (9, 0)), 7.0, frozenset({}))
+    m_chain.add_columns((c1_blk, c1_hop, c2_blk, c2_alt, c3_only, c4_blk, c4_alt))
+    m_chain.materialize_rows((r1, r2, r3, r_free))
+    x_chain = np.array([1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0])
+    leg_chain = m_chain.round_heuristic(x_chain, np.random.default_rng(0), n_tries=4)
+    assert len(leg_chain) == 3
+    bc_chain = m_chain.bc_round_heuristic(x_chain, np.random.default_rng(0), n_tries=4)
+    assert m_chain.is_claim_feasible(bc_chain)
+    assert len(bc_chain) == 4 and bc_chain[3] == c3_only
+    assert (
+        m_chain.last_bc_round_stats["unserved_repaired"]
+        + m_chain.last_bc_round_stats["submip_repaired"]
+    ) >= 1
+
+    # 7-blocker conflict (>6 blockers triggers Stage-2 sub-MIP fallback): Flight 0 needs 7 rows
+    # held by Flights 1..7, each having a costlier detour row. Sub-MIP repairs to 8/8 served.
+    sub_fids = tuple(range(8))
+    m_sub = RestrictedMaster(sub_fids, RowIndex(), ColGenParams(solver="highs", M=1000.0, n_heuristic_tries=2))
+    sub_rows = tuple(RowKey.cell(10 + i, 0, 0, 1) for i in range(7))
+    sub_alts = tuple(RowKey.cell(20 + i, 0, 0, 2) for i in range(7))
+    sub_cols = [Column(0, 0, 0, None, None, ((0, 0), (7, 0)), 2.0, frozenset(sub_rows))]
+    for i in range(7):
+        sub_cols.append(Column(i + 1, 0, 0, None, None, ((i, 0), (i + 1, 0)), 1.0, frozenset({sub_rows[i]})))
+        sub_cols.append(Column(i + 1, 2, 0, None, None, ((i, 0), (i + 2, 0)), 6.0, frozenset({sub_alts[i]})))
+    m_sub.add_columns(sub_cols)
+    m_sub.materialize_rows((*sub_rows, *sub_alts))
+    x_sub = np.array([0.0] + [1.0, 0.0] * 7)
+    bc_sub = m_sub.bc_round_heuristic(x_sub, np.random.default_rng(0), n_tries=2)
+    assert m_sub.is_claim_feasible(bc_sub)
+    assert len(bc_sub) == 8 and 0 in bc_sub
+    assert m_sub.last_bc_round_stats["submip_repaired"] == 1
+
+    # Batch add_columns + cached _row_sort_key match add_column sequentially bit-for-bit.
+    from freespace_sim.planner.colgen.master import _row_sort_key
+
+    for rk in (
+        RowKey.cell(-5, 12, 0, 300),
+        RowKey.cell(-3000, 20000, False, 50000),
+        RowKey.term("hub0", 17),
+        RowKey.term(7, True),
+    ):
+        assert _row_sort_key(rk) == tuple(repr(p) for p in rk)
+
+    ri_seq = RowIndex()
+    ri_bat = RowIndex()
+    p_seq = ColGenParams(solver="highs", M=1000.0)
+    m_seq = RestrictedMaster((1, 2), ri_seq, p_seq)
+    m_bat = RestrictedMaster((1, 2), ri_bat, p_seq)
+    s1 = Column(1, 0, 0, None, None, ((0, 0), (1, 0)), 1.0, frozenset({r1}))
+    m_seq.add_column(s1)
+    m_bat.add_columns((s1,))
+    m_seq.materialize_rows((r1, r2))
+    m_bat.materialize_rows((r1, r2))
+    m_seq.set_heuristic({1: s1})
+    m_bat.set_heuristic({1: s1})
+    extra_cols = (c2_blk, c1_hop, s1)
+    idx_seq = [m_seq.add_column(c) for c in extra_cols]
+    idx_bat = m_bat.add_columns(extra_cols)
+    assert idx_bat == idx_seq
+    assert m_bat.columns == m_seq.columns
+    assert m_bat.materialized_rows == m_seq.materialized_rows
+    assert np.array_equal(m_bat._warm_start, m_seq._warm_start)
+    assert m_bat.solve_lp()[0] == pytest.approx(m_seq.solve_lp()[0])
+
     cfg = SimConfig(
         planner="colgen",
         flight_levels_m=(100.0,),

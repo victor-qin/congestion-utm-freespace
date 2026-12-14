@@ -166,6 +166,8 @@ def search_compact(
     _compiled_history_type: type | None = None,
     _compiled_coverage_type: type | None = None,
     _compiled_state_type: type | None = None,
+    _compiled_queue_type: type | None = None,
+    _compiled_suffix_type: type | None = None,
 ) -> SearchResult:
     """Price the declared universe with compact prefixes and compiled exact row unions.
 
@@ -184,6 +186,10 @@ def search_compact(
       binary; selected only by the explicit compiled_route_coverage option.
     - _compiled_state_type (type | None): native exact state-key index, independent of
       traversal or connection geometry; selected by native_state_index.
+    - _compiled_queue_type (type | None): native typed-buffer best-first queue built into
+      the same native binary.
+    - _compiled_suffix_type (type | None): native typed-memoryview SuffixTableBound helper
+      built into the same native binary.
 
     Return
     --------
@@ -239,13 +245,21 @@ def search_compact(
     early_candidate_ready = False
     expanded = generated = edge_evaluations = successor_pops = 0
     tol: float = min(1e-7, settings.epsilon * 0.1)
-    global_floor = price_floor(0.0, 0.0, negative, price_error, tol)
+    global_floor = (
+        _zeta_price_floor(0.0, 0.0, negative, price_error, tol)  # noqa: F821
+        if _native_loop
+        else price_floor(0.0, 0.0, negative, price_error, tol)
+    )
     forward_dp = graph.options.traversal == "forward_dp"
     lazy = graph.options.lazy_successors and not forward_dp
     frontier = topology = None
     active_floor = global_floor
     topology_setup_s = incumbent_setup_s = 0.0
-    queue = ClosestFirstQueue()
+    queue_is_native: cython.bint = bool(_native_loop and _compiled_queue_type is not None)
+    nqueue: _NativeClosestFirstQueue = (  # noqa: F821
+        _compiled_queue_type() if queue_is_native else None
+    )
+    queue = nqueue if queue_is_native else ClosestFirstQueue()
     compiled_search = graph.options.compiled_search
     labels: _Labels = _Labels(compiled_search, _native_loop)
     # The native loader appends this class to the same module as the search loop.
@@ -258,6 +272,8 @@ def search_compact(
     cells = tuple(sorted(graph.cells | {cell for _index, cell, _steps in graph.origins}
                          | {cell for _index, cell in graph.destinations}))
     cell_ids = {cell: index for index, cell in enumerate(cells)}
+    unique_goals = tuple(dict.fromkeys(goal for _index, goal in graph.destinations))
+    goal_to_gidx = {goal: idx for idx, goal in enumerate(unique_goals)}
     turns = graph.turns
     # Heading classes widen the state key as node * count + class; one class leaves it unchanged.
     heading_count: cython.Py_ssize_t = 1 if turns is None else turns.count
@@ -293,6 +309,7 @@ def search_compact(
     expired_rows = 0
     completion_bounds = None
     suffix_bound = None
+    nsuffix: _NativeSuffixBound = None  # noqa: F821
     prune_only = False
     dp_outcome = None
     checked_terminals: set[int] = set()
@@ -311,8 +328,9 @@ def search_compact(
     bound_build_s = 0.0
     bound_lookups = bound_pruned = 0
     contexts: list[tuple[int, int | None, int | None, Cell, float, float | None]] = []
-    paid_arrays: list[np.ndarray] = []
-    paid_ids: dict[bytes, int] = {}
+    empty_paid = np.empty(0, dtype=np.int64)
+    paid_arrays: list[np.ndarray] = [empty_paid]
+    paid_ids: dict[bytes, int] = {b"": 0}
     sequence_ids: dict[tuple[int, float], int] = {}
     seen: set[tuple[object, ...]] = set()
     target_cache: dict[tuple[int, int, int], tuple[tuple[float, int, float, float], ...]] = {}
@@ -332,6 +350,30 @@ def search_compact(
     if not hasattr(graph, "_compact_geometry"):
         graph._compact_geometry = {}
     geometry = graph._compact_geometry
+    cached_gd = geometry.get("_goal_dists") if "goal_distance" not in graph.__dict__ else None
+    if cached_gd is not None and cached_gd[0] == unique_goals and cached_gd[1] == len(cells):
+        goal_dists_arr = cached_gd[2]
+    else:
+        goal_dists_arr = np.empty((max(1, len(unique_goals)), max(1, len(cells))), dtype=np.float64)
+        for g_idx, g_cell in enumerate(unique_goals):
+            for n_idx, c_cell in enumerate(cells):
+                goal_dists_arr[g_idx, n_idx] = graph.goal_distance(c_cell, g_cell)
+        if "goal_distance" not in graph.__dict__:
+            geometry["_goal_dists"] = (unique_goals, len(cells), goal_dists_arr)
+    goal_dists: cython.double[:, ::1] = memoryview(goal_dists_arr)
+    max_ctx: cython.Py_ssize_t = max(
+        1,
+        max(0, fg.latest_departure_step - fg.base_step + 1)
+        * max(1, len(graph.origins))
+        * max(1, len(graph.destinations)),
+    )
+    ctx_goal_idx: cython.longlong[::1] = memoryview(np.empty(max_ctx, dtype=np.int64))
+    ctx_goal_node: cython.longlong[::1] = memoryview(np.empty(max_ctx, dtype=np.int64))
+    ctx_ground: cython.double[::1] = memoryview(np.empty(max_ctx, dtype=np.float64))
+    ctx_fold: cython.double[::1] = memoryview(np.empty(max_ctx, dtype=np.float64))
+    ctx_has_fold: cython.longlong[::1] = memoryview(np.zeros(max_ctx, dtype=np.int64))
+    ctx_has_margin: cython.longlong[::1] = memoryview(np.zeros(max_ctx, dtype=np.int64))
+    ctx_margin: cython.double[::1] = memoryview(np.zeros(max_ctx, dtype=np.float64))
 
     def finish(complete: bool, reason: str, floor: float) -> SearchResult:
         """Keep every unexplored scan represented in a minimization frontier bound."""
@@ -485,11 +527,14 @@ def search_compact(
 
     def bound(context: int, length: float, remaining: float, positive: float) -> float:
         """Use the reference's admissible geometric and all-negative-credit relaxation."""
-        _dep, _oi, _di, _goal, ground, fold = contexts[context]
-        cost: float = ground
-        if fold is not None and graph.reference > 1e-9:
-            detour: float = max(0.0, length + remaining + fold - graph.reference)
-            cost += model.air_weight * detour / cfg.nominal_speed_mps
+        c_idx: cython.Py_ssize_t = context
+        cost: cython.double = ctx_ground[c_idx]
+        if ctx_has_fold[c_idx] and graph.reference > 1e-9:
+            detour: cython.double = length + remaining + ctx_fold[c_idx] - graph.reference
+            if detour > 0.0:
+                cost += model.air_weight * detour / cfg.nominal_speed_mps
+        if _native_loop:
+            return _zeta_price_floor(cost, positive, negative, price_error, tol)  # noqa: F821
         return price_floor(cost, positive, negative, price_error, tol)
 
     def check_destination(label: int, *, queued: bool = False) -> None:
@@ -554,6 +599,8 @@ def search_compact(
 
     def intern_paid(paid: np.ndarray) -> int:
         """Intern immutable sorted row-id sets, with byte equality rather than hash-only equality."""
+        if paid.shape[0] == 0:
+            return 0
         key = paid.tobytes()
         index = paid_ids.get(key)
         if index is None:
@@ -569,7 +616,7 @@ def search_compact(
     ) -> None:
         """Expire paid rows and apply the reference's exact future-state comparisons."""
         nonlocal generated, expired_rows, bound_lookups, bound_pruned, queued_checks, queued_check_s
-        if graph.options.expire_history:
+        if graph.options.expire_history and paid.shape[0] > 0:
             cutoff = stamp - max(0.0, cfg.time_buffer_s)
             if compiled_search:
                 paid, expired = partition_expired(paid, row_ends, cutoff)
@@ -580,6 +627,7 @@ def search_compact(
                 expired_rows += int(np.count_nonzero(expired))
                 retired += history.charge(paid[expired].tolist())
                 paid = paid[~expired]
+        c_idx: cython.Py_ssize_t = context
         ordering_floor = floor
         if completion_bounds is not None:
             bound_lookups += 1
@@ -587,12 +635,22 @@ def search_compact(
                 floor = max(floor, labels.floors[parent])
             floor = max(floor, completion_bounds.floor_ids(
                 cells[node], contexts[context][3], stamp, length, positive,
-                contexts[context][4], negative, contexts[context][5], paid, terminal,
+                ctx_ground[c_idx], negative, contexts[context][5], paid, terminal,
             ))
             if floor >= limit:
                 bound_pruned += 1
                 return
-        if suffix_bound is not None:
+        if nsuffix is not None:
+            bound_lookups += 1
+            if parent >= 0:
+                floor = max(floor, labels.floors[parent])
+            floor = max(floor, nsuffix.floor_at(
+                node, c_idx, stamp, length, positive, paid, terminal, first, heading,
+            ))
+            if floor >= limit:
+                bound_pruned += 1
+                return
+        elif suffix_bound is not None:
             bound_lookups += 1
             if parent >= 0:
                 floor = max(floor, labels.floors[parent])
@@ -606,22 +664,21 @@ def search_compact(
         key = None
         paid_id = intern_paid(paid) if state_index is not None else None
         state_node = node * heading_count + heading
-        if contexts[context][5] is not None or graph.reference <= 1e-9:
-            margin = None if history_guard is None else history_guard.margin(
-                contexts[context][1], contexts[context][2],
-            )
+        if ctx_has_fold[c_idx] or graph.reference <= 1e-9:
+            has_margin: cython.bint = bool(ctx_has_margin[c_idx])
+            margin = ctx_margin[c_idx] if has_margin else None
             if state_index is not None:
                 key, broad_key, length_key = state_index.keys(
                     state_node, context, stamp, length, canonical_length, terminal, first,
-                    sequence, margin is not None, merge_shorter,
+                    sequence, has_margin, merge_shorter,
                 )
             else:
                 key = state_node, context, stamp, length, canonical_length, terminal, first, sequence
-                broad_key = key[:-1] if margin is not None else None
+                broad_key = key[:-1] if has_margin else None
                 length_key = key[:3] + key[5:7] if merge_shorter else None
             if graph.options.history_dominance:
                 history_paid = paid.tolist() if paid_id is None else paid
-                if margin is None:
+                if not has_margin:
                     accepted = history.accept(key, history_paid, retired, labels.size,
                                               paid_id=paid_id)
                 else:
@@ -630,10 +687,16 @@ def search_compact(
                                               length_key=length_key,
                                               lengths=(length, canonical_length) if merge_shorter else None,
                                               paid_id=paid_id)
-                for discarded in history.recently_dead:
-                    queue.discard(discarded)
-                    scans.pop(discarded, None)
-                history.recently_dead.clear()
+                if history.recently_dead:
+                    if queue_is_native:
+                        for discarded in history.recently_dead:
+                            nqueue.discard(discarded)
+                            scans.pop(discarded, None)
+                    else:
+                        for discarded in history.recently_dead:
+                            queue.discard(discarded)
+                            scans.pop(discarded, None)
+                    history.recently_dead.clear()
                 if not accepted:
                     return
         if paid_id is None:
@@ -650,8 +713,11 @@ def search_compact(
         if forward_dp:
             frontier.add(node, label, floor)
         else:
-            queue.push(ordering_floor if prune_only else floor,
-                       graph.goal_distance(cells[node], contexts[context][3]), label, (0, label, 0))
+            dist: cython.double = goal_dists[ctx_goal_idx[c_idx], node]
+            if queue_is_native:
+                nqueue.push_work(ordering_floor if prune_only else floor, dist, label, 0, label, 0)
+            else:
+                queue.push(ordering_floor if prune_only else floor, dist, label, (0, label, 0))
         generated += 1
         node_marks[node] = 1
         state_marks[state_node] = 1
@@ -689,10 +755,10 @@ def search_compact(
         node, context = integer_view[0, index], integer_view[2, index]
         goal = contexts[context][3]
         heading = heading_of(label)
-        key = node, cell_ids[goal], heading
+        key = node, int(ctx_goal_node[context]), heading
         if key not in target_cache:
             entries = []
-            reachable = None if topology is None else topology.reaches(cell_ids[goal])
+            reachable = None if topology is None else topology.reaches(int(ctx_goal_node[context]))
             neighbors = tuple(graph.neighbors(cells[node]) if topology is None else
                               (cells[int(i)] for i in topology.targets[
                                   topology.offsets[node]:topology.offsets[node + 1]]
@@ -717,13 +783,17 @@ def search_compact(
 
     def push_scan(label: int, start: int) -> None:
         """Push the first surviving deferred leg at or after start, or drop an exhausted scan."""
-        goal = contexts[int(labels.int_view[2, label])][3]
+        c_idx: cython.Py_ssize_t = int(labels.int_view[2, label])
+        g_idx: cython.longlong = ctx_goal_idx[c_idx]
         if compiled_search:
             _entries, _indices, floors = scans[label]
             if start < len(floors) and floors[start] < limit:
-                target = cells[_entries[_indices[start]][1]]
-                queue.push(float(floors[start]), graph.goal_distance(target, goal),
-                           label, (1, label, start))
+                t_node: cython.Py_ssize_t = _entries[_indices[start]][1]
+                dist: cython.double = goal_dists[g_idx, t_node]
+                if queue_is_native:
+                    nqueue.push_work(float(floors[start]), dist, label, 1, label, start)
+                else:
+                    queue.push(float(floors[start]), dist, label, (1, label, start))
             else:
                 scans.pop(label, None)
             return
@@ -731,8 +801,11 @@ def search_compact(
         for index in range(start, len(entries)):
             cand_floor, _entry = entries[index]
             if cand_floor < limit:
-                queue.push(cand_floor, graph.goal_distance(cells[_entry[1]], goal),
-                           label, (1, label, index))
+                dist = goal_dists[g_idx, _entry[1]]
+                if queue_is_native:
+                    nqueue.push_work(cand_floor, dist, label, 1, label, index)
+                else:
+                    queue.push(cand_floor, dist, label, (1, label, index))
                 return
         scans.pop(label, None)
 
@@ -746,18 +819,30 @@ def search_compact(
         positive: float = float_view[2, index]
         if compiled_search:
             if start == 0:
+                c_idx: cython.Py_ssize_t = context
                 entries = targets(label)
-                key = integer_view[0, index], cell_ids[contexts[context][3]], heading_of(label)
+                key = integer_view[0, index], int(ctx_goal_node[c_idx]), heading_of(label)
                 if key not in target_arrays:
-                    target_arrays[key] = (np.array([entry[2] for entry in entries]),
-                                          np.array([entry[3] for entry in entries]))
-                ground, fold = contexts[context][4:6]
+                    target_arrays[key] = (
+                        np.array([entry[2] for entry in entries], dtype=np.float64),
+                        np.array([entry[3] for entry in entries], dtype=np.float64),
+                    )
+                dists_arr, rems_arr = target_arrays[key]
+                ground_c: cython.double = ctx_ground[c_idx]
+                fold_c: cython.double = ctx_fold[c_idx] if ctx_has_fold[c_idx] else math.nan
                 parent_floor = -math.inf if prune_only else labels.floors[label]
-                indices, floors = build_successor_scan(
-                    *target_arrays[key], length, positive, parent_floor, ground,
-                    math.nan if fold is None else fold, graph.reference, model.air_weight,
-                    cfg.nominal_speed_mps, negative, tol, graph.max_length, limit, price_error,
-                )
+                if _native_loop:
+                    indices, floors = _native_successor_scan(  # noqa: F821
+                        dists_arr, rems_arr, length, positive, parent_floor, ground_c,
+                        fold_c, graph.reference, model.air_weight, cfg.nominal_speed_mps,
+                        negative, tol, graph.max_length, limit, price_error,
+                    )
+                else:
+                    indices, floors = build_successor_scan(
+                        dists_arr, rems_arr, length, positive, parent_floor, ground_c,
+                        fold_c, graph.reference, model.air_weight, cfg.nominal_speed_mps,
+                        negative, tol, graph.max_length, limit, price_error,
+                    )
                 scans[label] = entries, indices, floors
             push_scan(label, start)
             return
@@ -830,9 +915,8 @@ def search_compact(
             return
         if max(labels.floors[label], bound(context, lower, remaining, positive)) >= limit:
             return
-        goal = contexts[context][3]
         roles = (False,)
-        if cells[target] == goal:
+        if target == ctx_goal_node[context]:
             roles = (True, False)
         for terminal in roles:
             data = prepared_edge(node, target, first, terminal)
@@ -840,24 +924,32 @@ def search_compact(
                 continue
             durations, lengths, offsets, spaces, canonical_increment, duration_key = data
             absolute_times = graph.options.arrival_snap_s > 0.0
-            timed_key = node, target, first, terminal, stamp
-            cached = timed_cache.get(timed_key) if cache_budget else None
+            cached = None
+            if cache_budget:
+                timed_key = node, target, first, terminal, stamp
+                cached = timed_cache.get(timed_key)
             if cached is not None:
                 cache_hits += 1
                 child_stamp, encountered, blocked = cached
             else:
-                table.generation += 1
                 if persistent_timing:
                     ends, firsts, stops = get_timing(
                         stamp, duration_key, graph.options.arrival_snap_s,
                         graph.options.speed_fraction, cfg.dt_s, cfg.time_buffer_s,
                     )
-                    cached = prepare_windowed_edge(
-                        stamp, ends, firsts, stops, offsets, spaces, table.offsets,
-                        table.steps, table.row_ids, table.blocked, table.marks, table.generation,
-                    )
-                    child_stamp, encountered, blocked = cached
+                    if spaces.shape[0] == 0:
+                        child_stamp = float(ends[ends.shape[0] - 1]) if ends.shape[0] > 0 else stamp
+                        encountered = empty_paid
+                        blocked = False
+                    else:
+                        table.generation += 1
+                        cached = prepare_windowed_edge(
+                            stamp, ends, firsts, stops, offsets, spaces, table.offsets,
+                            table.steps, table.row_ids, table.blocked, table.marks, table.generation,
+                        )
+                        child_stamp, encountered, blocked = cached
                 else:
+                    table.generation += 1
                     times = np.asarray(edge_end_times(
                         stamp, durations, graph.options.arrival_snap_s, graph.options.speed_fraction,
                     )) if absolute_times else durations
@@ -869,6 +961,8 @@ def search_compact(
                     )
                     child_stamp, encountered, blocked = cached
                 if cache_budget:
+                    if persistent_timing and cached is None:
+                        cached = (child_stamp, encountered, blocked)
                     cache_misses += 1
                     # Account for array payload plus estimated Python entry overhead.
                     entry_bytes = encountered.nbytes + 512
@@ -889,11 +983,20 @@ def search_compact(
             if blocked:
                 continue
             if cache_budget or persistent_timing:
-                table.generation += 1
-                child_length, paid, added = apply_timed_edge(
-                    length, parent_paid, lengths, encountered, table.positive,
-                    table.marks, table.generation,
-                )
+                if encountered.shape[0] == 0:
+                    child_length = length
+                    len_view: cython.double[::1] = lengths
+                    li: cython.Py_ssize_t
+                    for li in range(len_view.shape[0]):
+                        child_length = child_length + len_view[li]
+                    paid = parent_paid
+                    added = 0.0
+                else:
+                    table.generation += 1
+                    child_length, paid, added = apply_timed_edge(
+                        length, parent_paid, lengths, encountered, table.positive,
+                        table.marks, table.generation,
+                    )
             if child_length + remaining > graph.max_length + 1e-7:
                 continue
             child_positive = positive + added
@@ -925,7 +1028,7 @@ def search_compact(
 
     def prepare_completion() -> None:
         """Prepare and bind the selected proof once, preserving pending distance-ordered work."""
-        nonlocal completion_bounds, bound_build_s, prune_only, queue
+        nonlocal completion_bounds, bound_build_s, prune_only, queue, nqueue, queue_is_native
         from .completion import CompletionBounds
         prepared = CompletionBounds.build(graph, prices, model, deadline)
         bound_build_s += prepared.build_s
@@ -935,17 +1038,31 @@ def search_compact(
             if graph.options.arrival_pruning != "off":
                 prune_only = True
                 queue = PruningQueue.from_pending(queue, labels.floors)
+                nqueue = None
+                queue_is_native = False
 
     def install_suffix_bound(prepared_bound: object) -> None:
         """Bind the 1-leg Endpoint DP suffix table and rescore/prune all live queue work in place."""
-        nonlocal activate_at, suffix_bound, prune_only, queue, bound_lookups, bound_pruned
+        nonlocal activate_at, suffix_bound, nsuffix, prune_only, queue, nqueue, queue_is_native
+        nonlocal bound_lookups, bound_pruned
         activate_at = -1
         prune_only = False
         prepared_bound.bind(table.rows, prices, negative, price_error, tol)  # type: ignore[attr-defined]
-        prepared_bound.bind_search_tables(cells, contexts)  # type: ignore[attr-defined]
         suffix_bound = prepared_bound
-        pending = queue.live_entries()
-        queue = ClosestFirstQueue()
+        if _native_loop and _compiled_suffix_type is not None:
+            nsuffix = _compiled_suffix_type(prepared_bound, contexts, cells)
+        else:
+            nsuffix = None
+            prepared_bound.bind_search_tables(cells, contexts)  # type: ignore[attr-defined]
+        pending = nqueue.live_entries() if queue_is_native else queue.live_entries()
+        if _native_loop and _compiled_queue_type is not None:
+            queue_is_native = True
+            nqueue = _compiled_queue_type()
+            queue = nqueue
+        else:
+            queue_is_native = False
+            nqueue = None
+            queue = ClosestFirstQueue()
         for old_floor, lbl, work in pending:
             lbl_kind, _lbl_id, lbl_idx = work
             lbl_node = int(labels.int_view[0, lbl])
@@ -958,9 +1075,16 @@ def search_compact(
             lbl_pos = float(labels.float_view[2, lbl])
             lbl_hdg = 0 if lbl_term else heading_of(lbl)
             bound_lookups += 1
-            sb_val = suffix_bound.floor_indexed(
-                lbl_node, lbl_ctx, lbl_stamp, lbl_len,
-                lbl_pos, lbl_paid, lbl_term, lbl_first, lbl_hdg,
+            sb_val = (
+                nsuffix.floor_at(
+                    lbl_node, lbl_ctx, lbl_stamp, lbl_len, lbl_pos,
+                    lbl_paid, lbl_term, lbl_first, lbl_hdg,
+                )
+                if nsuffix is not None
+                else suffix_bound.floor_indexed(
+                    lbl_node, lbl_ctx, lbl_stamp, lbl_len, lbl_pos,
+                    lbl_paid, lbl_term, lbl_first, lbl_hdg,
+                )
             )
             new_lbl_floor = (
                 max(old_floor, labels.floors[lbl], sb_val)
@@ -974,12 +1098,11 @@ def search_compact(
                 continue
             labels.floors[lbl] = new_lbl_floor
             if lbl_kind == 0:
-                queue.push(
-                    new_lbl_floor,
-                    graph.goal_distance(cells[lbl_node], contexts[lbl_ctx][3]),
-                    lbl,
-                    work,
-                )
+                lbl_dist = goal_dists[ctx_goal_idx[lbl_ctx], lbl_node]
+                if queue_is_native:
+                    nqueue.push_work(new_lbl_floor, lbl_dist, lbl, lbl_kind, _lbl_id, lbl_idx)
+                else:
+                    queue.push(new_lbl_floor, lbl_dist, lbl, work)
             else:
                 if compiled_search:
                     np.maximum(scans[lbl][2], new_lbl_floor, out=scans[lbl][2])
@@ -1023,7 +1146,11 @@ def search_compact(
                 return finish(False, "deadline", global_floor)
             ground = model.ground_weight * ((dep - fg.base_step) * cfg.dt_s)
             # Even granting every negative row price cannot rescue this or a later departure.
-            if price_floor(ground, 0.0, negative, price_error, tol) >= limit:
+            if (
+                _zeta_price_floor(ground, 0.0, negative, price_error, tol)  # noqa: F821
+                if _native_loop
+                else price_floor(ground, 0.0, negative, price_error, tol)
+            ) >= limit:
                 break
             origin_rows = graph.rows(graph.endpoint(True, dep * cfg.dt_s))
             if not origin_rows.isdisjoint(forbidden_rows):
@@ -1039,7 +1166,16 @@ def search_compact(
                     if remaining > graph.max_length + 1e-7:
                         continue
                     context = len(contexts)
-                    contexts.append((dep, oi, di, goal, ground, graph.fold_length(oi, di)))
+                    fold_len = graph.fold_length(oi, di)
+                    contexts.append((dep, oi, di, goal, ground, fold_len))
+                    ctx_goal_idx[context] = goal_to_gidx[goal]
+                    ctx_goal_node[context] = cell_ids[goal]
+                    ctx_ground[context] = ground
+                    ctx_has_fold[context] = 0 if fold_len is None else 1
+                    ctx_fold[context] = 0.0 if fold_len is None else float(fold_len)
+                    margin_val = None if history_guard is None else history_guard.margin(oi, di)
+                    ctx_has_margin[context] = 0 if margin_val is None else 1
+                    ctx_margin[context] = 0.0 if margin_val is None else float(margin_val)
                     stamp = (dep + fg.takeoff_steps[0] + lane_steps) * cfg.dt_s
                     floor = bound(context, 0.0, remaining, positive)
                     if floor < limit:
@@ -1048,8 +1184,11 @@ def search_compact(
                         if graph.options.max_labels is not None and generated >= graph.options.max_labels:
                             return finish(False, "search_cap", global_floor)
 
-        while queue or (frontier is not None and frontier.peek() is not None):
-            floor = frontier.floor if forward_dp else queue.floor()
+        while ((nqueue if queue_is_native else queue)
+               or (frontier is not None and frontier.peek() is not None)):
+            floor = frontier.floor if forward_dp else (
+                nqueue.floor() if queue_is_native else queue.floor()
+            )
             if floor >= best - tol:
                 return finish(True, "optimal", min(best, floor))
             if floor >= limit:
@@ -1081,7 +1220,7 @@ def search_compact(
                 active_cost = best if snap is None else reported_cost
                 dp_outcome = run_endpoint_dp_check(
                     graph, exact_prices, settings, forbidden_rows, known_canonical,
-                    incumbent_cost=active_cost, deadline=deadline,
+                    incumbent_cost=active_cost, deadline=deadline, skip_bound_on_stop=True,
                 )
                 endpoint_dp_checks += 1
                 endpoint_dp_s += dp_outcome.elapsed_s
@@ -1105,6 +1244,9 @@ def search_compact(
                         )
                     endpoint_dp_floor = math.inf
                 handoff_bound = dp_outcome.suffix_bound if graph.options.endpoint_dp_table_handoff else None
+                handoff_builder = (
+                    dp_outcome.build_suffix_bound if graph.options.endpoint_dp_table_handoff else None
+                )
                 dp_outcome = None
                 if early_return:
                     if endpoint_dp_floor > -math.inf:
@@ -1128,6 +1270,17 @@ def search_compact(
                     if active_route is None and endpoint_dp_floor == math.inf:
                         endpoint_dp_stops += 1
                         return finish(True, "infeasible", math.inf)
+                if handoff_bound is None and handoff_builder is not None:
+                    handoff_started = time.perf_counter()
+                    handoff_bound = handoff_builder()
+                    handoff_elapsed = time.perf_counter() - handoff_started
+                    endpoint_dp_s += handoff_elapsed
+                    bound_build_s += handoff_elapsed
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        handoff_builder = None
+                        handoff_bound = None
+                        return finish(False, "deadline", floor)
+                handoff_builder = None
                 if handoff_bound is not None:
                     endpoint_dp_handoffs += 1
                     install_suffix_bound(handoff_bound)
@@ -1145,7 +1298,11 @@ def search_compact(
                     continue
                 kind = index = 0
             else:
-                kind, label, index = queue.pop(floor, limit)
+                if queue_is_native:
+                    nqueue.pop_step(floor, limit)
+                    kind, label, index = nqueue.last_kind, nqueue.last_wlabel, nqueue.last_index
+                else:
+                    kind, label, index = queue.pop(floor, limit)
                 if prune_only and labels.floors[label] >= limit:
                     if kind:
                         scans.pop(label, None)
@@ -1184,4 +1341,4 @@ def search_compact(
         # Break those references on every exit so arenas are released without waiting for GC.
         bound = enqueue = intern_paid = prepared_edge = targets = heading_of = None
         push_scan = schedule = prepare_completion = install_suffix_bound = None
-        check_destination = accept = suffix_bound = dp_outcome = None
+        check_destination = accept = suffix_bound = nsuffix = nqueue = dp_outcome = None

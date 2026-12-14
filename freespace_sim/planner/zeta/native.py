@@ -127,7 +127,7 @@ def _load(deadline: float | None) -> tuple[Callable, tuple[str, str]]:
         "platform": sys.platform, "machine": platform.machine(),
         "compiler": compiler, "compiler_version": _run(compiler + ["--version"], deadline),
         "flags": flags, "directives": directives,
-        "package_layout": 5,
+        "package_layout": 10,
     }
     fingerprint = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()[:24]
     short_name = "_zeta_loop_" + fingerprint
@@ -192,13 +192,19 @@ def _import_artifact(artifact: tuple[str, str]) -> Callable:
             raise RuntimeError("Cython did not apply the native label-storage declarations")
         if module._StateIndex.__dictoffset__ != 0:
             raise RuntimeError("Cython did not apply the native state-index declarations")
+        if module._NativeClosestFirstQueue.__dictoffset__ != 0:
+            raise RuntimeError("Cython did not apply the native queue declarations")
+        if module._NativeSuffixBound.__dictoffset__ != 0:
+            raise RuntimeError("Cython did not apply the native suffix-bound declarations")
     except BaseException:
         sys.modules.pop(name, None)
         raise
     return partial(module.search_compact, _native_loop=True,
                    _compiled_history_type=module.PriceHistory,
                    _compiled_coverage_type=module.RouteCoverageCache,
-                   _compiled_state_type=module._StateIndex)
+                   _compiled_state_type=module._StateIndex,
+                   _compiled_queue_type=module._NativeClosestFirstQueue,
+                   _compiled_suffix_type=module._NativeSuffixBound)
 
 
 def prepare_compiled_loop(deadline: float | None = None) -> tuple[str, str]:

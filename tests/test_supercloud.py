@@ -454,3 +454,102 @@ def test_sigterm_during_submit_leaves_nothing_half_recorded(tmp_path, moment):
     else:
         assert "submitted run" in out and "job 555" in out
         assert refs and not removed and json.loads(ledger.read_text())["job_id"] == "555"
+
+
+FULL_ALLOC_CAPS = sc.Caps(
+    max_nodes_per_job=4, max_cores_per_job=192, max_gpus_per_job=2, max_hours_per_job=48,
+    max_jobs=8, max_cores_total=384, max_gpus_total=4,
+)
+
+
+@pytest.mark.parametrize("squeue_text, slot_kw, expected_cap_slots, expected_avail_slots", [
+    # Uncontended 8-node xeon-p8 allocation: full 8 single-node 48-core slots or 4 2-node slots.
+    ("", {}, 8, 8),
+    ("", {"nodes": 2, "cores": 48}, 4, 4),
+    ("", {"gpus": 1}, 4, 4),
+    # Active agent + manual user jobs: [caps] headroom counts only agent jobs, while available
+    # slots yield cores/GPUs to manual non-agent user jobs automatically.
+    (
+        "\n".join([
+            "101|agent-20261215T000000Z-a|48|N/A|RUNNING",
+            "102|agent-20261215T000001Z-b|48|N/A|PENDING",
+            "103|manual-sweep-1|48|N/A|RUNNING",
+            "104|manual|pipe|name|96|N/A|RUNNING",
+        ]),
+        {"cores": 48},
+        6,  # (384 - 96 agent cores) // 48 = 6, cap_free_jobs = 8 - 2 = 6
+        3,  # (384 - 96 agent - 144 user cores) // 48 = 144 // 48 = 3
+    ),
+    # Small packed manual array tasks (4 x 10 = 40 cores on <1 node) leave 7 full 48-core nodes.
+    (
+        "\n".join(f"20{i}|manual_arr_{i}|10|N/A|RUNNING" for i in range(4)),
+        {"cores": 48},
+        8,
+        7,  # (384 - 40) // 48 = 7
+    ),
+    # Manual GPU jobs consume GPUs in yield-adjusted available slots without reducing cap_slots.
+    (
+        "301|manual_train|40|gpu:volta:3|RUNNING",
+        {"gpus": 1},
+        4,
+        1,  # 4 - 3 manual GPUs = 1 GPU available
+    ),
+    # Candidate slot exceeding per-job caps reports 0 slots rather than over-promising.
+    ("", {"nodes": 5, "cores": 48}, 0, 0),
+])
+def test_compute_capacity_tracks_agent_and_user_headroom(
+    squeue_text, slot_kw, expected_cap_slots, expected_avail_slots
+):
+    jobs = sc.parse_squeue(squeue_text, include_user=True)
+    cap = sc.compute_capacity(FULL_ALLOC_CAPS, jobs, **slot_kw)
+    assert cap.cap_slots == expected_cap_slots
+    assert cap.available_slots == expected_avail_slots
+    assert cap.available_slots <= cap.cap_slots
+    payload = cap.to_dict()
+    assert payload["cap_headroom"]["slots"] == expected_cap_slots
+    assert payload["available"]["slots"] == expected_avail_slots
+
+
+@pytest.mark.parametrize("bad_kw, match", [
+    ({"nodes": 0}, "nodes must be >= 1"),
+    ({"cores": 0}, "cores >= 1"),
+    ({"gpus": -1}, "gpus >= 0"),
+    ({"nodes": 2, "gpus": 1}, "multi-node GPU"),
+    ({"cores": 49}, "at most 48 cores per node"),
+    ({"gpus": 1, "cores": 41}, "at most 40 cores per node"),
+])
+def test_compute_capacity_rejects_invalid_slot_geometry(bad_kw, match):
+    with pytest.raises(sc.SuperCloudError, match=match):
+        sc.compute_capacity(FULL_ALLOC_CAPS, [], **bad_kw)
+
+
+def test_capacity_cli_json_and_summary(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "supercloud.toml"
+    config.write_text(
+        'host = "supercloud"\nremote_root = "/r"\nconda_env = "e"\n'
+        f'allow_gurobi = true\ngurobi_license_file = "{LICENCE}"\n[caps]\n'
+        "max_nodes_per_job = 4\nmax_cores_per_job = 192\nmax_gpus_per_job = 2\n"
+        "max_hours_per_job = 48\nmax_jobs = 8\nmax_cores_total = 384\nmax_gpus_total = 4\n"
+    )
+    squeue_out = "\n".join([
+        "101|agent-20261215T000000Z-a|48|N/A|RUNNING",
+        "102|manual-job|96|N/A|PENDING",
+    ])
+    monkeypatch.setattr(sc, "CONFIG_PATH", config)
+    monkeypatch.setattr(sc, "_ssh", lambda cfg, command, **_: squeue_out)
+
+    assert sc.main(["capacity", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["agent"] == {
+        "jobs": 1, "running_jobs": 1, "pending_jobs": 0, "cores": 48, "gpus": 0,
+    }
+    assert data["user"] == {
+        "jobs": 1, "running_jobs": 0, "pending_jobs": 1, "cores": 96, "gpus": 0,
+    }
+    assert data["cap_headroom"] == {"jobs": 7, "cores": 336, "gpus": 4, "slots": 7}
+    assert data["available"] == {"jobs": 7, "cores": 240, "gpus": 4, "slots": 5}
+
+    assert sc.main(["capacity"]) == 0
+    summary = capsys.readouterr().out
+    assert "7 slots @ 1x48 cores" in summary
+    assert "5 slots @ 1x48 cores, yielding to user jobs" in summary

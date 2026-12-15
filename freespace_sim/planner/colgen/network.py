@@ -6,7 +6,6 @@ remains usable without importing the column-generation package.
 
 from __future__ import annotations
 
-import math
 import operator
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -14,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from ...config import SimConfig
 from ...types import IntentStatus
 from ...conflict import volumes_conflict
-from ...volumes import column_dwell_s, terminal_radius
+from ...volumes import column_dwell_s
 from .. import hexgrid as hg
 from ..turn_rule import path_turns_valid
 from ..route_domain import (
@@ -147,18 +146,12 @@ def _dwell_claims(
     if dep2_t <= landed_s + 1e-9:
         return frozenset()
     steps = endpoint_claim_steps(landed_s, dep2_t, cfg, timing_steps=0)
-    radius = (
-        cfg.effective_hover_radius_m
-        if fg.dest_terminal is None
-        else terminal_radius(fg.dest_terminal, cfg)
-    )
-    cells = endpoint_claim_cells(fg.request.dest, radius, cfg)
+    cells = endpoint_claim_cells(fg.request.dest, cfg.effective_hover_radius_m, cfg)
     return frozenset(RowKey.cell(q, r, -1, row_step) for q, r in cells for row_step in steps)
 
 
-def _certificate_key(column: Column, fg: FlightGraph) -> tuple[Any, ...]:
+def _certificate_key(column: Column) -> tuple[Any, ...]:
     """Build the certified-claims LRU key preserving legacy 5-tuples for one-way columns."""
-    del fg
     path = tuple(tuple(cell) for cell in column.cell_path)
     if not column.is_round_trip:
         return (
@@ -207,10 +200,9 @@ def _relative_windows(
     assert ret_fg is not None and column.return_departure_step is not None
     ret_dep = column.return_departure_step + (dep - column.departure_step)
     ret_col = _return_sub_column(column)
-    ret_lane_steps = (
-        0 if ret_col.origin_lane_idx is None else ret_fg.origin_lanes[ret_col.origin_lane_idx].steps
+    ret_arr = ret_fg.outbound_arrival_step(
+        ret_dep, ret_col.origin_lane_idx, len(ret_col.cell_path) - 1
     )
-    ret_arr = ret_dep + ret_fg.takeoff_steps[column.level] + ret_lane_steps + len(ret_col.cell_path) - 1
     ret_windows = _column_endpoint_steps(ret_col, ret_fg, cfg, ret_arr, departure_step=ret_dep)
     landed_s = fg.outbound_release_s(arrival_step, column.level)
     dep2_t = ret_dep * cfg.dt_s
@@ -244,24 +236,15 @@ def shifted_claims_are_exact(column: Column, fg: FlightGraph, cfg: SimConfig, de
             return False
         new_ret_dep = column.return_departure_step + delta
         ret_base = fg.return_base_step(arrival, column.level)
-        max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
+        max_ground_steps = fg.max_ground_steps
         old_ret_base = fg.return_base_step(old_arrival, column.level)
         if (
             not ret_base <= new_ret_dep <= ret_base + max_ground_steps
             or (ret_base - old_ret_base) != delta
         ):
             return False
-        ret_lane_steps = (
-            0
-            if column.return_origin_lane_idx is None
-            else ret_fg.origin_lanes[column.return_origin_lane_idx].steps
-        )
-        ret_arr = (
-            new_ret_dep
-            + ret_fg.takeoff_steps[column.level]
-            + ret_lane_steps
-            + len(column.return_cell_path)
-            - 1
+        ret_arr = ret_fg.outbound_arrival_step(
+            new_ret_dep, column.return_origin_lane_idx, len(column.return_cell_path) - 1
         )
         if not ret_fg.base_step <= new_ret_dep <= ret_fg.latest_departure_step or ret_arr > ret_fg.max_step:
             return False
@@ -379,13 +362,10 @@ def _collect_column_claims(
         ret_fg = fg.return_graph
         assert ret_fg is not None and column.return_departure_step is not None
         ret_col = _return_sub_column(column)
-        ret_lane_steps = (
-            0
-            if ret_col.origin_lane_idx is None
-            else ret_fg.origin_lanes[ret_col.origin_lane_idx].steps
+        ret_arr = ret_fg.outbound_arrival_step(
+            ret_col.departure_step, ret_col.origin_lane_idx, len(ret_col.cell_path) - 1
         )
-        ret_start = ret_col.departure_step + ret_fg.takeoff_steps[column.level] + ret_lane_steps
-        ret_arr = ret_start + len(ret_col.cell_path) - 1
+        ret_start = ret_arr - (len(ret_col.cell_path) - 1)
         ret_windows = _column_endpoint_steps(ret_col, ret_fg, cfg, ret_arr)
         claims.update(
             _collect_single_leg_claims(
@@ -417,8 +397,7 @@ def _single_leg_intent_cfg(fg: FlightGraph, cfg: SimConfig) -> SimConfig:
     - output (SimConfig): ``cfg`` unchanged unless ``fg.latest_departure_step`` exceeds
       ``fg.base_step + max_ground_steps``, in which case a copy widened to ``fg.latest_departure_step``.
     """
-    max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
-    if fg.latest_departure_step > fg.base_step + max_ground_steps:
+    if fg.latest_departure_step > fg.base_step + fg.max_ground_steps:
         return replace(
             cfg,
             max_ground_delay_s=(fg.latest_departure_step - fg.base_step) * cfg.dt_s,
@@ -510,7 +489,7 @@ def column_claims(
                 )
 
     path = tuple(tuple(cell) for cell in column.cell_path)
-    certificate_key = _certificate_key(column, fg)
+    certificate_key = _certificate_key(column)
     with fg._search_cache.lock:
         certificate = fg._search_cache.certified_claims.get(certificate_key)
         if certificate is not None:
@@ -528,24 +507,17 @@ def column_claims(
         if column.is_round_trip:
             assert fg.return_graph is not None and column.return_departure_step is not None
             ret_base = fg.return_base_step(arrival, column.level)
-            max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
+            max_ground_steps = fg.max_ground_steps
             if not ret_base <= column.return_departure_step <= ret_base + max_ground_steps:
                 raise ValueError(
                     f"return departure step {column.return_departure_step} is outside "
                     f"[{ret_base}, {ret_base + max_ground_steps}]"
                 )
             ret_fg = fg.return_graph
-            ret_lane_steps = (
-                0
-                if column.return_origin_lane_idx is None
-                else ret_fg.origin_lanes[column.return_origin_lane_idx].steps
-            )
-            ret_arr = (
-                column.return_departure_step
-                + ret_fg.takeoff_steps[column.level]
-                + ret_lane_steps
-                + len(column.return_cell_path)
-                - 1
+            ret_arr = ret_fg.outbound_arrival_step(
+                column.return_departure_step,
+                column.return_origin_lane_idx,
+                len(column.return_cell_path) - 1,
             )
             if (
                 not ret_fg.base_step <= column.return_departure_step <= ret_fg.latest_departure_step
@@ -623,7 +595,7 @@ def column_claims(
         assert fg.return_graph is not None and column.return_departure_step is not None
         ret_fg = fg.return_graph
         ret_base = fg.return_base_step(arrival_step, column.level)
-        max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
+        max_ground_steps = fg.max_ground_steps
         if not ret_base <= column.return_departure_step <= ret_base + max_ground_steps:
             raise ValueError(
                 f"return departure step {column.return_departure_step} is outside "
@@ -715,7 +687,7 @@ def record_claim_certificate(
     --------
     - output (None): updates ``fg._search_cache.certified_claims``.
     """
-    key = _certificate_key(column, fg)
+    key = _certificate_key(column)
     cache = fg._search_cache
     with cache.lock:
         certificate = cache.certified_claims.get(key)

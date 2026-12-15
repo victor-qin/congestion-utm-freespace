@@ -422,7 +422,8 @@ def test_strict_turn_rule_controls_successors_seeds_and_column_admission(
     restricted = replace(fg, turn_below_90=True)
     assert pickle.loads(pickle.dumps(restricted)) == restricted
     names = [item.name for item in fields(fg)]
-    legacy = [value for name, value in zip(names, fg.__getstate__()) if name != "turn_below_90"]
+    omitted_after_turn = {"turn_below_90", "return_graph", "ground_pad_rows"}
+    legacy = [value for name, value in zip(names, fg.__getstate__()) if name not in omitted_after_turn]
     restored = object.__new__(type(fg))
     restored.__setstate__(legacy)
     assert restored == fg and restored.turn_below_90 is False

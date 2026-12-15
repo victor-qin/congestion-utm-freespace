@@ -43,7 +43,6 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import replace
-import math
 import time
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
@@ -247,8 +246,7 @@ def intent_to_column(intent, graph, cfg: "SimConfig", model=None):
         ret_base = graph.return_base_step(arr_1, 0)
         if ret_departure_step < ret_base:
             ret_departure_step = ret_base
-        max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
-        if not ret_base <= ret_departure_step <= ret_base + max_ground_steps:
+        if not ret_base <= ret_departure_step <= ret_base + graph.max_ground_steps:
             return None, "return departure outside graph window"
         if not ret_graph.base_step <= ret_departure_step <= ret_graph.latest_departure_step:
             return None, "return departure outside return graph window"

@@ -1270,7 +1270,6 @@ class CompletionEnvelopes:
         "_cfg",
         "_deadline",
         "_delay_values",
-        "_departure_cost_offset",
         "_air_values",
         "_fixed",
         "_delay_envelopes",
@@ -1308,7 +1307,6 @@ class CompletionEnvelopes:
         deadline: float | None = None,
         _shared: CompletionEnvelopes | None = None,
         _persistent: bool = False,
-        departure_cost_offset: Mapping[int, float] | None = None,
         arrival_cost_offset: Mapping[int, float] | None = None,
     ) -> None:
         """Capture the per-flight state ``completion_envelope``/``can_compete`` close over.
@@ -1352,11 +1350,6 @@ class CompletionEnvelopes:
         self._deadline = deadline
         self._incumbent = incumbent
         self._initial_incumbent = incumbent
-        self._departure_cost_offset = (
-            _shared._departure_cost_offset
-            if _shared is not None and departure_cost_offset is None
-            else departure_cost_offset
-        )
         self._arrival_cost_offset = (
             _shared._arrival_cost_offset
             if _shared is not None and arrival_cost_offset is None
@@ -1491,17 +1484,6 @@ class CompletionEnvelopes:
             -1 if column.dest_lane_idx is None else column.dest_lane_idx,
         )
 
-    @property
-    def has_departure_offsets(self) -> bool:
-        """Whether a per-departure cost offset table was supplied."""
-        return self._departure_cost_offset is not None
-
-    def departure_offset(self, departure_step: int) -> float:
-        """Return the configured cost offset for ``departure_step`` (0.0 when unset)."""
-        if self._departure_cost_offset is None:
-            return 0.0
-        return float(self._departure_cost_offset.get(departure_step, math.inf))
-
     def arrival_offset(self, arrival_step: int) -> float:
         """Return the configured cost offset for ``arrival_step`` (0.0 when unset)."""
         if self._arrival_cost_offset is None:
@@ -1630,11 +1612,6 @@ class CompletionEnvelopes:
         fg = self._fg
         lane_steps = 0 if lane_idx is None else fg.origin_lanes[lane_idx].steps
         corridor_start = departure_step + fg.takeoff_steps[0] + lane_steps
-        dep_offset = self.departure_offset(departure_step)
-        if not math.isfinite(dep_offset):
-            value = (math.inf,), corridor_start
-            self._delay_envelopes[key] = value
-            return value
         max_total_hops = min(fg.max_step - corridor_start, fg.max_air_hops)
         delay_lbs = [math.inf]
         # Scalar costs are fixed; only this stage's cutoff decides the prefix length.
@@ -1659,7 +1636,6 @@ class CompletionEnvelopes:
         benefit_minus_pi = self.benefit - self._pi_f
         negative_credit = self._view.max_negative_credit
         cutoff = None if incumbent is None else incumbent[0] - _RECOMPUTE_EPS
-        has_dep_offsets = self._departure_cost_offset is not None
         has_arr_offsets = self._arrival_cost_offset is not None
         min_arr_offset = self._min_arrival_offset
         for total_hops in range(1, max_total_hops + 1):
@@ -1684,11 +1660,10 @@ class CompletionEnvelopes:
                     values.append(evaluate(ground_s=ground_s,
                                            air_detour_s=air_values[total_hops - 1]))
             delay_lb = values[total_hops - 1]
-            shifted_delay_lb = delay_lb + dep_offset if has_dep_offsets else delay_lb
-            bound_delay = shifted_delay_lb + min_arr_offset if has_arr_offsets else shifted_delay_lb
+            bound_delay = delay_lb + min_arr_offset if has_arr_offsets else delay_lb
             if cutoff is not None and benefit_minus_pi - bound_delay + negative_credit < cutoff:
                 break
-            delay_lbs.append(shifted_delay_lb)
+            delay_lbs.append(delay_lb)
 
         if self._fixed is not None:
             with fg._search_cache.lock:
@@ -2028,7 +2003,6 @@ def prepare_variants(
     keep_roots: frozenset[tuple[int, int]] | None = None,
     preparation: PricingPreparation | None = None,
     screen_departure: Callable[[int], bool] | None = None,
-    separate_departures: bool = False,
     departure_steps: Iterable[int] | None = None,
 ) -> PreparedVariants:
     """Price every root option once, exactly as ``_best_column``'s initialization does.
@@ -2125,7 +2099,6 @@ def prepare_variants(
     classes: list[int] = []
     considered = prefiltered = 0
 
-    has_dep_offsets = envelopes is not None and envelopes.has_departure_offsets
     step_iter = (
         range(fg.base_step, fg.latest_departure_step + 1)
         if departure_steps is None
@@ -2136,14 +2109,10 @@ def prepare_variants(
         if screen_departure is not None and not screen_departure(departure_step):
             prefiltered += 1
             continue
-        dep_offset = envelopes.departure_offset(departure_step) if has_dep_offsets else 0.0
-        if has_dep_offsets and not math.isfinite(dep_offset):
-            prefiltered += 1
-            continue
         ground_delay_s = (departure_step - fg.base_step) * cfg.dt_s
         ground_score = -w_ground * ground_delay_s
         if cost_cutoff is not None:
-            start_upper_bound = benefit + ground_score - dep_offset - pi_f + view.max_negative_credit
+            start_upper_bound = benefit + ground_score - pi_f + view.max_negative_credit
             if start_upper_bound < cost_cutoff - _RECOMPUTE_EPS:
                 prefiltered += 1
                 continue
@@ -2192,11 +2161,10 @@ def prepare_variants(
                 paid_duals_exact=True,
             ):
                 continue
-            paid_key = (departure_step, origin_paid_rows) if separate_departures else origin_paid_rows
-            paid_class = paid_ids.get(paid_key)
+            paid_class = paid_ids.get(origin_paid_rows)
             if paid_class is None:
                 paid_class = len(paid_rows_by_class)
-                paid_ids[paid_key] = paid_class
+                paid_ids[origin_paid_rows] = paid_class
                 paid_rows_by_class.append(origin_paid_rows)
 
             dep.append(departure_step)

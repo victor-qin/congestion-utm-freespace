@@ -877,7 +877,8 @@ class _FlightSearchCache:
         "gpu_hops",
         "seed_columns",
         "seed_delay_certified",
-        "seed_forbidden",
+        "seed_by_forbidden",
+        "out_leg_seed",
         "seed_model",
         "seed_search_complete",
         "route_geometry",
@@ -928,8 +929,11 @@ class _FlightSearchCache:
         # silently, which matters because the failure mode is a wrong number rather than
         # an exception.
         self.seed_model: Any | None = None
-        self.seed_forbidden: frozenset[Any] = frozenset()
         self.seed_search_complete = False
+        self.seed_by_forbidden: OrderedDict[
+            tuple[Any, frozenset[Any]], tuple[tuple[Any, ...], bool]
+        ] = OrderedDict()
+        self.out_leg_seed: tuple[Any, Any, bool, float] | None = None
         # `pricing._RouteGeometry`: per-graph constants of canonical certification (reference
         # distance, endpoint-cylinder wall verdict, whether the hop oracle's verdicts are exact,
         # whether translation and graph agree on the endpoints), keyed by the config.
@@ -1005,12 +1009,36 @@ class FlightGraph:
             state = [*state[:turn_idx], False, *state[turn_idx:], None, False]
         elif len(state) == len(names) - 2:
             state = [*state, None, False]
-        elif len(state) == len(names) - 1:
-            state = [*state[:turn_idx], False, *state[turn_idx:]]
         if len(state) != len(names):
             raise ValueError("FlightGraph pickle state does not match its fields")
         for name, value in zip(names, state):
             object.__setattr__(self, name, value)
+
+    @property
+    def max_ground_steps(self) -> int:
+        """Return the per-leg integer departure-hold budget in clock steps."""
+        return int(math.floor(self._cfg.max_ground_delay_s / self._cfg.dt_s + 1e-12))
+
+    def leg_latest_departure(
+        self, level: int, origin_lane_idx: int | None, hops: int
+    ) -> int:
+        """Return the latest legal takeoff step for one leg of ``hops`` cruise arcs.
+
+        Parameters
+        ------------
+        - level (int): flight-level index.
+        - origin_lane_idx (int | None): origin terminal lane index, or ``None``.
+        - hops (int): cruise hop count ``len(cell_path) - 1``.
+
+        Return
+        --------
+        - output (int): latest takeoff step satisfying both ground-delay and horizon bounds.
+        """
+        lane_steps = 0 if origin_lane_idx is None else self.origin_lanes[origin_lane_idx].steps
+        return min(
+            self.latest_departure_step,
+            self.max_step - self.takeoff_steps[level] - lane_steps - hops,
+        )
 
     def turnaround_s(self) -> float:
         """Return this flight's resolved customer-pad turnaround duration in seconds."""
@@ -1054,7 +1082,10 @@ class FlightGraph:
         dest_dwell_s = column_dwell_s(
             self.request.dest, self.dest_terminal, self._cfg, self.levels[level]
         )
-        return arrival_t + self._cfg.hover_time_s + dest_dwell_s
+        return max(
+            arrival_t + self._cfg.hover_time_s + dest_dwell_s,
+            arrival_t + self._cfg.time_buffer_s,
+        )
 
     def return_base_step(self, arrival_step: int, level: int = 0) -> int:
         """Return the earliest legal return takeoff clock step for an outbound arrival step.
@@ -1075,11 +1106,13 @@ class FlightGraph:
         ret = self.return_graph
         if self.ground_pad_rows and (ret is None or ret.ground_pad_rows):
             return self
-        return replace(
+        updated = replace(
             self,
             ground_pad_rows=True,
             return_graph=None if ret is None else ret.with_ground_pad_rows(),
         )
+        updated._search_cache.pricing_context = self._search_cache.pricing_context
+        return updated
 
     def outgoing_neighbors(self, source: Cell) -> tuple[Cell, ...]:
         """Generate/cache all admissible directed arcs leaving ``source``.
@@ -1905,6 +1938,12 @@ def build_flight_graph(
 
     origin_terminal = as_terminal(req.origin_terminal)
     dest_terminal = as_terminal(req.dest_terminal)
+    if req.return_to_origin and dest_terminal is not None:
+        raise NotImplementedError(
+            f"flight {req.flight_id}: colgen round-trip itineraries require a non-terminal "
+            "customer destination (dest_terminal is None); an untagged ground dwell inside "
+            f"terminal {dest_terminal.id!r} conflicts with permanent terminal airspace"
+        )
     if not cfg.terminal_airspace_always_active and (
         origin_terminal is not None or dest_terminal is not None
     ):
@@ -2071,9 +2110,15 @@ def build_flight_graph(
         min_arr_1 = base_step + takeoff_steps[0] + min_transit_steps
         dest_dwell_s = column_dwell_s(req.dest, dest_terminal, cfg, levels[0])
         turnaround = cfg.turnaround_s if req.turnaround_s is None else req.turnaround_s
-        out_release_min = min_arr_1 * dt + cfg.hover_time_s + dest_dwell_s
+        out_release_min = max(
+            min_arr_1 * dt + cfg.hover_time_s + dest_dwell_s,
+            min_arr_1 * dt + cfg.time_buffer_s,
+        )
         ret_base_step = int(math.ceil((out_release_min + turnaround) / dt))
-        out_release_max = max_step * dt + cfg.hover_time_s + dest_dwell_s
+        out_release_max = max(
+            max_step * dt + cfg.hover_time_s + dest_dwell_s,
+            max_step * dt + cfg.time_buffer_s,
+        )
         ret_latest_step = int(math.ceil((out_release_max + turnaround) / dt)) + max_ground_steps
         ret_req = FlightRequest(
             flight_id=req.flight_id,

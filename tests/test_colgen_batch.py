@@ -562,3 +562,32 @@ def test_run_batch_plans_round_trip_warm_start_and_rejects_air_hold():
     assert len(intents) == 2 and all(intent.accepted for intent in intents)
     assert intents[0].leg_starts and not intents[1].leg_starts
     assert verify.find_interflight_conflict(intents, cfg, terms) is None
+
+    # Up-front guards: hub-destination round trips (H1) and GPU pricing on round trips (M1).
+    hub_dest_rt = FlightRequest(
+        3, vec(960, 0, 0), hub_pt, 0.0, dest_terminal=hub, return_to_origin=True
+    )
+    with pytest.raises(NotImplementedError, match="terminal"):
+        run_batch(
+            scenario_from_requests([hub_dest_rt]),
+            cfg,
+            ReservationLedger(cfg),
+            _RecordingDSS(),  # type: ignore[arg-type]
+            terms,
+            lambda *_args: None,
+            None,
+            None,
+            params=params,
+        )
+    with pytest.raises(NotImplementedError, match="GPU"):
+        run_batch(
+            scenario_from_requests([req_rt]),
+            cfg,
+            ReservationLedger(cfg),
+            _RecordingDSS(),  # type: ignore[arg-type]
+            terms,
+            lambda *_args: None,
+            None,
+            None,
+            params=ColGenParams(pricing_device="gpu", pricing_gpu_backend="metal"),
+        )

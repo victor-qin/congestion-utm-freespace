@@ -2175,8 +2175,30 @@ def test_round_trip_network_claims_option_b_and_translation_parity():
     one_way_req = FlightRequest(1, hub_center, dest_pt, 0.0, origin_terminal=hub_term)
     one_way_fg = build_flight_graph(one_way_req, cfg, terms, params)
     assert not one_way_fg.ground_pad_rows
+    assert (
+        one_way_fg.with_ground_pad_rows()._search_cache.pricing_context
+        == one_way_fg._search_cache.pricing_context
+    )
     one_way_col = seed_column(one_way_fg, cfg)
     assert all(r.kind != "cell" or r.level != -1 for r in one_way_col.claims)
+
+    # Hub-destination round trips are refused up front in both graph build and translation (H1).
+    hub_dest_rt = FlightRequest(
+        99, dest_pt, hub_center, 0.0, dest_terminal=hub_term, return_to_origin=True
+    )
+    with pytest.raises(NotImplementedError, match="terminal"):
+        build_flight_graph(hub_dest_rt, cfg, terms, params)
+    with pytest.raises(NotImplementedError, match="terminal"):
+        column_to_intent(
+            replace(
+                one_way_col,
+                flight_id=99,
+                return_departure_step=20,
+                return_cell_path=tuple(reversed(one_way_col.cell_path)),
+            ),
+            hub_dest_rt,
+            cfg,
+        )
 
     rt_req = FlightRequest(
         2, hub_center, dest_pt, 0.0, origin_terminal=hub_term, return_to_origin=True, turnaround_s=20.0
@@ -2254,3 +2276,30 @@ def test_round_trip_network_claims_option_b_and_translation_parity():
         + 1,
     )
     assert column_to_intent(bad_ret, rt_req, cfg).denial_reason == DenialReason.BUDGET_EXCEEDED
+
+    # When time_buffer_s exceeds hover_time_s + column_dwell_s (H2), outbound_release_s and
+    # column_to_intent must anchor on the buffered landing release and physical takeoff cylinder.
+    cfg_buf40 = replace(cfg, time_buffer_s=40.0)
+    rt_fg_buf40 = build_flight_graph(rt_req, cfg_buf40, terms, params)
+    rt_col_buf40 = seed_column(rt_fg_buf40, cfg_buf40)
+    intent_buf40 = column_to_intent(rt_col_buf40, rt_req, cfg_buf40)
+    assert intent_buf40.accepted and intent_buf40.leg_starts
+    arr_buf40 = rt_fg_buf40.outbound_arrival_step(
+        rt_col_buf40.departure_step,
+        rt_col_buf40.origin_lane_idx,
+        len(rt_col_buf40.cell_path) - 1,
+    )
+    assert rt_col_buf40.return_departure_step is not None
+    low_buf40 = [
+        v
+        for v in intent_buf40.volumes or ()
+        if isinstance(v.shape, CylinderSpec)
+        and v.shape.z_hi <= cfg_buf40.ground_level_m + cfg_buf40.ground_box_height_m + 1e-6
+    ]
+    assert len(low_buf40) == 1
+    assert math.isclose(
+        low_buf40[0].t_start, rt_fg_buf40.outbound_release_s(arr_buf40, 0), abs_tol=1e-9
+    )
+    assert math.isclose(
+        low_buf40[0].t_end, rt_col_buf40.return_departure_step * cfg_buf40.dt_s, abs_tol=1e-9
+    )

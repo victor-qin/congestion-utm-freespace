@@ -35,6 +35,7 @@ from .network import (
     StaticTerminalCatalog,
     build_flight_graph,
     column_claims,
+    shifted_claims_are_exact,
 )
 from .master import BackendDualSelection, BackendLpResult, BackendTimeout, RestrictedMaster
 from .master import gurobi_lp_method as _gurobi_lp_method
@@ -381,26 +382,38 @@ def _retime_column(
 
     delta = departure_step - column.departure_step
     ret_step = None if column.return_departure_step is None else column.return_departure_step + delta
-    if ret_step is not None:
-        arr_1 = graph.outbound_arrival_step(
-            departure_step, column.origin_lane_idx, len(column.cell_path) - 1
+    delay_s = (
+        0.0
+        if ret_step is not None
+        else model.evaluate(
+            ground_s=(departure_step - graph.base_step) * cfg.dt_s,
+            air_hold_s=air_hold_s,
+            air_detour_s=air_detour_s,
         )
-        ret_base = graph.return_base_step(arr_1, column.level)
-        ground_s = ((departure_step - graph.base_step) + max(0, ret_step - ret_base)) * cfg.dt_s
-    else:
-        ground_s = (departure_step - graph.base_step) * cfg.dt_s
+    )
     shifted = replace(
         column,
         departure_step=departure_step,
         return_departure_step=ret_step,
         claims=_shift_claims(column.claims, delta),
-        delay_s=model.evaluate(
-            ground_s=ground_s,
-            air_hold_s=air_hold_s,
-            air_detour_s=air_detour_s,
-        ),
+        delay_s=delay_s,
     )
     return _canonical_column(shifted, graph, cfg, model=model if shifted.is_round_trip else None)
+
+
+def _column_latest_departure(column: Column, graph: FlightGraph) -> int:
+    """Return the latest legal departure step for pure time-shifts of ``column``."""
+    latest = graph.leg_latest_departure(
+        column.level, column.origin_lane_idx, len(column.cell_path) - 1
+    )
+    if column.is_round_trip:
+        ret_graph = graph.return_graph
+        assert ret_graph is not None and column.return_departure_step is not None
+        ret_latest = ret_graph.leg_latest_departure(
+            column.level, column.return_origin_lane_idx, len(column.return_cell_path) - 1
+        )
+        latest = min(latest, column.departure_step + (ret_latest - column.return_departure_step))
+    return latest
 
 
 def _add_departure_ladder(
@@ -450,33 +463,8 @@ def _add_departure_ladder(
     # monotone in `step` so `break` is right -- but `column_claims` raises `ValueError` for
     # eight other reasons too, and every one of them would be silently read as "the ladder
     # ended here" rather than as the regression it would be.
-    origin_lane_steps = (
-        0 if seed.origin_lane_idx is None else graph.origin_lanes[seed.origin_lane_idx].steps
-    )
-    path_latest_departure = (
-        graph.max_step
-        - graph.takeoff_steps[seed.level]
-        - origin_lane_steps
-        - (len(seed.cell_path) - 1)
-    )
-    latest = min(graph.latest_departure_step, path_latest_departure)
-    max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
-    if seed.is_round_trip:
-        ret_graph = graph.return_graph
-        assert ret_graph is not None and seed.return_departure_step is not None
-        ret_lane_steps = (
-            0
-            if seed.return_origin_lane_idx is None
-            else ret_graph.origin_lanes[seed.return_origin_lane_idx].steps
-        )
-        ret_path_latest = (
-            ret_graph.max_step
-            - ret_graph.takeoff_steps[seed.level]
-            - ret_lane_steps
-            - (len(seed.return_cell_path) - 1)
-        )
-        ret_latest_delta = min(ret_graph.latest_departure_step, ret_path_latest) - seed.return_departure_step
-        latest = min(latest, seed.departure_step + ret_latest_delta)
+    latest = _column_latest_departure(seed, graph)
+    max_ground_steps = graph.max_ground_steps
     added = 0
     # `steps` stays a COLUMN COUNT under any stride -- the span is `steps * stride` -- so
     # the two knobs are independent and the calibrated depth above keeps its meaning.
@@ -490,10 +478,13 @@ def _add_departure_ladder(
         if seed.is_round_trip:
             assert seed.return_departure_step is not None
             new_ret_dep = seed.return_departure_step + delta
-            new_arr_1 = step + graph.takeoff_steps[seed.level] + origin_lane_steps + len(seed.cell_path) - 1
+            new_arr_1 = graph.outbound_arrival_step(
+                step, seed.origin_lane_idx, len(seed.cell_path) - 1
+            )
             new_ret_base = graph.return_base_step(new_arr_1, seed.level)
             if not new_ret_base <= new_ret_dep <= new_ret_base + max_ground_steps:
                 continue
+            exact_shift = shifted_claims_are_exact(seed, graph, cfg, step)
             shifted = replace(
                 seed,
                 departure_step=step,
@@ -502,7 +493,9 @@ def _add_departure_ladder(
                 delay_s=seed.delay_s + model.ground_weight * (delta * cfg.dt_s),
             )
             try:
-                canonical = _canonical_column(shifted, graph, cfg, model=model)
+                canonical = _canonical_column(
+                    shifted, graph, cfg, model=None if exact_shift else model
+                )
             except ValueError:
                 continue
         else:
@@ -561,35 +554,8 @@ def _initial_feasible_selection(
         if deadline is not None and time.monotonic() >= deadline:
             break
         seed = seeds[graph.request.flight_id]
-        origin_lane_steps = (
-            0
-            if seed.origin_lane_idx is None
-            else graph.origin_lanes[seed.origin_lane_idx].steps
-        )
-        path_latest_departure = (
-            graph.max_step
-            - graph.takeoff_steps[seed.level]
-            - origin_lane_steps
-            - (len(seed.cell_path) - 1)
-        )
-        latest_departure = min(graph.latest_departure_step, path_latest_departure)
-        max_ground_steps = int(math.floor(cfg.max_ground_delay_s / cfg.dt_s + 1e-12))
-        if seed.is_round_trip:
-            ret_graph = graph.return_graph
-            assert ret_graph is not None and seed.return_departure_step is not None
-            ret_lane_steps = (
-                0
-                if seed.return_origin_lane_idx is None
-                else ret_graph.origin_lanes[seed.return_origin_lane_idx].steps
-            )
-            ret_path_latest = (
-                ret_graph.max_step
-                - ret_graph.takeoff_steps[seed.level]
-                - ret_lane_steps
-                - (len(seed.return_cell_path) - 1)
-            )
-            ret_latest_delta = min(ret_graph.latest_departure_step, ret_path_latest) - seed.return_departure_step
-            latest_departure = min(latest_departure, seed.departure_step + ret_latest_delta)
+        latest_departure = _column_latest_departure(seed, graph)
+        max_ground_steps = graph.max_ground_steps
         for departure_step in range(seed.departure_step, latest_departure + 1):
             if deadline is not None and time.monotonic() >= deadline:
                 return dict(sorted(selected.items()))
@@ -1500,6 +1466,22 @@ class ColGenSolver:
         # graph must see the identical wall catalogue, so snapshot it once.
         if not params.seed_nominal_routes and not any((seed_columns or {}).values()):
             raise ValueError("seed_nominal_routes=False requires non-empty seed_columns")
+        if params.pricing_device == "gpu" and any(
+            request.return_to_origin for request in ordered_requests
+        ):
+            raise NotImplementedError(
+                "GPU colgen pricing does not yet support round-trip itineraries; use pricing_device='cpu'"
+            )
+        committed_loads = _fixed_loads(fixed_claims)
+        use_ground_pad_rows = bool(
+            any(row.kind == "cell" and row.level == -1 for row in committed_loads)
+            or any(
+                request.return_to_origin
+                or request.parked_since_s is not None
+                or request.pad_hold_after_s > 0.0
+                for request in ordered_requests
+            )
+        )
         graph_build_started = time.monotonic()
         static_catalog = StaticTerminalCatalog(static_terms, cfg)
         static_term_snapshot = static_catalog.entries
@@ -1519,7 +1501,11 @@ class ColGenSolver:
                 )
             try:
                 graphs[request.flight_id] = build_flight_graph(
-                    request, cfg, static_catalog, params,
+                    request,
+                    cfg,
+                    static_catalog,
+                    params,
+                    _ground_pad_rows=use_ground_pad_rows,
                 )
             except FlightGraphInfeasible as exc:
                 graph_infeasible.add(request.flight_id)
@@ -1552,7 +1538,6 @@ class ColGenSolver:
             if terminal is not None:
                 row_index.register_terminal(terminal)
 
-        committed_loads = _fixed_loads(fixed_claims)
         for row, load in committed_loads.items():
             if load > row_index.cap(row):
                 raise ValueError(
@@ -1562,10 +1547,6 @@ class ColGenSolver:
         forbidden_rows = frozenset(
             row for row, load in committed_loads.items() if load >= row_index.cap(row)
         )
-        if any(row.kind == "cell" and row.level == -1 for row in committed_loads) or any(
-            graph.return_graph is not None or graph.ground_pad_rows for graph in graphs.values()
-        ):
-            graphs = {fid: graph.with_ground_pad_rows() for fid, graph in graphs.items()}
 
         master = RestrictedMaster(
             flight_ids,

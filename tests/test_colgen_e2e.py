@@ -1504,10 +1504,30 @@ def test_colgen_fixed_claims_walls_respected_and_no_claims_unchanged(monkeypatch
         seed_ladder_steps=4,
     )
 
-    # Empty fixed claims preserve baseline identically across repeated runs.
+    entered_pool_claims: list[frozenset[RowKey]] = []
+    real_add_column = RestrictedMaster.add_column
+
+    def recorded_add_column(self, column):
+        entered_pool_claims.append(column.claims)
+        return real_add_column(self, column)
+
+    monkeypatch.setattr(RestrictedMaster, "add_column", recorded_add_column)
+
+    # Pure one-way runs with no fixed claims materialize zero level=-1 rows and reuse worker certificates (M3).
+    pure_1w = ColGenSolver().solve(requests[:1], cfg, terms, params, fixed_claims=())
+    assert pure_1w.stats["pricing_revalidated_columns"] == 0
+    assert entered_pool_claims
+    assert all(
+        row.kind != "cell" or row.level != -1
+        for claims in entered_pool_claims
+        for row in claims
+    )
+
+    # Empty fixed claims preserve baseline identically across repeated runs and worker certificate reuse (M3).
     base_a = ColGenSolver().solve(requests, cfg, terms, params)
     base_b = ColGenSolver().solve(requests, cfg, terms, params, fixed_claims=())
     assert dict(base_a.columns) == dict(base_b.columns)
+    assert base_a.stats["pricing_revalidated_columns"] == 0
 
     # Build fixed claims that fill:
     # 1. Flight 1's nominal interior cruise cell row (cap 1 -> wall),
@@ -1523,6 +1543,11 @@ def test_colgen_fixed_claims_walls_respected_and_no_claims_unchanged(monkeypatch
     mid_cell_row = next(
         row for row in seed1.claims if row.kind == "cell" and row.level == 0 and row.cell_coord not in {fg1.dest_cell}
     )
+    # Wall-filtered seed_column finds a wall-free route without evicting the unblocked nominal seed cache (M4).
+    wall_free_seed1 = seed_column(fg1, cfg, forbidden_rows={mid_cell_row})
+    assert mid_cell_row not in wall_free_seed1.claims
+    assert fg1._search_cache.seed_columns == (seed1,)
+    assert fg1._search_cache.seed_delay_certified is True
     partial_term_row = next(row for row in seed1.claims if row.kind == "term")
     dwell_wall_row = next(
         row for row in seed2.claims if row.kind == "cell" and row.level == -1 and row.cell_coord == fg2.dest_cell
@@ -1530,15 +1555,7 @@ def test_colgen_fixed_claims_walls_respected_and_no_claims_unchanged(monkeypatch
     fixed_rows = (frozenset({mid_cell_row}), frozenset({partial_term_row}), frozenset({dwell_wall_row}))
     forbidden_expected = {mid_cell_row, dwell_wall_row}
 
-    entered_pool_claims: list[frozenset[RowKey]] = []
-    real_add_column = RestrictedMaster.add_column
-
-    def recorded_add_column(self, column):
-        entered_pool_claims.append(column.claims)
-        return real_add_column(self, column)
-
-    monkeypatch.setattr(RestrictedMaster, "add_column", recorded_add_column)
-
+    entered_pool_claims.clear()
     result = ColGenSolver().solve(requests, cfg, terms, params, fixed_claims=fixed_rows)
     assert set(result.columns) == {1, 2}
     assert entered_pool_claims, "columns should enter master"
@@ -1586,12 +1603,111 @@ def test_colgen_round_trip_compiled_matches_python_and_allows_overflight(monkeyp
 
     compiled_rc, compiled_col = price_flight(fg, duals, 0.0, cfg, params)
     assert compiled_col is not None and compiled_col.is_round_trip
+    feasible_unseeded = pricing.find_feasible_column(fg, cfg, _use_seed=False)
+    assert feasible_unseeded is not None and feasible_unseeded.is_round_trip
+
+    # Independent brute-force enumeration oracle on a compact round-trip graph with positive
+    # and negative duals (including level=-1 customer-pad dwell duals) and a forbidden wall.
+    from freespace_sim.planner.colgen.network import column_claims
+    from freespace_sim.planner.colgen.objective import cost_model
+    from freespace_sim.planner.colgen.translate import Column, column_to_intent
+
+    tiny_cfg = replace(cfg, max_ground_delay_s=8.0, dt_s=4.0)
+    tiny_params = ColGenParams(solver="highs", max_air_overrun_hops=1, M=1000.0)
+    tiny_req = FlightRequest(
+        9, _point((0, 0), tiny_cfg), _point((2, 0), tiny_cfg), 0.0, return_to_origin=True, turnaround_s=8.0
+    )
+    tiny_fg = build_flight_graph(tiny_req, tiny_cfg, (), tiny_params)
+    assert tiny_fg.return_graph is not None
+    tiny_ret_fg = tiny_fg.return_graph
+    tiny_seed = seed_column(tiny_fg, tiny_cfg)
+    assert tiny_seed.return_departure_step is not None
+    tiny_wall = next(
+        r for r in tiny_seed.claims if r.kind == "cell" and r.level == 0 and r.cell_coord == (1, 0)
+    )
+    tiny_duals: dict[RowKey, float] = {
+        RowKey.cell((2, 0), -1, tiny_seed.return_departure_step - 1): 7.5,
+        RowKey.cell((2, 0), -1, tiny_seed.return_departure_step): 11.0,
+        RowKey.cell((1, -1), 0, tiny_seed.departure_step + tiny_fg.takeoff_steps[0] + 1): 4.25,
+        RowKey.cell((1, 1), 0, tiny_seed.return_departure_step + tiny_ret_fg.takeoff_steps[0] + 1): -0.5,
+    }
+    tiny_model = cost_model(tiny_cfg, tiny_params)
+
+    def _all_simple_paths(leg_fg):
+        found: list[tuple[tuple[int, int], ...]] = []
+
+        def _dfs(path):
+            cell = path[-1]
+            hops = len(path) - 1
+            if hops >= 1 and cell == leg_fg.dest_cell:
+                found.append(path)
+            if hops >= leg_fg.max_air_hops:
+                return
+            for nxt in leg_fg.outgoing_neighbors(cell):
+                if nxt not in path:
+                    _dfs((*path, nxt))
+
+        _dfs((leg_fg.origin_cell,))
+        return found
+
+    out_paths = _all_simple_paths(tiny_fg)
+    ret_paths = _all_simple_paths(tiny_ret_fg)
+    brute_best_rc = -float("inf")
+    for dep_1 in range(tiny_fg.base_step, tiny_fg.latest_departure_step + 1):
+        for o_path in out_paths:
+            arr_1 = tiny_fg.outbound_arrival_step(dep_1, None, len(o_path) - 1)
+            if arr_1 > tiny_fg.max_step:
+                continue
+            rb = tiny_fg.return_base_step(arr_1, 0)
+            for d_2 in range(rb, min(rb + tiny_fg.max_ground_steps, tiny_ret_fg.latest_departure_step) + 1):
+                for r_path in ret_paths:
+                    if tiny_ret_fg.outbound_arrival_step(d_2, None, len(r_path) - 1) > tiny_ret_fg.max_step:
+                        continue
+                    probe = Column(
+                        flight_id=tiny_req.flight_id,
+                        departure_step=dep_1,
+                        level=0,
+                        origin_lane_idx=None,
+                        dest_lane_idx=None,
+                        cell_path=o_path,
+                        delay_s=0.0,
+                        return_departure_step=d_2,
+                        return_cell_path=r_path,
+                    )
+                    intent = column_to_intent(probe, tiny_req, tiny_cfg)
+                    if not intent.accepted:
+                        continue
+                    claims = column_claims(probe, tiny_fg, tiny_cfg)
+                    if tiny_wall in claims:
+                        continue
+                    delay_val = tiny_model.evaluate(
+                        ground_s=intent.ground_delay_s,
+                        air_hold_s=intent.air_hold_s,
+                        air_detour_s=intent.air_detour_m / tiny_cfg.nominal_speed_mps,
+                    )
+                    dual_sum = sum(tiny_duals.get(r, 0.0) for r in claims)
+                    rc_val = tiny_model.reduced_cost(
+                        benefit=tiny_params.M, cost=delay_val, dual_cost=dual_sum, pi_f=12.0
+                    )
+                    if rc_val > brute_best_rc:
+                        brute_best_rc = rc_val
+
+    tiny_comp_rc, tiny_comp_col = price_flight(
+        tiny_fg, tiny_duals, 12.0, tiny_cfg, tiny_params, forbidden_rows={tiny_wall}
+    )
+    assert tiny_comp_col is not None and tiny_wall not in tiny_comp_col.claims
+    assert tiny_comp_rc == pytest.approx(brute_best_rc, abs=1e-9)
 
     monkeypatch.setattr(pricing, "_dp_kernel", lambda: None)
     py_rc, py_col = price_flight(fg, duals, 0.0, cfg, params)
     assert py_col is not None and py_col.is_round_trip
     assert compiled_rc == pytest.approx(py_rc, abs=1e-9)
     assert compiled_col == py_col
+    tiny_py_rc, tiny_py_col = price_flight(
+        tiny_fg, tiny_duals, 12.0, tiny_cfg, tiny_params, forbidden_rows={tiny_wall}
+    )
+    assert tiny_py_col == tiny_comp_col
+    assert tiny_py_rc == pytest.approx(brute_best_rc, abs=1e-9)
 
     # End-to-end Option B comparison between Colgen and A* FCFS: overflight over parked pad succeeds at zero wait,
     # while another flight landing on that customer pad separates cleanly.

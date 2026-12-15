@@ -1284,6 +1284,10 @@ def price_sweep(
     ):
         raise ValueError("pricing pool does not match the current request/config/catalog snapshot")
     if params.pricing_device == "gpu":
+        if any(getattr(graph, "return_graph", None) is not None for graph in graphs.values()):
+            raise NotImplementedError(
+                "GPU colgen pricing does not yet support round-trip itineraries; use pricing_device='cpu'"
+            )
         if pool is not None:
             raise ValueError("GPU pricing cannot use a CPU pricing pool")
         if heuristic_only:
@@ -1306,7 +1310,8 @@ def price_sweep(
             pricing_order, requests, cfg, params, catalog, duals, flight_duals,
             known_columns, deadline, pool, heuristic_only, forbidden_rows=forbidden_key,
         )
-    if params.pricing_device == "cpu" and (heuristic_only or not result.complete):
+    unproved = any(r.get("unproved_overlap") for r in result.flight_records)
+    if params.pricing_device == "cpu" and (heuristic_only or not result.complete or unproved):
         result = replace(result, certified=False,
                          status="deadline" if not result.complete else "approximate")
     return _receipt(result, requests, graphs, cfg, params, catalog)

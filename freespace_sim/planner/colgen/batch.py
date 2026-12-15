@@ -304,8 +304,20 @@ def run_batch(
             "without permanent walls, transient foreign terminal geometry is not represented "
             "by the batch capacity rows"
         )
+    for request in requests:
+        dest_term = as_terminal(request.dest_terminal)
+        if request.return_to_origin and dest_term is not None:
+            raise NotImplementedError(
+                f"flight {request.flight_id}: colgen round-trip itineraries require a non-terminal "
+                "customer destination (dest_terminal is None); an untagged ground dwell inside "
+                f"terminal {dest_term.id!r} conflicts with permanent terminal airspace"
+            )
 
     batch_params = params if params is not None else ColGenParams()
+    if batch_params.pricing_device == "gpu" and any(request.return_to_origin for request in requests):
+        raise NotImplementedError(
+            "GPU colgen pricing does not yet support round-trip itineraries; use pricing_device='cpu'"
+        )
     # BEFORE the solve, because both existing colgen banners fire after it returns and the
     # thing most likely to end a run badly is decided here.  The only pre-solve line that
     # mentions parallelism is `sim.run`'s "mode=sequential", which describes the A*

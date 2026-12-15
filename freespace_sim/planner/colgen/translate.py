@@ -14,8 +14,7 @@ from ...types import (
     Vec,
     as_terminal,
 )
-from ...verify import realized_takeoff_s
-from ...volumes import ground_dwell_reservation, terminal_radius
+from ...volumes import ground_dwell_reservation
 from ..route_geometry import (
     _index_field as _index_field,
     _selected_lane as _selected_lane,
@@ -252,7 +251,7 @@ def column_to_intent(
         pre_holds = []
         post_holds = []
         if req.parked_since_s is not None and as_terminal(req.origin_terminal) is None:
-            takeoff = float(min(v.t_start for v in intent.volumes))
+            takeoff = float(intent.volumes[0].t_start)
             if takeoff > req.parked_since_s + 1e-9:
                 pre_holds.append(
                     ground_dwell_reservation(req.origin, req.parked_since_s, takeoff - req.parked_since_s, cfg)
@@ -264,13 +263,18 @@ def column_to_intent(
             return intent
         return replace(intent, volumes=[*pre_holds, *intent.volumes, *post_holds])
 
+    if as_terminal(req.dest_terminal) is not None:
+        raise NotImplementedError(
+            f"flight {req.flight_id}: colgen round-trip itineraries require a non-terminal "
+            "customer destination (dest_terminal is None)"
+        )
     turnaround = cfg.turnaround_s if req.turnaround_s is None else req.turnaround_s
     out_req = replace(
         req,
         return_to_origin=False,
         turnaround_s=0.0,
         parked_since_s=None,
-        pad_hold_after_s=turnaround,
+        pad_hold_after_s=0.0,
     )
     out_col = Column(
         flight_id=col.flight_id,
@@ -318,8 +322,8 @@ def column_to_intent(
     if not back_intent.accepted or not back_intent.volumes:
         return replace(back_intent, request=req, solve_time_s=solve_share_s)
 
-    leaves = realized_takeoff_s(back_intent)
-    parked_s = 0.0 if leaves is None else float(leaves) - landed
+    leaves = float(back_intent.volumes[0].t_start)
+    parked_s = leaves - landed
     if parked_s < -1e-9:
         raise ValueError(
             f"flight {req.flight_id}: return leg takeoff ({leaves:.1f}s) precedes outbound "
@@ -327,16 +331,7 @@ def column_to_intent(
         )
     dwell = []
     if parked_s > 1e-9:
-        d_term = as_terminal(req.dest_terminal)
-        dwell = [
-            ground_dwell_reservation(
-                req.dest,
-                landed,
-                parked_s,
-                cfg,
-                radius=terminal_radius(d_term, cfg) if d_term is not None else None,
-            )
-        ]
+        dwell = [ground_dwell_reservation(req.dest, landed, parked_s, cfg)]
 
     return OperationalIntent(
         request=req,

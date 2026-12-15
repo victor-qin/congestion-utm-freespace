@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import math
 import operator
+import os
 import time
 from collections import Counter
 from typing import TYPE_CHECKING, Sequence
@@ -558,15 +559,22 @@ def _csr_polish_2f(
         active_flights, sel, col_cost, min_cost, flight_ids_arr, benefit,
         ord_flights, tmp_ex, tmp_fid,
     )
-    want_cands = np.empty(8, dtype=np.int32)
+    max_pool = 8
+    for i in range(pool_offsets.shape[0] - 1):
+        span = int(pool_offsets[i + 1] - pool_offsets[i])
+        if span > max_pool:
+            max_pool = span
+    want_cands = np.empty(max_pool, dtype=np.int32)
     sat_holders = np.empty(max(1, sel.shape[0]), dtype=np.int32)
     for idx in range(n_ex):
         f_idx = int(ord_flights[idx])
         old_f = _csr_remove(f_idx, sel, loads, csr_offsets, csr_indices)
         old_cost_f = benefit if old_f < 0 else col_cost[old_f]
+        want_lim = max_pool if old_f < 0 else 8
+        supp_lim = 12 if old_f < 0 else 6
         n_want = _gather_want_cands(
             f_idx, old_cost_f, col_cost, supp_offsets, supp_cols,
-            pool_offsets, pool_cols, want_cands, 8, 6,
+            pool_offsets, pool_cols, want_cands, want_lim, supp_lim,
         )
         swapped = False
         for wi in range(n_want):
@@ -670,25 +678,31 @@ def _csr_polish_unserved_multi(
         nn = int(csr_offsets[c + 1] - csr_offsets[c])
         if nn > max_claims:
             max_claims = nn
+    max_pool = 24
+    for i in range(pool_offsets.shape[0] - 1):
+        span = int(pool_offsets[i + 1] - pool_offsets[i])
+        if span > max_pool:
+            max_pool = span
     unserved_buf = np.empty(active_flights.shape[0], dtype=np.int32)
     u_key1 = np.empty(active_flights.shape[0], dtype=np.int32)
     u_key2 = np.empty(active_flights.shape[0], dtype=np.int64)
-    cand_cols = np.empty(24, dtype=np.int32)
-    cand_sat = np.empty(24, dtype=np.int32)
-    cand_cost = np.empty(24, dtype=np.float64)
+    cand_cols = np.empty(max_pool, dtype=np.int32)
+    cand_sat = np.empty(max_pool, dtype=np.int32)
+    cand_cost = np.empty(max_pool, dtype=np.float64)
     sat_row_list = np.empty(max_claims, dtype=np.int32)
-    blk_f = np.empty(6, dtype=np.int32)
-    blk_old_c = np.empty(6, dtype=np.int32)
-    blk_new_c = np.empty(6, dtype=np.int32)
-    hop_victim = np.empty(6, dtype=np.int32)
-    hop_old_c = np.empty(6, dtype=np.int32)
-    hop_new_c = np.empty(6, dtype=np.int32)
-    blk_order = np.empty(6, dtype=np.int32)
-    g_cands = np.empty(12, dtype=np.int32)
+    blk_f = np.empty(8, dtype=np.int32)
+    blk_old_c = np.empty(8, dtype=np.int32)
+    blk_new_c = np.empty(8, dtype=np.int32)
+    hop_victim = np.empty(8, dtype=np.int32)
+    hop_old_c = np.empty(8, dtype=np.int32)
+    hop_new_c = np.empty(8, dtype=np.int32)
+    blk_order = np.empty(8, dtype=np.int32)
+    g_cands = np.empty(24, dtype=np.int32)
+    g_fsat = np.empty(24, dtype=np.int32)
     protected = np.zeros(n_flights, dtype=np.uint8)
     row_holders = np.empty(max(1, n_flights), dtype=np.int32)
 
-    for _rnd in range(3):
+    for _rnd in range(6):
         nu = 0
         for i in range(active_flights.shape[0]):
             u = int(active_flights[i])
@@ -719,13 +733,15 @@ def _csr_polish_unserved_multi(
             u = int(unserved_buf[ui])
             if int(sel[u]) >= 0:
                 continue
-            n_cands = _gather_want_cands(
-                u, benefit - 1e-9, col_cost, supp_offsets, supp_cols,
-                pool_offsets, pool_cols, cand_cols, 24, 12,
-            )
-            for ci in range(n_cands):
-                c_u = int(cand_cols[ci])
-                cand_cost[ci] = col_cost[c_u]
+            p_lo = int(pool_offsets[u])
+            p_hi = int(pool_offsets[u + 1])
+            n_cands = 0
+            for pi in range(p_lo, p_hi):
+                c_u = int(pool_cols[pi])
+                if col_cost[c_u] >= benefit - 1e-9:
+                    break
+                cand_cols[n_cands] = c_u
+                cand_cost[n_cands] = col_cost[c_u]
                 lo = int(csr_offsets[c_u])
                 hi = int(csr_offsets[c_u + 1])
                 ns = 0
@@ -733,7 +749,8 @@ def _csr_polish_unserved_multi(
                     r = int(csr_indices[k])
                     if loads[r] >= rem_cap[r]:
                         ns += int(loads[r] + 1 - rem_cap[r])
-                cand_sat[ci] = ns
+                cand_sat[n_cands] = ns
+                n_cands += 1
             for i in range(1, n_cands):
                 kc = cand_cols[i]
                 ks = cand_sat[i]
@@ -750,7 +767,8 @@ def _csr_polish_unserved_multi(
                 cand_sat[j + 1] = ks
                 cand_cost[j + 1] = kcost
 
-            for ci in range(n_cands):
+            n_try = n_cands if n_cands < 32 else 32
+            for ci in range(n_try):
                 c_u = int(cand_cols[ci])
                 c_lo = int(csr_offsets[c_u])
                 c_hi = int(csr_offsets[c_u + 1])
@@ -759,7 +777,7 @@ def _csr_polish_unserved_multi(
                 for k in range(c_lo, c_hi):
                     r = int(csr_indices[k])
                     if loads[r] >= rem_cap[r]:
-                        if int(loads[r] + 1 - rem_cap[r]) > 6:
+                        if int(loads[r] + 1 - rem_cap[r]) > 8:
                             over_blocked = True
                             break
                         if n_sat_rows >= sat_row_list.shape[0]:
@@ -810,7 +828,7 @@ def _csr_polish_unserved_multi(
                         still_need = need - covered
                         if still_need <= 0:
                             continue
-                        if n_cand_holders < still_need or n_blk + still_need > 6:
+                        if n_cand_holders < still_need or n_blk + still_need > 8:
                             too_many = True
                             break
                         # Prefer freeing blockers with more pool options on cap>1 rows.
@@ -889,15 +907,13 @@ def _csr_polish_unserved_multi(
                         continue
 
                     # 2. Try a 1-hop displacement g -> c_g ejecting a single non-protected flight h -> rep_h.
-                    n_gc = _gather_want_cands(
-                        g, col_cost[old_g] + rem_budget, col_cost, supp_offsets, supp_cols,
-                        pool_offsets, pool_cols, g_cands, 12, 6,
-                    )
-                    for gi in range(n_gc):
-                        c_g = int(g_cands[gi])
-                        delta_g = col_cost[c_g] - col_cost[old_g]
-                        if delta_g >= rem_budget:
-                            continue
+                    gp_lo2 = int(pool_offsets[g])
+                    gp_hi2 = int(pool_offsets[g + 1])
+                    n_gc = 0
+                    for pi in range(gp_lo2, gp_hi2):
+                        c_g = int(pool_cols[pi])
+                        if col_cost[c_g] - col_cost[old_g] >= rem_budget:
+                            break
                         glo = int(csr_offsets[c_g])
                         ghi = int(csr_offsets[c_g + 1])
                         fsat = -1
@@ -910,8 +926,16 @@ def _csr_polish_unserved_multi(
                                     break
                                 if fsat < 0:
                                     fsat = r
-                        if not ok1 or fsat < 0:
-                            continue
+                        if ok1 and fsat >= 0:
+                            g_cands[n_gc] = c_g
+                            g_fsat[n_gc] = fsat
+                            n_gc += 1
+                            if n_gc >= 24:
+                                break
+                    for gi in range(n_gc):
+                        c_g = int(g_cands[gi])
+                        delta_g = col_cost[c_g] - col_cost[old_g]
+                        fsat = int(g_fsat[gi])
                         nh = 0
                         r_lo = int(row_offsets[fsat])
                         r_hi = int(row_offsets[fsat + 1])
@@ -1099,9 +1123,9 @@ def _repair_unserved_submip(
     rem_cap: np.ndarray,
     *,
     deadline: float | None,
-    max_neighborhood: int = 32,
+    max_neighborhood: int = 48,
 ) -> tuple[np.ndarray, int]:
-    """Run a bounded sub-MIP over unserved flights and their conflict blockers.
+    """Run iterative clustered local sub-MIPs over unserved flights and blockers.
 
     Parameters
     ------------
@@ -1122,236 +1146,340 @@ def _repair_unserved_submip(
     - row_cols (np.ndarray): int32 row->column usable indices.
     - rem_cap (np.ndarray): int32 remaining row capacities.
     - deadline (float | None): optional ``time.perf_counter()`` cutoff.
-    - max_neighborhood (int): maximum flights admitted to the local MIP.
+    - max_neighborhood (int): maximum flights admitted per clustered sub-MIP.
 
     Return
     --------
     - output (tuple[np.ndarray, int]): ``(updated_sel, unserved_repaired_count)``.
     """
-    unserved = [int(f) for f in active_flights if int(sel[int(f)]) < 0]
-    if not unserved:
+    active_list = [int(f) for f in active_flights]
+    unserved_init = [f for f in active_list if int(sel[f]) < 0]
+    if not unserved_init:
         return sel, 0
-    if deadline is not None and time.perf_counter() + 0.02 >= deadline:
+    now = time.perf_counter()
+    if deadline is not None and now + 0.02 >= deadline:
         return sel, 0
 
+    want_s = min(4.0, 0.40 + 0.12 * max(0, len(unserved_init) - 1))
+    sub_deadline = now + want_s if deadline is None else min(deadline, now + want_s)
+
+    cur_sel = sel.copy()
     loads = np.zeros(rem_cap.shape[0], dtype=np.int32)
-    for c_raw in sel:
+    for c_raw in cur_sel:
         c = int(c_raw)
         if c >= 0:
             loads[csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]] += 1
 
-    unserved.sort(key=lambda f: (-regret[f], flight_ids[f]))
-    neighborhood: list[int] = list(unserved[:max_neighborhood])
-    in_nb: set[int] = set(neighborhood)
+    max_seed = min(4, max(1, max_neighborhood // 6))
+    threads_raw = os.environ.get("COLGEN_GUROBI_THREADS", "1") or "1"
+    try:
+        sub_threads = min(8, max(1, int(threads_raw)))
+    except ValueError:
+        sub_threads = 1
 
-    # 2-hop blocker expansion up to max_neighborhood flights.
-    frontier: list[int] = list(neighborhood)
-    for _hop in range(2):
-        if len(neighborhood) >= max_neighborhood or not frontier:
+    total_repaired = 0
+    exhausted_seeds: set[int] = set()
+
+    while time.perf_counter() + 0.03 < sub_deadline:
+        pending = [u for u in active_list if int(cur_sel[u]) < 0 and u not in exhausted_seeds]
+        if not pending:
             break
-        blocker_hits: Counter[int] = Counter()
-        for f_idx in frontier:
-            cands = list(supp_cols[f_idx][:6])
-            for c in best_cols[f_idx][:12]:
-                if c not in cands:
-                    cands.append(c)
-            for c in cands[:12]:
-                lo = int(csr_offsets[c])
-                hi = int(csr_offsets[c + 1])
-                for k in range(lo, hi):
-                    r = int(csr_indices[k])
+
+        sat_excess = np.maximum(loads - rem_cap + 1, 0)
+
+        def _col_excess(c: int) -> int:
+            return int(sat_excess[csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]].sum())
+
+        def _least_blocked_cols(f_idx: int, limit: int) -> list[int]:
+            supp_scored = sorted(
+                supp_cols[f_idx],
+                key=lambda c: (_col_excess(c), -objectives[c], c),
+            )[:6]
+            picked = list(supp_scored)
+            seen_lb = set(picked)
+            if len(picked) < limit:
+                pool_scored = sorted(
+                    ((_col_excess(c), idx, c) for idx, c in enumerate(best_cols[f_idx]) if c not in seen_lb),
+                    key=lambda item: (item[0], item[1]),
+                )
+                for _exc, _idx, c in pool_scored[: limit - len(picked)]:
+                    picked.append(c)
+            return picked
+
+        u0_cands: dict[int, list[int]] = {}
+        u0_min_sat: dict[int, int] = {}
+        for u in pending:
+            best_sat = 1 << 30
+            for c in best_cols[u]:
+                s = _col_excess(c)
+                if s < best_sat:
+                    best_sat = s
+                    if best_sat == 0:
+                        break
+            u0_min_sat[u] = best_sat if best_sat < (1 << 30) else 0
+        pending.sort(key=lambda u: (u0_min_sat[u], len(best_cols[u]), -regret[u], flight_ids[u]))
+        u0 = pending[0]
+
+        def _direct_blockers(f_idx: int) -> set[int]:
+            cands = u0_cands.get(f_idx)
+            if cands is None:
+                cands = _least_blocked_cols(f_idx, 24)
+                u0_cands[f_idx] = cands
+            hits: set[int] = set()
+            for c in cands:
+                for r_raw in csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]:
+                    r = int(r_raw)
                     if loads[r] < rem_cap[r]:
                         continue
-                    r_lo = int(row_offsets[r])
-                    r_hi = int(row_offsets[r + 1])
-                    for p in range(r_lo, r_hi):
-                        c_row = int(row_cols[p])
+                    for c_row_raw in row_cols[int(row_offsets[r]) : int(row_offsets[r + 1])]:
+                        c_row = int(c_row_raw)
                         g = int(col_flight[c_row])
-                        if int(sel[g]) == c_row and g not in in_nb:
-                            blocker_hits[g] += 1
-        if not blocker_hits:
-            break
-        slots = max_neighborhood - len(neighborhood)
-        added = sorted(
-            blocker_hits,
-            key=lambda g: (-blocker_hits[g], p_max[g], flight_ids[g]),
-        )[:slots]
-        neighborhood.extend(added)
-        in_nb.update(added)
-        frontier = added
+                        if int(cur_sel[g]) == c_row:
+                            hits.add(g)
+            return hits
 
-    res_cap = rem_cap.copy()
-    for f_idx in range(len(flight_ids)):
-        if f_idx in in_nb:
-            continue
-        c = int(sel[f_idx])
-        if c >= 0:
-            res_cap[csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]] -= 1
+        u0_blockers = _direct_blockers(u0)
+        co_scored: list[tuple[int, float, int, int]] = []
+        if max_seed > 1 and u0_blockers:
+            for v in pending[1:]:
+                shared = len(u0_blockers & _direct_blockers(v))
+                if shared > 0:
+                    co_scored.append((-shared, -regret[v], flight_ids[v], v))
+            co_scored.sort()
+        seed_unserved = [u0, *(item[3] for item in co_scored[: max_seed - 1])]
+        neighborhood: list[int] = list(seed_unserved)
+        in_nb: set[int] = set(neighborhood)
 
-    # Gather up to 32 residual-feasible columns per neighborhood flight (spatial diversity + support).
-    local_cols: list[int] = []
-    by_flight: dict[int, list[int]] = {}
-    by_row: dict[int, list[int]] = {}
-    for f_idx in neighborhood:
-        chosen_cols: list[int] = []
-        seen_c: set[int] = set()
-        cur = int(sel[f_idx])
-        if cur >= 0:
-            chosen_cols.append(cur)
-            seen_c.add(cur)
-        for c in supp_cols[f_idx]:
-            if c in seen_c:
+        # 2-hop served blocker expansion up to max_neighborhood (reserving >=5/6 slots for blockers).
+        frontier: list[int] = list(neighborhood)
+        for _hop in range(2):
+            if len(neighborhood) >= max_neighborhood or not frontier:
+                break
+            blocker_hits: Counter[int] = Counter()
+            for f_idx in frontier:
+                for c in _least_blocked_cols(f_idx, 16):
+                    for r_raw in csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]:
+                        r = int(r_raw)
+                        if loads[r] < rem_cap[r]:
+                            continue
+                        for c_row_raw in row_cols[int(row_offsets[r]) : int(row_offsets[r + 1])]:
+                            c_row = int(c_row_raw)
+                            g = int(col_flight[c_row])
+                            if int(cur_sel[g]) == c_row and g not in in_nb:
+                                blocker_hits[g] += 1
+            if not blocker_hits:
+                break
+            slots = max_neighborhood - len(neighborhood)
+            added = sorted(
+                blocker_hits,
+                key=lambda g: (-blocker_hits[g], p_max[g], flight_ids[g]),
+            )[:slots]
+            neighborhood.extend(added)
+            in_nb.update(added)
+            frontier = added
+
+        res_cap = rem_cap.copy()
+        for f_idx in range(len(flight_ids)):
+            if f_idx in in_nb:
                 continue
-            r_ids = csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]
-            if np.all(res_cap[r_ids] >= 1):
+            c = int(cur_sel[f_idx])
+            if c >= 0:
+                res_cap[csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]] -= 1
+
+        # Gather up to 48 residual-feasible columns per flight (support + spatial diversity + cheap + tail).
+        local_cols: list[int] = []
+        by_flight: dict[int, list[int]] = {}
+        by_row: dict[int, list[int]] = {}
+        for f_idx in neighborhood:
+            chosen_cols: list[int] = []
+            seen_c: set[int] = set()
+            cur = int(cur_sel[f_idx])
+            if cur >= 0:
+                chosen_cols.append(cur)
+                seen_c.add(cur)
+            supp_added = 0
+            for c in supp_cols[f_idx]:
+                if c in seen_c:
+                    continue
+                r_ids = csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]
+                if np.all(res_cap[r_ids] >= 1):
+                    chosen_cols.append(c)
+                    seen_c.add(c)
+                    supp_added += 1
+                    if supp_added >= 12 or len(chosen_cols) >= 48:
+                        break
+            by_path_count: Counter[tuple[tuple[int, int], ...]] = Counter()
+            div_added = 0
+            for c in best_cols[f_idx]:
+                if c in seen_c or div_added >= 16 or len(chosen_cols) >= 48:
+                    continue
+                sp = columns[c].cell_path
+                if by_path_count[sp] >= 3:
+                    continue
+                r_ids = csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]
+                if np.all(res_cap[r_ids] >= 1):
+                    chosen_cols.append(c)
+                    seen_c.add(c)
+                    by_path_count[sp] += 1
+                    div_added += 1
+            feas_rem = [
+                c
+                for c in best_cols[f_idx]
+                if c not in seen_c
+                and np.all(res_cap[csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]] >= 1)
+            ]
+            for c in feas_rem[:10]:
+                if len(chosen_cols) >= 48:
+                    break
                 chosen_cols.append(c)
                 seen_c.add(c)
-            if len(chosen_cols) >= 24:
-                break
-        by_path_count: Counter[tuple[tuple[int, int], ...]] = Counter()
-        for c in best_cols[f_idx]:
-            if c in seen_c:
+            tail_rem = feas_rem[10:]
+            if tail_rem and len(chosen_cols) < 48:
+                slots = min(10, 48 - len(chosen_cols))
+                if len(tail_rem) <= slots:
+                    tail_picks = tail_rem
+                elif slots == 1:
+                    tail_picks = [tail_rem[-1]]
+                else:
+                    idxs = [round(i * (len(tail_rem) - 1) / (slots - 1)) for i in range(slots)]
+                    tail_picks = [tail_rem[i] for i in idxs]
+                for c in tail_picks:
+                    if c not in seen_c:
+                        chosen_cols.append(c)
+                        seen_c.add(c)
+            if not chosen_cols:
                 continue
-            sp = columns[c].cell_path
-            if by_path_count[sp] >= 3:
-                continue
-            r_ids = csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]
-            if np.all(res_cap[r_ids] >= 1):
-                chosen_cols.append(c)
-                seen_c.add(c)
-                by_path_count[sp] += 1
-            if len(chosen_cols) >= 24:
-                break
-        for c in best_cols[f_idx]:
-            if len(chosen_cols) >= 32:
-                break
-            if c in seen_c:
-                continue
-            r_ids = csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]
-            if np.all(res_cap[r_ids] >= 1):
-                chosen_cols.append(c)
-                seen_c.add(c)
-        if not chosen_cols:
+            flist: list[int] = []
+            for c in chosen_cols:
+                local = len(local_cols)
+                local_cols.append(c)
+                flist.append(local)
+                for r in csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]:
+                    by_row.setdefault(int(r), []).append(local)
+            by_flight[f_idx] = flist
+
+        if not by_flight or len(local_cols) <= len(by_flight):
+            exhausted_seeds.update(seed_unserved)
             continue
-        flist: list[int] = []
-        for c in chosen_cols:
-            local = len(local_cols)
-            local_cols.append(c)
-            flist.append(local)
-            for r in csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]:
-                by_row.setdefault(int(r), []).append(local)
-        by_flight[f_idx] = flist
 
-    if not by_flight or len(local_cols) <= len(by_flight):
-        return sel, 0
+        patterns: dict[tuple[int, ...], int] = {}
+        for r, indices in by_row.items():
+            cap = int(res_cap[r])
+            if len({int(col_flight[local_cols[i]]) for i in indices}) <= cap:
+                continue
+            pat = tuple(indices)
+            prev = patterns.get(pat)
+            patterns[pat] = cap if prev is None else min(cap, prev)
 
-    patterns: dict[tuple[int, ...], int] = {}
-    for r, indices in by_row.items():
-        cap = int(res_cap[r])
-        if len({int(col_flight[local_cols[i]]) for i in indices}) <= cap:
-            continue
-        pat = tuple(indices)
-        prev = patterns.get(pat)
-        patterns[pat] = cap if prev is None else min(cap, prev)
-
-    if deadline is not None:
-        rem_s = deadline - time.perf_counter()
+        rem_s = sub_deadline - time.perf_counter()
         if rem_s <= 0.01:
-            return sel, 0
-        sub_budget = min(0.40, rem_s)
-    else:
-        sub_budget = 0.40
+            break
+        call_budget = min(0.45, max(0.03, rem_s))
 
-    n_vars = len(local_cols)
-    sub_obj = np.array([objectives[c] for c in local_cols], dtype=np.float64)
-    warm = np.array(
-        [1.0 if int(sel[int(col_flight[c])]) == c else 0.0 for c in local_cols],
-        dtype=np.float64,
-    )
-    x_sol: np.ndarray | None = None
-    if master.backend.name == "gurobi":
-        import gurobipy as gp
-
-        with gp.Model("bc-unserved-repair") as model:
-            model.Params.OutputFlag = 0
-            model.Params.Threads = 1
-            model.Params.Seed = master.seed
-            model.Params.MIPGap = 0.0
-            model.ModelSense = gp.GRB.MAXIMIZE
-            variables = [model.addVar(vtype=gp.GRB.BINARY, obj=float(val)) for val in sub_obj]
-            for indices in by_flight.values():
-                model.addConstr(
-                    gp.LinExpr([1.0] * len(indices), [variables[i] for i in indices]) <= 1.0
-                )
-            for pat, cap in patterns.items():
-                model.addConstr(
-                    gp.LinExpr([1.0] * len(pat), [variables[i] for i in pat]) <= float(cap)
-                )
-            for var, wval in zip(variables, warm):
-                var.Start = float(wval)
-            model.Params.TimeLimit = sub_budget
-            model.optimize()
-            if model.SolCount > 0:
-                x_sol = np.array([var.X for var in variables], dtype=np.float64)
-    else:
-        r_idx: list[int] = []
-        c_idx: list[int] = []
-        rhs_u: list[float] = []
-        for indices in by_flight.values():
-            row_id = len(rhs_u)
-            r_idx.extend([row_id] * len(indices))
-            c_idx.extend(indices)
-            rhs_u.append(1.0)
-        for pat, cap in patterns.items():
-            row_id = len(rhs_u)
-            r_idx.extend([row_id] * len(pat))
-            c_idx.extend(pat)
-            rhs_u.append(float(cap))
-        mat = csc_matrix((np.ones(len(r_idx)), (r_idx, c_idx)), shape=(len(rhs_u), n_vars))
-        lower = np.full(len(rhs_u), -math.inf, dtype=np.float64)
-        res = milp(
-            -sub_obj,
-            integrality=np.ones(n_vars, dtype=np.int32),
-            bounds=Bounds(0.0, 1.0),
-            constraints=LinearConstraint(mat, lower, np.asarray(rhs_u, dtype=np.float64)),
-            options={"time_limit": sub_budget, "mip_rel_gap": 0.0},
+        n_vars = len(local_cols)
+        sub_obj = np.array([objectives[c] for c in local_cols], dtype=np.float64)
+        warm = np.array(
+            [1.0 if int(cur_sel[int(col_flight[c])]) == c else 0.0 for c in local_cols],
+            dtype=np.float64,
         )
-        x_sol = res.x
+        x_sol: np.ndarray | None = None
+        if master.backend.name == "gurobi":
+            import gurobipy as gp
 
-    if x_sol is None or x_sol.shape != (n_vars,) or not np.all(np.isfinite(x_sol)):
-        return sel, 0
-
-    cand_sel = sel.copy()
-    old_nb_obj = 0.0
-    new_nb_obj = 0.0
-    old_served = 0
-    new_served = 0
-    for f_idx, indices in by_flight.items():
-        if int(sel[f_idx]) >= 0:
-            old_nb_obj += objectives[int(sel[f_idx])]
-            old_served += 1
-        picked = [local_cols[i] for i in indices if x_sol[i] > 0.5]
-        if len(picked) > 1:
-            return sel, 0
-        if picked:
-            cand_sel[f_idx] = picked[0]
-            new_nb_obj += objectives[picked[0]]
-            new_served += 1
+            with gp.Model("bc-unserved-repair") as model:
+                model.Params.OutputFlag = 0
+                model.Params.Threads = sub_threads
+                model.Params.Seed = master.seed
+                model.Params.MIPGap = 0.0
+                model.ModelSense = gp.GRB.MAXIMIZE
+                variables = [model.addVar(vtype=gp.GRB.BINARY, obj=float(val)) for val in sub_obj]
+                for indices in by_flight.values():
+                    model.addConstr(
+                        gp.LinExpr([1.0] * len(indices), [variables[i] for i in indices]) <= 1.0
+                    )
+                for pat, cap in patterns.items():
+                    model.addConstr(
+                        gp.LinExpr([1.0] * len(pat), [variables[i] for i in pat]) <= float(cap)
+                    )
+                for var, wval in zip(variables, warm):
+                    var.Start = float(wval)
+                model.Params.TimeLimit = call_budget
+                model.optimize()
+                if model.SolCount > 0:
+                    x_sol = np.array([var.X for var in variables], dtype=np.float64)
         else:
-            cand_sel[f_idx] = -1
+            r_idx: list[int] = []
+            c_idx: list[int] = []
+            rhs_u: list[float] = []
+            for indices in by_flight.values():
+                row_id = len(rhs_u)
+                r_idx.extend([row_id] * len(indices))
+                c_idx.extend(indices)
+                rhs_u.append(1.0)
+            for pat, cap in patterns.items():
+                row_id = len(rhs_u)
+                r_idx.extend([row_id] * len(pat))
+                c_idx.extend(pat)
+                rhs_u.append(float(cap))
+            mat = csc_matrix((np.ones(len(r_idx)), (r_idx, c_idx)), shape=(len(rhs_u), n_vars))
+            lower = np.full(len(rhs_u), -math.inf, dtype=np.float64)
+            res = milp(
+                -sub_obj,
+                integrality=np.ones(n_vars, dtype=np.int32),
+                bounds=Bounds(0.0, 1.0),
+                constraints=LinearConstraint(mat, lower, np.asarray(rhs_u, dtype=np.float64)),
+                options={"time_limit": call_budget, "mip_rel_gap": 0.0},
+            )
+            x_sol = res.x
 
-    if new_nb_obj <= old_nb_obj + 1e-9:
-        return sel, 0
+        if x_sol is None or x_sol.shape != (n_vars,) or not np.all(np.isfinite(x_sol)):
+            exhausted_seeds.update(seed_unserved)
+            continue
 
-    # Independently check full capacity feasibility before adopting the sub-MIP selection.
-    check_loads = np.zeros(rem_cap.shape[0], dtype=np.int32)
-    for c_raw in cand_sel:
-        c = int(c_raw)
-        if c >= 0:
-            check_loads[csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]] += 1
-    if np.any(check_loads > rem_cap):
-        return sel, 0
-    return cand_sel, max(0, new_served - old_served)
+        cand_sel = cur_sel.copy()
+        old_nb_obj = 0.0
+        new_nb_obj = 0.0
+        old_served = 0
+        new_served = 0
+        invalid_pick = False
+        for f_idx, indices in by_flight.items():
+            if int(cur_sel[f_idx]) >= 0:
+                old_nb_obj += objectives[int(cur_sel[f_idx])]
+                old_served += 1
+            picked = [local_cols[i] for i in indices if x_sol[i] > 0.5]
+            if len(picked) > 1:
+                invalid_pick = True
+                break
+            if picked:
+                cand_sel[f_idx] = picked[0]
+                new_nb_obj += objectives[picked[0]]
+                new_served += 1
+            else:
+                cand_sel[f_idx] = -1
+
+        if invalid_pick or new_nb_obj <= old_nb_obj + 1e-9:
+            exhausted_seeds.update(seed_unserved)
+            continue
+
+        check_loads = np.zeros(rem_cap.shape[0], dtype=np.int32)
+        for c_raw in cand_sel:
+            c = int(c_raw)
+            if c >= 0:
+                check_loads[csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]] += 1
+        if np.any(check_loads > rem_cap):
+            exhausted_seeds.update(seed_unserved)
+            continue
+
+        cur_sel = cand_sel
+        loads = check_loads
+        delta_served = new_served - old_served
+        if delta_served > 0:
+            total_repaired += delta_served
+            exhausted_seeds.clear()
+        else:
+            exhausted_seeds.add(u0)
+
+    return cur_sel, total_repaired
 
 
 def warm_bc_rounding_kernels() -> None:

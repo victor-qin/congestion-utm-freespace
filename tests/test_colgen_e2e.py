@@ -1145,23 +1145,112 @@ def test_bc_round_heuristic_2flight_swap_and_solve_zeta_stats() -> None:
         + m_chain.last_bc_round_stats["submip_repaired"]
     ) >= 1
 
-    # 7-blocker conflict (>6 blockers triggers Stage-2 sub-MIP fallback): Flight 0 needs 7 rows
-    # held by Flights 1..7, each having a costlier detour row. Sub-MIP repairs to 8/8 served.
-    sub_fids = tuple(range(8))
+    # 9-blocker conflict (>8 blockers triggers Stage-2 sub-MIP fallback): Flight 0 needs 9 rows
+    # held by Flights 1..9, each having a costlier detour row. Sub-MIP repairs to 10/10 served.
+    sub_fids = tuple(range(10))
     m_sub = RestrictedMaster(sub_fids, RowIndex(), ColGenParams(solver="highs", M=1000.0, n_heuristic_tries=2))
-    sub_rows = tuple(RowKey.cell(10 + i, 0, 0, 1) for i in range(7))
-    sub_alts = tuple(RowKey.cell(20 + i, 0, 0, 2) for i in range(7))
-    sub_cols = [Column(0, 0, 0, None, None, ((0, 0), (7, 0)), 2.0, frozenset(sub_rows))]
-    for i in range(7):
+    sub_rows = tuple(RowKey.cell(10 + i, 0, 0, 1) for i in range(9))
+    sub_alts = tuple(RowKey.cell(20 + i, 0, 0, 2) for i in range(9))
+    sub_cols = [Column(0, 0, 0, None, None, ((0, 0), (9, 0)), 2.0, frozenset(sub_rows))]
+    for i in range(9):
         sub_cols.append(Column(i + 1, 0, 0, None, None, ((i, 0), (i + 1, 0)), 1.0, frozenset({sub_rows[i]})))
         sub_cols.append(Column(i + 1, 2, 0, None, None, ((i, 0), (i + 2, 0)), 6.0, frozenset({sub_alts[i]})))
     m_sub.add_columns(sub_cols)
     m_sub.materialize_rows((*sub_rows, *sub_alts))
-    x_sub = np.array([0.0] + [1.0, 0.0] * 7)
+    x_sub = np.array([0.0] + [1.0, 0.0] * 9)
     bc_sub = m_sub.bc_round_heuristic(x_sub, np.random.default_rng(0), n_tries=2)
     assert m_sub.is_claim_feasible(bc_sub)
-    assert len(bc_sub) == 8 and 0 in bc_sub
+    assert len(bc_sub) == 10 and 0 in bc_sub
     assert m_sub.last_bc_round_stats["submip_repaired"] == 1
+
+    # High-density late-ladder & >max_neighborhood unserved blocker-reservation regressions:
+    # (a) 15 independent unserved flights (> max_neighborhood=12) each blocked by 1 served flight
+    #     whose only residual-feasible escape sits at tail index #35 (>32);
+    from freespace_sim.planner.colgen.bc_rounding import _build_row_to_cols_csr, _repair_unserved_submip
+
+    n_cl = 15
+    cl_rows = tuple(RowKey.cell(300 + i, 0, 0, 1) for i in range(n_cl))
+    cl_late = tuple(RowKey.cell(400 + i, 0, 0, 2) for i in range(n_cl))
+    cl_occ = tuple(RowKey.cell(500 + j, 0, 0, 3) for j in range(34))
+    m_clust = RestrictedMaster(
+        tuple(range(2 * n_cl)),
+        RowIndex(),
+        ColGenParams(solver="highs", M=1000.0, n_heuristic_tries=2),
+        fixed_loads=Counter(cl_occ),
+    )
+    unserved_c: list[int] = []
+    blocker_best: list[list[int]] = []
+    init_sel = np.full(2 * n_cl, -1, dtype=np.int32)
+    for i in range(n_cl):
+        c_u = m_clust.add_column(Column(i, 0, 0, None, None, ((i, 0), (i + 1, 0)), 2.0, frozenset({cl_rows[i]})))
+        unserved_c.append(c_u)
+        # Served blocker flight has cheap holding col 0 on cl_rows[i], 34 blocked cols, and #35 free late col.
+        b_fid = n_cl + i
+        b_pool: list[int] = []
+        c_hold = m_clust.add_column(Column(b_fid, 0, 0, None, None, ((b_fid, 0), (b_fid + 1, 0)), 1.0, frozenset({cl_rows[i]})))
+        init_sel[b_fid] = c_hold
+        b_pool.append(c_hold)
+        for j in range(34):
+            b_pool.append(
+                m_clust.add_column(
+                    Column(b_fid, 1 + j, 0, None, None, ((b_fid, 0), (b_fid + 2, j)), 5.0 + 0.1 * j, frozenset({cl_occ[j]}))
+                )
+            )
+        b_pool.append(
+            m_clust.add_column(Column(b_fid, 40, 0, None, None, ((b_fid, 0), (b_fid + 3, 0)), 15.0, frozenset({cl_late[i]})))
+        )
+        blocker_best.append(b_pool)
+    m_clust.materialize_rows((*cl_rows, *cl_late, *cl_occ))
+    c_off, c_idx, c_flt, c_obj, _ = m_clust._csr_arrays()
+    rcap = m_clust._initial_rem_caps()
+    usable_cl = np.ones(len(m_clust._columns), dtype=np.uint8)
+    r_off, r_cols = _build_row_to_cols_csr(int(rcap.shape[0]), c_off, c_idx, usable_cl)
+    best_all = [[unserved_c[i]] for i in range(n_cl)] + blocker_best
+    supp_all = [[best_all[f][0]] for f in range(2 * n_cl)]
+    clust_sel, clust_rep = _repair_unserved_submip(
+        m_clust,
+        init_sel,
+        np.arange(2 * n_cl, dtype=np.int32),
+        m_clust._columns,
+        list(c_obj),
+        best_all,
+        supp_all,
+        [1.0] * (2 * n_cl),
+        [10.0] * (2 * n_cl),
+        m_clust.flight_ids,
+        c_off,
+        c_idx,
+        c_flt,
+        r_off,
+        r_cols,
+        rcap,
+        deadline=time.perf_counter() + 10.0,
+        max_neighborhood=12,
+    )
+    assert clust_rep == n_cl
+    assert all(int(clust_sel[f]) >= 0 for f in range(2 * n_cl))
+
+    # (b) End-to-end bc_round_heuristic finds late column beyond index 24 and resolves 9-blocker conflict.
+    # Give Flight 0 one 9-blocker path whose blockers hold rows 0..8 and have detour rows 9..17, plus Flight 18
+    # needing column index #35 (past 35 cheaper blocked columns holding row 0) solved after fixing the 9 blockers.
+    big_fids = tuple(range(10))
+    m_big = RestrictedMaster(big_fids, RowIndex(), ColGenParams(solver="highs", M=1000.0, n_heuristic_tries=2))
+    r_blk9 = tuple(RowKey.cell(600 + i, 0, 0, 1) for i in range(9))
+    r_det9 = tuple(RowKey.cell(700 + i, 0, 0, 2) for i in range(9))
+    r_tail_free = RowKey.cell(750, 0, 0, 4)
+    # Flight 0..8: 9 served blockers with cheap r_blk9[i] and detour r_det9[i]; Flight 9: 35 blocked cols then free tail #35 + alternate 9-blocker path.
+    m_big.add_column(Column(9, 0, 0, None, None, ((9, 0), (9, 9)), 2.0, frozenset(r_blk9)))
+    for j in range(1, 35):
+        m_big.add_column(Column(9, j, 0, None, None, ((9, 0), (9, 10 + j)), 3.0 + 0.1 * j, frozenset({r_blk9[0], r_blk9[1]})))
+    m_big.add_column(Column(9, 36, 0, None, None, ((9, 0), (9, 99)), 20.0, frozenset({r_tail_free})))
+    for i in range(9):
+        m_big.add_column(Column(i, 0, 0, None, None, ((i, 0), (i + 1, 0)), 1.0, frozenset({r_blk9[i]})))
+        m_big.add_column(Column(i, 1, 0, None, None, ((i, 0), (i + 2, 0)), 6.0, frozenset({r_det9[i]})))
+    m_big.materialize_rows((*r_blk9, *r_det9, r_tail_free))
+    x_big = np.array([0.0] * 36 + [1.0, 0.0] * 9)
+    bc_big = m_big.bc_round_heuristic(x_big, np.random.default_rng(0), n_tries=2)
+    assert m_big.is_claim_feasible(bc_big)
+    assert len(bc_big) == 10 and 9 in bc_big
 
     # Batch add_columns + cached _row_sort_key match add_column sequentially bit-for-bit.
     from freespace_sim.planner.colgen.master import _row_sort_key

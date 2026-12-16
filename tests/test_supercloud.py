@@ -27,9 +27,10 @@ RUN_DIR = "/home/gridsan/u/agent-runs/runs/r1"
 # Two agent jobs holding 40 cores and 1 GPU, plus the user's own job, which caps must ignore:
 # counting it (48 cores, 2 GPUs) would refuse even the default request below.
 SQUEUE = "\n".join([
-    "101|agent-20261111T000000Z-a|20|gres/gpu:volta:1|RUNNING",
-    "102|agent-20261111T000001Z-b|20|N/A|PENDING",
-    "103|my|own|job|48|gpu:volta:2|RUNNING",
+    "101|agent-20261111T000000Z-a|20:1:xeon-g6-volta|gres/gpu:volta:1|RUNNING",
+    "102|agent-20261111T000001Z-b|20:1:xeon-p8|N/A|PENDING",
+    "103|my|own|job|48:1:xeon-g6-volta|gpu:volta:2|RUNNING",
+    "104|manual-garbage|notanint|N/A|RUNNING",
 ])
 
 
@@ -62,7 +63,10 @@ MULTI_CFG = replace(CFG, caps=MULTI_CAPS)
      replace(CFG, caps=replace(MULTI_CAPS, max_nodes_per_job=4, max_cores_per_job=100)),
      "cores per job"),
     (_req(nodes=1, cores=49), MULTI_CFG, "at most 48 cores per node"),
+    (_req(gpus=1, cores=41), MULTI_CFG, "at most 40 cores per node"),
     (_req(nodes=2, gpus=1, cores=20), MULTI_CFG, "multi-node GPU"),
+    (_req(gpus=3), replace(CFG, caps=replace(CAPS, max_gpus_per_job=4, max_gpus_total=4)),
+     "at most 2 GPUs per node"),
     (_req(nodes=0, cores=8), MULTI_CFG, "nodes must be >= 1"),
     (_req(module="os"), CFG, "not allowed"),
     (_req(name="../x"), CFG, "name"),
@@ -276,7 +280,7 @@ def test_concurrent_submits_from_two_clones_cannot_exceed_caps(tmp_path, monkeyp
     trees = {"one": main, "two": clone}
     expected = {"one": "committed\n", "two": "uncommitted in clone\n"}
 
-    queue = ["101|agent-old|8|N/A|RUNNING"]  # one live agent job; max_jobs=2 leaves one slot
+    queue = ["101|agent-old|8:1:xeon-p8|N/A|RUNNING"]  # one live agent job; max_jobs=2 -> 1 slot
     removed = []
     guard = threading.Lock()
     both_uploading = threading.Barrier(2)
@@ -291,7 +295,9 @@ def test_concurrent_submits_from_two_clones_cannot_exceed_caps(tmp_path, monkeyp
             if words[:2] == ["rm", "-rf"]:
                 removed.append(shlex.split(command)[2])
             if words[0] == "sbatch":
-                queue.append(f"{200 + len(queue)}|{words[words.index('-J') + 1]}|8|N/A|PENDING")
+                queue.append(
+                    f"{200 + len(queue)}|{words[words.index('-J') + 1]}|8:1:xeon-p8|N/A|PENDING"
+                )
                 return queue[-1].split("|")[0] + "\n"
         return ""
 
@@ -371,7 +377,7 @@ def test_failed_sbatch_never_orphans_a_queued_job(tmp_path, monkeypatch, queued,
 
 def test_gpu_probe_respects_caps_and_is_cancelled_when_interrupted(monkeypatch, capsys):
     commands = []
-    queue = "101|agent-a|20|gpu:volta:2|RUNNING"  # every GPU the caps allow is in use
+    queue = "101|agent-a|20:1:xeon-g6-volta|gpu:volta:2|RUNNING"  # all allowed GPUs in use
 
     def fake_ssh(cfg, command, **_):
         commands.append(command)
@@ -454,3 +460,93 @@ def test_sigterm_during_submit_leaves_nothing_half_recorded(tmp_path, moment):
     else:
         assert "submitted run" in out and "job 555" in out
         assert refs and not removed and json.loads(ledger.read_text())["job_id"] == "555"
+
+
+FULL_ALLOC_CAPS = sc.Caps(
+    max_nodes_per_job=4, max_cores_per_job=192, max_gpus_per_job=2, max_hours_per_job=48,
+    max_jobs=8, max_cores_total=384, max_gpus_total=4,
+)
+
+
+@pytest.mark.parametrize("rows, caps, slot_kw, expected_cap, expected_avail", [
+    ((), FULL_ALLOC_CAPS, {}, 8, 8),
+    ((), FULL_ALLOC_CAPS, {"nodes": 2, "cores": 48}, 4, 4),
+    ((), FULL_ALLOC_CAPS, {"gpus": 1}, 4, 4),
+    # Agent + manual jobs on xeon-p8: [caps] ignores manual jobs; available yields to them.
+    (("101|agent-a|48:1:xeon-p8|N/A|RUNNING", "102|agent-b|48:1:xeon-p8|N/A|PENDING",
+      "103|manual-1|48:1:xeon-p8|N/A|RUNNING", "104|man|pipe|96:2:xeon-p8|N/A|RUNNING"),
+     FULL_ALLOC_CAPS, {"cores": 48}, 6, 3),
+    # Lowered agent cap (192 cores = 4 nodes) is NOT double-subtracted when 4 manual nodes run.
+    (tuple(f"12{i}|man|48:1:xeon-p8|N/A|RUNNING" for i in range(4)),
+     replace(FULL_ALLOC_CAPS, max_cores_total=192), {"cores": 48}, 4, 4),
+    # Manual xeon-p8 saturation (384 cores) does not block idle xeon-g6-volta GPU slots.
+    (tuple(f"15{i}|man_cpu|48:1:xeon-p8|N/A|RUNNING" for i in range(8)),
+     FULL_ALLOC_CAPS, {"gpus": 1}, 4, 4),
+    # Cross-partition isolation: agent GPU + jupyter-cpu do not double-count against manual xeon-p8.
+    (("160|agent-gpu|20:1:xeon-g6-volta|gres/gpu:volta:1|RUNNING",
+      *(f"16{i}|man_cpu|48:1:xeon-p8|N/A|RUNNING" for i in range(1, 8)),
+      "169|sys/jupyter|4:1:jupyter-cpu|N/A|RUNNING"),
+     FULL_ALLOC_CAPS, {"cores": 48}, 7, 1),
+    # Packed array tasks (4 x 10 = 40 cores on 1 node) leave 7 whole 48-core nodes.
+    (tuple(f"200_{i}|arr|10:1:xeon-p8|N/A|PENDING" for i in range(4)),
+     FULL_ALLOC_CAPS, {"cores": 48}, 8, 7),
+    # Node fragmentation (`supercloud_array.sh -c 30`): 8 x 30-core tasks leave 0 whole 48-c nodes.
+    (tuple(f"250_{i}|arr30|30:1:xeon-p8|N/A|RUNNING" for i in range(8)),
+     FULL_ALLOC_CAPS, {"cores": 48}, 8, 0),
+    # Multi-partition pending (`-p debug-cpu,xeon-p8`) + COMPLETING teardown (`0:0` and `48:0`).
+    (("260|multi_p|48:1:debug-cpu,xeon-p8|N/A|PENDING",
+      "261|done_0|0:0:xeon-g6-volta|gpu:volta:1|COMPLETING",
+      "262|done_skew|48:0:xeon-p8|N/A|COMPLETING"),
+     FULL_ALLOC_CAPS, {"cores": 48}, 8, 6),
+    # Four 40-core 0-GPU manual jobs saturate xeon-g6-volta's 4-node (160-core) GrpTRES pool.
+    (tuple(f"270_{i}|vcpu|40:1:xeon-g6-volta|N/A|RUNNING" for i in range(4)),
+     FULL_ALLOC_CAPS, {"gpus": 1}, 4, 0),
+    # Multi-node manual GPU (`%b * %D`): 2 nodes x 2 V100 = 4 GPUs used of 8-GPU GrpTRES -> 4 free;
+    # adding a 3-GPU pair (total 7 of 8 GPUs used) leaves 1 available GPU slot.
+    (("301|ddp|80:2:xeon-g6-volta|gres/gpu:volta:2|RUNNING",
+      "302|train|40:1:xeon-g6-volta|gpu:volta:2|RUNNING",
+      "303|eval|20:1:xeon-g6-volta|gpu:volta:1|RUNNING"),
+     FULL_ALLOC_CAPS, {"gpus": 1}, 4, 1),
+])
+def test_compute_capacity_tracks_agent_and_user_headroom(
+    rows, caps, slot_kw, expected_cap, expected_avail
+):
+    jobs = sc.parse_squeue("\n".join(rows), include_user=True)
+    cap = sc.compute_capacity(caps, jobs, **slot_kw)
+    assert cap["cap_headroom"]["slots"] == expected_cap
+    assert cap["available"]["slots"] == expected_avail <= expected_cap
+
+
+@pytest.mark.parametrize("bad_kw, match", [
+    ({"nodes": 0}, "nodes must be >= 1"),
+    ({"nodes": 5}, "nodes per job"),
+    ({"nodes": 2, "gpus": 2}, "multi-node GPU"),
+    ({"cores": 49}, r"at most 48 cores per node \(got --cores 49\); use --nodes N"),
+    ({"gpus": 1, "cores": 41}, r"at most 40 cores per node \(got --cores 41\)$"),
+])
+def test_capacity_validation_and_cli(monkeypatch, capsys, bad_kw, match):
+    with pytest.raises(sc.SuperCloudError, match=match):
+        sc.compute_capacity(FULL_ALLOC_CAPS, [], **bad_kw)
+    with pytest.raises(sc.SuperCloudError, match="unexpected squeue line"):
+        sc.parse_squeue("101|agent-x|-48:1:xeon-p8|N/A|RUNNING")
+
+    squeue_out = "\n".join([
+        "101|agent-a|48:1:xeon-p8|N/A|RUNNING",
+        "102_0|arr|48:1:xeon-p8|N/A|PENDING",
+        "102_1|arr|48:1:xeon-p8|N/A|COMPLETING",
+        "103|jupyter|4:1:jupyter-cpu|N/A|RUNNING",
+        "104|gpu_ddp|120:3:xeon-g6-volta|gres/gpu:volta:2|RUNNING",
+    ])
+    seen = []
+    monkeypatch.setattr(sc, "load_config", lambda _: replace(CFG, caps=FULL_ALLOC_CAPS))
+    monkeypatch.setattr(sc, "_ssh", lambda cfg, cmd, **_: (seen.append(cmd), squeue_out)[1])
+
+    assert sc.main(["capacity", "--json"]) == 0
+    assert any("squeue -r " in c and "%C:%D:%P" in c for c in seen)
+    data = json.loads(capsys.readouterr().out)
+    assert data["agent"] == {"jobs": 1, "running": 1, "pending": 0, "cores": 48, "gpus": 0}
+    assert data["user"] == {"jobs": 4, "running": 2, "pending": 1, "cores": 220, "gpus": 6}
+    assert data["cap_headroom"] == {"jobs": 7, "cores": 336, "gpus": 4, "slots": 7}
+    assert data["available"] == {"cores": 240, "gpus": 2, "slots": 5}
+    assert sc.main(["capacity"]) == 0
+    assert "available:    240 cores, 2 gpus, 5 slots" in capsys.readouterr().out

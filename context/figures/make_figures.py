@@ -2868,6 +2868,134 @@ def fig_zeta_arrival_bound(data_path: str) -> None:
     _save(fig, "zeta_arrival_bound")
 
 
+def fig_zeta_spatial_density() -> None:
+    """Compare spatial search and delayed departure options on matched SuperCloud runs.
+
+    Parameters
+    ------------
+    - None. The adjacent CSV records one row per run before the rebase onto PR #182.
+
+    Return
+    --------
+    - output (None): writes zeta_spatial_density.png beside the source data.
+    """
+    import csv
+    from pathlib import Path
+
+    with Path(__file__).with_name("zeta_spatial_density.csv").open() as source:
+        rows = {(r["scenario"], r["walk"], int(r["seed"]), int(r["steps"]), r["obstacle_mode"]): r
+                for r in csv.DictReader(source)}
+    walks = ("forward_long", "prim433", "prim520")
+    pairs = [(walk, seed) for walk in walks for seed in range(3)]
+    changes = np.array([
+        [100 * (float(rows["w60_d2", walk, seed, steps, "br"][metric]) /
+                float(rows["w60_d2", walk, seed, 20, "br"][metric]) - 1)
+         for metric in ("total_cost", "solve_s") for steps in (10, 15)]
+        for walk, seed in pairs
+    ])
+    fig = plt.figure(figsize=(11, 16.8), facecolor="white")
+    ax = fig.add_axes([0, 0, 1, 1], xlim=(0, 1000), ylim=(1060, -460))
+    ax.axis("off")
+    ink, muted, line = "#152f42", "#476073", "#d4dfe5"
+    teal, rust = "#016b67", "#a33b13"
+
+    def label(x, y, value, size=12, *, color=ink, bold=False, align="left"):
+        """Keep text aligned to the same baseline within each row."""
+        ax.text(x, y, value, fontsize=size, color=color, weight="bold" if bold else "normal",
+                ha=align, va="center")
+
+    def rule(y):
+        """Separate groups while keeping comparable numbers close together."""
+        ax.plot([34, 966], [y, y], color=line, lw=1, zorder=0)
+
+    label(34, -426, "ZETA*    /    SPATIAL ROUTE DIVERSITY     •     45 SUPERCLOUD RUNS",
+          10.5, color=teal, bold=True)
+    label(34, -382, "Detours cut cost in all 9 comparisons", 22, bold=True)
+    label(34, -343, "Turning on parallel initialization and best-response searches reduced cost by "
+          "3.9–16.9%. Eight solves took longer.", 11.2, color=muted)
+    rule(-313)
+    label(34, -279, "Spatial search off vs. on", 16, bold=True)
+    label(966, -279, "20 steps   /   seed 0   /   all flights served", 11.5, color=muted, align="right")
+    label(530, -238, "Total cost", 12, bold=True, align="center")
+    label(842, -238, "Solve time (s)", 12, bold=True, align="center")
+    label(34, -207, "Scenario", 11, bold=True, color=muted)
+    label(216, -207, "Walk", 11, bold=True, color=muted)
+    xs = (465, 554, 659, 769, 853, 966)
+    for x, name in zip(xs, ("Off", "On", "Change") * 2):
+        label(x, -207, name, 11, color=muted, bold=True, align="right")
+    for group, (scenario, title) in enumerate((
+        ("steady2p5m", "steady2p5m"), ("legacy400", "legacy400"), ("w60_d2", "2×  •  60 s"),
+    )):
+        y = -170 + group * 106
+        label(34, y + 7, title, 12, bold=True)
+        count = rows[scenario, walks[0], 0, 20, "off"]["flights"]
+        label(34, y + 37, f"{count} flights", 11, color=muted)
+        for i, walk in enumerate(walks):
+            baseline, spatial = (rows[scenario, walk, 0, 20, mode] for mode in ("off", "br"))
+            label(216, y + i * 32, walk, 11.5)
+            for j, metric in enumerate(("total_cost", "solve_s")):
+                off, on = float(baseline[metric]), float(spatial[metric])
+                label(xs[3 * j], y + i * 32, f"{off:,.0f}", 11.5, align="right")
+                label(xs[3 * j + 1], y + i * 32, f"{on:,.0f}", 11.5, align="right")
+                label(xs[3 * j + 2], y + i * 32, f"{on / off - 1:+.1%}", 11.5, align="right",
+                      color=teal if on < off else rust, bold=True)
+    rule(143)
+    label(34, 175, "2× density   /   716 flights in 150 seconds", 16, bold=True)
+    label(966, 175, "forward_long   /   seed 0", 11.5, color=muted, align="right")
+    label(34, 207, "Spatial search stays on in both tests below. Each step adds a delayed departure option.",
+          11.5, color=muted)
+    for x, title in [(34, "Steps"), (153, "Flights denied"), (603, "Served"),
+                     (778, "Total cost"), (966, "Solve time")]:
+        label(x, 242, title, 11, color=muted, bold=True, align="left" if x < 500 else "right")
+    for i, steps in enumerate((10, 15, 20)):
+        r = rows["w150_d2", "forward_long", 0, steps, "br"]
+        y = 277 + i * 36
+        denied = int(r["flights"]) - int(r["served"])
+        label(34, y, steps, 13, bold=True)
+        ax.barh(y, denied * 14, left=153, height=21, color=teal if steps == 20 else "#6689a5")
+        label(165 + denied * 14, y, denied, 12, bold=True)
+        label(603, y, r["served"], 13, align="right", bold=steps == 20)
+        label(778, y, f'{float(r["total_cost"]):,.0f}', 13, align="right")
+        label(966, y, f'{float(r["solve_s"])/60:.1f} min', 13, align="right")
+    label(34, 389, "Each denial cost 10,000. All three final integer solves hit the 600 s limit "
+          "without proving optimality.", 11.5, color=muted)
+    rule(416)
+    label(34, 451, "2× density   /   60-second windows", 16, bold=True)
+    label(966, 451, "All flights served in 27 of 27 runs", 11.5, color=teal, bold=True, align="right")
+    label(34, 487, "Change from 20 steps on the same walk and seed. Negative values mean less time "
+          "or lower cost.", 11.5, color=muted)
+    centers = (449, 588, 752, 891)
+    label(518, 530, "Total cost", 12, bold=True, align="center")
+    label(821, 530, "Solve time", 12, bold=True, align="center")
+    label(34, 562, "Walk", 11, color=muted, bold=True)
+    for x, name in zip((232, 319, *centers), ("Seed", "Flights", "10 steps", "15 steps",
+                                             "10 steps", "15 steps")):
+        label(x, 562, name, 11, color=muted, align="center", bold=True)
+    # Use a separate colour scale per metric. All percentages use the matching 20-step run.
+    scales = np.repeat(np.max(abs(changes).reshape(-1, 2, 2), axis=(0, 2)), 2)
+    for i, (walk, seed) in enumerate(pairs):
+        y = 598 + 36 * i + 10 * (i // 3)
+        if seed == 0:
+            label(34, y + 36, walk, 12, bold=True)
+        label(232, y, seed, align="center")
+        label(319, y, rows["w60_d2", walk, seed, 20, "br"]["flights"], align="center")
+        for j, (x, value) in enumerate(zip(centers, changes[i])):
+            color = teal if value < 0 else rust
+            ax.add_patch(Rectangle((x - 68, y - 17), 136, 34, color=color,
+                                   alpha=.06 + .24 * abs(value) / scales[j], lw=0))
+            label(x, y, format(value / 100, "+.2%" if j < 2 else "+.1%"),
+                  color=color, align="center")
+    rule(936)
+    label(34, 964, "Mean of nine comparisons", 12, bold=True)
+    for j, (x, value) in enumerate(zip(centers, changes.mean(axis=0))):
+        label(x, 964, format(value / 100, "+.2%" if j < 2 else "+.1%"), 13,
+              bold=True, align="center", color=teal if value < 0 else rust)
+    rule(994)
+    label(34, 1027, "MIT SuperCloud   /   Dec 2026   /   Before rebase onto PR #182   /   "
+          "Zero collisions or capacity violations", 10.5, color=muted)
+    _save(fig, "zeta_spatial_density")
+
+
 FIGURES = (
     fig_enroute_rulers, fig_corridor_box_extension, fig_exit_radius, fig_segment_overlaps_column,
     fig_fold_corners, fig_altitude_ladder, fig_segment_frame, fig_hub_placement,
@@ -2879,6 +3007,7 @@ FIGURES = (
     fig_od_hop_ellipse, fig_pricing_dag, fig_label_dp_dominance, fig_completion_envelope,
     fig_cg_loop, fig_pricing_pool_schedule, fig_pricing_pool_tail_stealing,
     fig_colgen_certificate_reuse,
+    fig_zeta_spatial_density,
     fig_fix_own_column_interior, fig_fix_parked_aircraft_pad, fig_fix_return_ground_hold,
 )
 

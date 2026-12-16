@@ -14,7 +14,7 @@ from ...types import (
     Vec,
     as_terminal,
 )
-from ...volumes import ground_dwell_reservation
+from ...volumes import Volume4D, ground_dwell_reservation
 from ..route_geometry import (
     _index_field as _index_field,
     _selected_lane as _selected_lane,
@@ -269,13 +269,7 @@ def column_to_intent(
             "customer destination (dest_terminal is None)"
         )
     turnaround = cfg.turnaround_s if req.turnaround_s is None else req.turnaround_s
-    out_req = replace(
-        req,
-        return_to_origin=False,
-        turnaround_s=0.0,
-        parked_since_s=None,
-        pad_hold_after_s=0.0,
-    )
+    out_req = _outbound_request(req)
     out_col = Column(
         flight_id=col.flight_id,
         departure_step=col.departure_step,
@@ -294,18 +288,7 @@ def column_to_intent(
 
     landed = float(max(v.t_end for v in out_intent.volumes))
     assert col.return_departure_step is not None
-    back_req = replace(
-        req,
-        origin=req.dest,
-        dest=req.origin,
-        origin_terminal=req.dest_terminal,
-        dest_terminal=req.origin_terminal,
-        t_departure=landed + turnaround,
-        return_to_origin=False,
-        turnaround_s=0.0,
-        parked_since_s=landed,
-        pad_hold_after_s=0.0,
-    )
+    back_req = _return_request(req, landed, landed + turnaround)
     back_col = Column(
         flight_id=col.flight_id,
         departure_step=col.return_departure_step,
@@ -322,18 +305,75 @@ def column_to_intent(
     if not back_intent.accepted or not back_intent.volumes:
         return replace(back_intent, request=req, solve_time_s=solve_share_s)
 
-    leaves = float(back_intent.volumes[0].t_start)
-    parked_s = leaves - landed
-    if parked_s < -1e-9:
+    joined = _join_round_trip(req, cfg, out_intent, back_intent, landed, solve_share_s)
+    if joined is None:
+        leaves = float(back_intent.volumes[0].t_start)
         raise ValueError(
             f"flight {req.flight_id}: return leg takeoff ({leaves:.1f}s) precedes outbound "
             f"landing release ({landed:.1f}s)"
         )
+    return joined[0]
+
+
+def _outbound_request(req: FlightRequest) -> FlightRequest:
+    """Strip itinerary holds when translating the outbound leg alone."""
+    return replace(
+        req,
+        return_to_origin=False,
+        turnaround_s=0.0,
+        parked_since_s=None,
+        pad_hold_after_s=0.0,
+    )
+
+
+def _return_request(req: FlightRequest, landed: float, departure_s: float) -> FlightRequest:
+    """Reverse endpoints and anchor the return request to the actual landing release."""
+    return replace(
+        req,
+        origin=req.dest,
+        dest=req.origin,
+        origin_terminal=req.dest_terminal,
+        dest_terminal=req.origin_terminal,
+        t_departure=departure_s,
+        return_to_origin=False,
+        turnaround_s=0.0,
+        parked_since_s=landed,
+        pad_hold_after_s=0.0,
+    )
+
+
+def _join_round_trip(
+    req: FlightRequest,
+    cfg: SimConfig,
+    out_intent: OperationalIntent,
+    back_intent: OperationalIntent,
+    landed: float,
+    solve_share_s: float = 0.0,
+) -> tuple[OperationalIntent, list[Volume4D]] | None:
+    """Compose two accepted legs and reserve the pad until physical takeoff.
+
+    Parameters
+    ------------
+    - req (FlightRequest): original round-trip request.
+    - cfg (SimConfig): pad geometry.
+    - out_intent, back_intent (OperationalIntent): accepted outbound and return legs.
+    - landed (float): release time of the final outbound volume.
+    - solve_share_s (float): solver time attributed to this itinerary.
+
+    Return
+    --------
+    - output (tuple | None): full intent and added pad volumes, or None for overlapping legs.
+    """
+    assert back_intent.volumes
+    # Buffered cruise boxes can start before takeoff. The first cylinder owns this boundary.
+    parked_s = float(back_intent.volumes[0].t_start) - landed
+    if parked_s < -1e-9:
+        return None
     dwell = []
     if parked_s > 1e-9:
         dwell = [ground_dwell_reservation(req.dest, landed, parked_s, cfg)]
 
-    return OperationalIntent(
+    composed = OperationalIntent(
         request=req,
         status=out_intent.status,
         volumes=[*(out_intent.volumes or []), *dwell, *(back_intent.volumes or [])],
@@ -349,3 +389,4 @@ def column_to_intent(
         planner="colgen",
         solve_time_s=solve_share_s,
     )
+    return composed, dwell

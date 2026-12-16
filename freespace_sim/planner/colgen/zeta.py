@@ -523,6 +523,72 @@ def synthesize_shifted_columns(
     return tuple(shifted)
 
 
+def _ladder_columns(
+    graph: RouteGraph,
+    anchors: Sequence[Column],
+    known_columns: Sequence[Column],
+    model: CostModel,
+    params: ColGenParams,
+    duals: Mapping[RowKey, float],
+    pi_f: float,
+    forbidden_rows: AbstractSet[RowKey],
+    deadline: float | None,
+) -> tuple[Column, ...]:
+    """Build micro-ladder shifts around improving anchors, skipping anchors and known columns.
+
+    Parameters
+    ------------
+    - graph (RouteGraph): flight graph owning canonical validation.
+    - anchors (Sequence[Column]): priced primary and extra columns.
+    - known_columns (Sequence[Column]): pool columns; claimless ones are canonicalized first.
+    - model (CostModel): solve objective weights.
+    - params (ColGenParams): ladder width, tolerance and benefit.
+    - duals (Mapping[RowKey, float]): frozen capacity prices.
+    - pi_f (float): flight dual.
+    - forbidden_rows (AbstractSet[RowKey]): hard-excluded capacity rows.
+    - deadline (float | None): monotonic cutoff.
+
+    Return
+    --------
+    - output (tuple[Column, ...]): new shifted columns in anchor then ``|delta|`` order.
+    """
+    seen_shifted: set[Column] = set(anchors)
+    for kc in known_columns:
+        if kc.claims:
+            seen_shifted.add(kc)
+        else:
+            canon_kc = graph.canonical_column(kc, model)
+            if canon_kc is not None and abs(canon_kc.delay_s - kc.delay_s) <= 1e-12:
+                seen_shifted.add(canon_kc)
+    built_shifts: list[Column] = []
+    for anchor in anchors:
+        anchor_rc = model.reduced_cost(
+            benefit=params.M,
+            cost=anchor.delay_s,
+            dual_cost=math.fsum(duals.get(row, 0.0) for row in anchor.claims),
+            pi_f=pi_f,
+        )
+        if anchor_rc <= params.epsilon:
+            continue
+        for col in synthesize_shifted_columns(
+            graph,
+            anchor,
+            model,
+            params.zeta_detour_ladder_steps,
+            forbidden_rows,
+            duals=duals,
+            pi_f=pi_f,
+            benefit=params.M,
+            epsilon=params.epsilon,
+            improving_only=params.zeta_detour_ladder_improving_only,
+            deadline=deadline,
+        ):
+            if col not in seen_shifted:
+                seen_shifted.add(col)
+                built_shifts.append(col)
+    return tuple(built_shifts)
+
+
 def price_zeta(
     graph: RouteGraph, duals: Mapping[RowKey, float], pi_f: float, params: ColGenParams,
     *, known_columns: Sequence[Column] = (), forbidden_rows: AbstractSet[RowKey] = frozenset(),
@@ -560,30 +626,11 @@ def price_zeta(
             deadline=deadline,
         )
         rt_col = rt_result.column
-        if (
-            params.zeta_detour_ladder_steps <= 0
-            or rt_col is None
-            or rt_result.reduced_cost <= params.epsilon
-        ):
+        if params.zeta_detour_ladder_steps <= 0 or rt_col is None:
             return rt_result
-        rt_model = cost_model(graph.cfg, params)
-        known_set = set(known_columns)
-        rt_shifts = tuple(
-            col
-            for col in synthesize_shifted_columns(
-                graph,
-                rt_col,
-                rt_model,
-                params.zeta_detour_ladder_steps,
-                forbidden_rows,
-                duals=duals,
-                pi_f=pi_f,
-                benefit=params.M,
-                epsilon=params.epsilon,
-                improving_only=params.zeta_detour_ladder_improving_only,
-                deadline=deadline,
-            )
-            if col != rt_col and col not in known_set
+        rt_shifts = _ladder_columns(
+            graph, (rt_col,), known_columns, cost_model(graph.cfg, params), params,
+            duals, pi_f, forbidden_rows, deadline,
         )
         return replace(
             rt_result, shifted_columns=rt_shifts, wall_s=time.perf_counter() - started,
@@ -617,41 +664,10 @@ def price_zeta(
     extra_columns = tuple(col for col in (_column(r) for r in result.extra_routes) if col is not None)
     shifted_columns: tuple[Column, ...] = ()
     if params.zeta_detour_ladder_steps > 0 and column is not None:
-        seen_shifted: set[Column] = {column, *extra_columns}
-        for kc in known_columns:
-            if kc.claims:
-                seen_shifted.add(kc)
-            else:
-                canon_kc = graph.canonical_column(kc, model)
-                if canon_kc is not None and abs(canon_kc.delay_s - kc.delay_s) <= 1e-12:
-                    seen_shifted.add(canon_kc)
-        built_shifts: list[Column] = []
-        for anchor in (column, *extra_columns):
-            anchor_rc = model.reduced_cost(
-                benefit=params.M,
-                cost=anchor.delay_s,
-                dual_cost=math.fsum(duals.get(row, 0.0) for row in anchor.claims),
-                pi_f=pi_f,
-            )
-            if anchor_rc <= params.epsilon:
-                continue
-            for col in synthesize_shifted_columns(
-                graph,
-                anchor,
-                model,
-                params.zeta_detour_ladder_steps,
-                forbidden_rows,
-                duals=duals,
-                pi_f=pi_f,
-                benefit=params.M,
-                epsilon=params.epsilon,
-                improving_only=params.zeta_detour_ladder_improving_only,
-                deadline=deadline,
-            ):
-                if col not in seen_shifted:
-                    seen_shifted.add(col)
-                    built_shifts.append(col)
-        shifted_columns = tuple(built_shifts)
+        shifted_columns = _ladder_columns(
+            graph, (column, *extra_columns), known_columns, model, params,
+            duals, pi_f, forbidden_rows, deadline,
+        )
     counters["wall_s"] = time.perf_counter() - started
     return ZetaPricingResult(
         column, rc, max(rc, upper), **counters,

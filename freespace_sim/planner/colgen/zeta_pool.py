@@ -283,7 +283,7 @@ def _pack_wire_pricing_result(result: ZetaPricingResult) -> ZetaPricingResult | 
         key = (col.level, col.origin_lane_idx, col.dest_lane_idx, col.cell_path)
         anchor_idx = anchor_lookup.get(key)
         # Round-trip shifts re-derive the return step, so they never travel as a manifest.
-        if anchor_idx is not None and not col.is_round_trip and not anchors[anchor_idx].is_round_trip:
+        if anchor_idx is not None and not col.is_round_trip:
             anchor = anchors[anchor_idx]
             delta_steps = col.departure_step - anchor.departure_step
             cache_key = (anchor_idx, delta_steps)

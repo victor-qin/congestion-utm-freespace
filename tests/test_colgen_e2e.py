@@ -2026,6 +2026,52 @@ def test_zeta_colgen_round_trip_modes_overflight_walls_and_guards():
     unpacked = packed.unpack() if hasattr(packed, "unpack") else packed
     assert unpacked.shifted_columns == pr_ladder.shifted_columns
 
+    # Hub-origin round trips: tagged exit-lane corridor boxes share (terminal, times) but claim
+    # different cells, so the outbound turnaround graph must return each box's own rows; the
+    # default reference backend prices through rows() and must certify a sound bound.
+    import math
+    import random
+
+    from freespace_sim.volumes import Volume4D
+
+    ri_hub = RowIndex()
+    ri_hub.register_terminal(hub)
+    fg_hub = build_flight_graph(reqs[0], cfg, statics, params)
+    zg_hub = ZetaGraph(fg_hub, cfg, ri_hub, ZetaOptions(connection_mode="hex12", arrival_snap_s=1.0))
+    rt_hub = zg_hub._round_trip
+    og_hub = rt_hub.out_graph
+    lane_boxes = [
+        parts[0]
+        for _oi, cell, _steps in og_hub.origins
+        for nxt in og_hub.neighbors(cell)
+        if (parts := og_hub.parts(cell, nxt, True, False)) and parts[0].terminal_id is not None
+    ]
+    box_rows = [
+        og_hub.rows(Volume4D(box.shape, 10.0, 22.0, box.terminal_id)) for box in lane_boxes
+    ]
+    assert len(set(box_rows)) >= 2
+    for box, true_rows in zip(lane_boxes, box_rows, strict=True):
+        assert rt_hub.out_turn_graph.rows(Volume4D(box.shape, 10.0, 22.0, box.terminal_id)) == true_rows
+    hub_model = cost_model(cfg, params)
+    hub_seeds = zg_hub.seed_columns(params)
+    hub_rows = sorted(
+        {r for c in hub_seeds for r in c.claims if r.kind == "cell" and r.level == 0 and r.step < rt_hub.min_rb - 3}
+    )
+    rng = random.Random(0)
+    for _ in range(4):
+        hub_duals = {r: rng.uniform(0.0, 30.0) for r in rng.sample(hub_rows, min(40, len(hub_rows)))}
+        best_seed_rc = max(
+            hub_model.reduced_cost(
+                benefit=params.M, cost=c.delay_s,
+                dual_cost=math.fsum(hub_duals.get(r, 0.0) for r in c.claims), pi_f=0.0,
+            )
+            for c in hub_seeds
+        )
+        hub_pi = best_seed_rc - 1.0
+        pr_hub = price_zeta(zg_hub, hub_duals, hub_pi, replace(params, zeta_detour_ladder_steps=0))
+        assert pr_hub.upper_bound >= 1.0 - 1e-6
+        assert not (pr_hub.complete and pr_hub.reason == "no_improvement")
+
     cfg_tb40_t0 = replace(cfg, time_buffer_s=40.0, turnaround_s=0.0, max_ground_delay_s=16.0)
     fg_tb40_t0 = build_flight_graph(
         FlightRequest(

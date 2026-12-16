@@ -5,13 +5,16 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
+import heapq
 import math
 import time
 from typing import TYPE_CHECKING
 
 from ...config import SimConfig
+from ...geometry import CylinderSpec
 from ...types import DenialReason, FlightRequest, IntentStatus, OperationalIntent, as_terminal
 from ...volumes import Volume4D, column_dwell_s, exit_radius, ground_dwell_reservation
+from ..reservation_windows import terminal_claim_steps
 from ..zeta.geometry import anyangle_to_intent, reservation_claims, volume_spatial_cells
 from ..zeta.model import Route, SearchSettings
 from ..zeta.search import SearchResult, ZetaGraph as RouteGraph, ZetaOptions, search
@@ -26,6 +29,13 @@ if TYPE_CHECKING:
 Cell = tuple[int, int]
 
 _SUBGRAPH_CACHE_CAP = 64
+# Takeoff-row sets cached across all hold subgraphs of one flight; each set spans the whole
+# [rb, d2) hold, so an unbounded cache grows with the square of the ground-delay horizon.
+_HOLD_ROWS_CACHE_BUDGET = 200_000
+# Composite canonicalizations kept per flight before the cache is reset.
+_RT_CANONICAL_CACHE_CAP = 20_000
+# Known single-leg routes paired per side when composing incumbents from the column pool.
+_PAIR_TOP_K = 6
 _RT_CONT_TERM_ID = "__zeta_rt_rb__"
 _RT_OOB_CONT_ROW = RowKey.term(_RT_CONT_TERM_ID, -1)
 
@@ -293,7 +303,9 @@ class _OutboundTurnaroundGraph(RouteGraph):
     def rows(self, volume: Volume4D) -> frozenset[RowKey]:
         """Include mandatory turnaround pad rows and synthetic ``rb`` continuation row."""
         if not isinstance(volume, _LandingHoverVolume):
-            if volume.terminal_id is not None:
+            # Only terminal cylinders have rows fixed by (terminal, times); tagged exit-lane
+            # corridor boxes claim shape-dependent cells and must not share this cache.
+            if volume.terminal_id is not None and isinstance(volume.shape, CylinderSpec):
                 okey = (volume.terminal_id, float(volume.t_start), float(volume.t_end))
                 ocached = self._orig_rows_cache.get(okey)
                 if ocached is not None:
@@ -375,6 +387,28 @@ class _ReturnHoldGraph(RouteGraph):
         self._ret_span_steps = int(ret_span_steps)
         self._fg_by_hi: dict[int, FlightGraph] = {fg.latest_departure_step: fg}
         self._orig_rows_cache: dict[tuple[float, float], frozenset[RowKey]] = {}
+        self._cached_rows = 0
+        self._dwell_cells = volume_spatial_cells(
+            dwell_shape, cfg, ground_pad_rows=fg.ground_pad_rows,  # type: ignore[arg-type]
+        )
+
+    def clear_row_cache(self) -> None:
+        """Drop cached takeoff-plus-hold row sets (rebuilt on demand)."""
+        self._orig_rows_cache.clear()
+        self._cached_rows = 0
+
+    def _hold_rows(self, d2: int) -> frozenset[RowKey]:
+        """Build customer-pad hold rows for ``[rb, d2)`` without the shared claim LRU.
+
+        Equal to ``super().rows(Volume4D(dwell_shape, rb * dt, d2 * dt))`` for this untagged
+        dwell volume, but long holds never enter the process-wide ``_cell_claims`` cache.
+        """
+        periods = terminal_claim_steps(self._rb * self._dt_s, d2 * self._dt_s, self.cfg)
+        return frozenset(
+            RowKey.cell(q, r, level, step)
+            for q, r, level in self._dwell_cells
+            for step in periods
+        )
 
     def fg_for_hi(self, hi_d2: int) -> FlightGraph:
         """Return a cached ``FlightGraph`` header capped at ``latest_departure_step = hi_d2``."""
@@ -405,12 +439,9 @@ class _ReturnHoldGraph(RouteGraph):
             return cached
         base = super().rows(volume)
         d2 = int(round(float(volume.t_start) / self._dt_s))
-        if d2 <= self._rb:
-            res = base
-        else:
-            hold_vol = Volume4D(self._dwell_shape, self._rb * self._dt_s, d2 * self._dt_s)  # type: ignore[arg-type]
-            res = base | super().rows(hold_vol)
+        res = base if d2 <= self._rb else base | self._hold_rows(d2)
         self._orig_rows_cache[ckey] = res
+        self._cached_rows += len(res)
         return res
 
     def canonical_route(self, column: Route, model: CostModel) -> Route | None:
@@ -437,7 +468,7 @@ class _ReturnHoldGraph(RouteGraph):
         if self._hits_static_wall(hold_vol):
             self._canonical[key] = None
             return None
-        tagged = replace(res, claims=res.claims | super().rows(hold_vol))
+        tagged = replace(res, claims=res.claims | self._hold_rows(column.departure_step))
         self._canonical[key] = tagged
         return tagged
 
@@ -881,8 +912,17 @@ class RoundTripZetaState:
         if key in self._rt_canonical:
             return self._rt_canonical[key]
 
+        if len(self._rt_canonical) >= _RT_CANONICAL_CACHE_CAP:
+            self._rt_canonical.clear()
         out_canon = self.out_graph.canonical_route(_out_route_from_column(column), model)
         if out_canon is None:
+            self._rt_canonical[key] = None
+            return None
+        # Same return window as pricing and the DP domain: rb <= d2 <= rb + max_ground_steps.
+        timing = self.outbound_timing(_out_route_from_column(column))
+        if timing is None or not (
+            timing[2] <= column.return_departure_step <= timing[2] + self.fg.max_ground_steps
+        ):
             self._rt_canonical[key] = None
             return None
         ret_canon = self.ret_master_graph.canonical_route(_ret_route_from_column(column), model)
@@ -1102,6 +1142,13 @@ class RoundTripZetaState:
             self._ret_hold_subgraphs.popitem(last=False)
         return sub
 
+    def enforce_hold_row_budget(self) -> None:
+        """Clear every hold subgraph's takeoff-row cache once their total exceeds the budget."""
+        total = sum(g._cached_rows for g in self._ret_hold_subgraphs.values())
+        if total > _HOLD_ROWS_CACHE_BUDGET:
+            for g in self._ret_hold_subgraphs.values():
+                g.clear_row_cache()
+
 
 def _pad_step_tables_and_horizon(
     rt: RoundTripZetaState,
@@ -1196,6 +1243,11 @@ def price_round_trip_zeta(
 ) -> ZetaPricingResult:
     """Price one round-trip flight with 2-leg Zeta* searches and certified dual bounds.
 
+    When the outbound and return reservation windows can overlap (``strict_step_split`` is
+    False, e.g. ``time_buffer_s`` longer than turnaround plus climb), positive duals on the
+    overlap are split conservatively between legs; the bound stays sound but may end
+    ``decomposition_gap`` instead of certifying zero gap.
+
     Parameters
     ------------
     - graph (RouteGraph): outer ``ZetaGraph`` facade owning ``_forward_topology`` flags.
@@ -1217,6 +1269,8 @@ def price_round_trip_zeta(
     started = time.perf_counter()
     if not math.isfinite(pi_f):
         raise ValueError("flight dual must be finite")
+    # Every leg search and bound table rescans the price map; zero prices never change a cost.
+    duals = {row: val for row, val in duals.items() if val != 0.0}
     model = cost_model(rt.cfg, params)
     margin = params.M - pi_f
     early_return = bool(rt.options.early_return)
@@ -1230,6 +1284,22 @@ def price_round_trip_zeta(
     seen_out_keys: set[tuple[object, ...]] = set()
     known_ret_by_d2: dict[int, list[Route]] = {}
     seen_ret_keys: set[tuple[object, ...]] = set()
+    # Cheapest composite total seen per single-leg route, used to rank pairing candidates.
+    leg_best_cost: dict[tuple[bool, tuple[object, ...]], float] = {}
+
+    def _leg_key(route: Route) -> tuple[object, ...]:
+        """Identify a single-leg route by departure, lanes, and cell path."""
+        return (route.departure_step, route.origin_lane_idx, route.dest_lane_idx, route.cell_path)
+
+    def _top_routes(routes: Sequence[Route], outbound: bool) -> Sequence[Route]:
+        """Keep the ``_PAIR_TOP_K`` known routes with the cheapest composites (stable ties)."""
+        if len(routes) <= _PAIR_TOP_K:
+            return tuple(routes)
+        return heapq.nsmallest(
+            _PAIR_TOP_K,
+            routes,
+            key=lambda r: leg_best_cost.get((outbound, _leg_key(r)), math.inf),
+        )
 
     def _consider_column(raw_col: Column, *, is_known: bool = False) -> Column | None:
         """Canonicalize ``raw_col``, check walls, and update the incumbent best composite."""
@@ -1253,22 +1323,16 @@ def price_round_trip_zeta(
             best_cost = total_cost
             best_rc = rc
         out_r = _out_route_from_column(canon)
-        out_k = (
-            out_r.departure_step,
-            out_r.origin_lane_idx,
-            out_r.dest_lane_idx,
-            out_r.cell_path,
-        )
+        out_k = _leg_key(out_r)
+        if total_cost < leg_best_cost.get((True, out_k), math.inf):
+            leg_best_cost[(True, out_k)] = total_cost
         if out_k not in seen_out_keys:
             seen_out_keys.add(out_k)
             known_out_routes.append(out_r)
         ret_r = _ret_route_from_column(canon)
-        ret_k = (
-            ret_r.departure_step,
-            ret_r.origin_lane_idx,
-            ret_r.dest_lane_idx,
-            ret_r.cell_path,
-        )
+        ret_k = _leg_key(ret_r)
+        if total_cost < leg_best_cost.get((False, ret_k), math.inf):
+            leg_best_cost[(False, ret_k)] = total_cost
         if ret_k not in seen_ret_keys:
             seen_ret_keys.add(ret_k)
             known_ret_by_d2.setdefault(ret_r.departure_step, []).append(ret_r)
@@ -1507,6 +1571,8 @@ def price_round_trip_zeta(
                 rt.out_graph._seeds = rt.out_turn_graph._seeds
         elif leg_graph is not rt.out_graph and leg_graph is not rt.ret_master_graph:
             _propagate_static_geometry(leg_graph, rt.ret_master_graph)
+            if isinstance(leg_graph, _ReturnHoldGraph):
+                rt.enforce_hold_row_budget()
         if count_budget:
             acc.add(res)
             priced_expansions += int(res.expanded)
@@ -1649,7 +1715,7 @@ def price_round_trip_zeta(
                 _try_compose(probe_out, replace(free_entry[2], departure_step=t_probe[2]))
 
     if ret0_route is not None and ret0_route.departure_step < d2_free:
-        for out_r in tuple(known_out_routes):
+        for out_r in _top_routes(known_out_routes, True):
             _try_compose(out_r, ret0_route)
         d2_target = ret0_route.departure_step
         for oi, di, o_path in _ensure_out_seeds()[:2]:
@@ -1817,8 +1883,9 @@ def price_round_trip_zeta(
             r for d2 in range(rb_val, d2_lim + 1) for r in known_ret_by_d2.get(d2, ())
         ]
         if known_sub and known_out_routes:
-            for o_r in tuple(known_out_routes):
-                for k_ret in known_sub:
+            top_sub = _top_routes(known_sub, False)
+            for o_r in _top_routes(known_out_routes, True):
+                for k_ret in top_sub:
                     _try_compose(o_r, k_ret)
             if early_return and _has_new_improver():
                 return False
@@ -1867,7 +1934,7 @@ def price_round_trip_zeta(
             if res_hold.route is not None:
                 if out_cand_for_rb is not None:
                     _try_compose(out_cand_for_rb, res_hold.route)
-                for o_r in tuple(known_out_routes):
+                for o_r in _top_routes(known_out_routes, True):
                     _try_compose(o_r, res_hold.route)
                 if early_return and _has_new_improver():
                     if res_hold.merge_error_bound > max_cont_err:
@@ -2215,10 +2282,14 @@ def price_round_trip_zeta(
             rb_star = timing_cand[2] if timing_cand is not None else None
             if rb_star is not None:
                 hi_known_d2 = rb_star + rt.fg.max_ground_steps
-                for d2_cand, ret_group in tuple(known_ret_by_d2.items()):
-                    if rb_star <= d2_cand <= hi_known_d2:
-                        for ret_r in tuple(ret_group):
-                            _try_compose(out_cand, ret_r)
+                window_rets = [
+                    ret_r
+                    for d2_cand, ret_group in known_ret_by_d2.items()
+                    if rb_star <= d2_cand <= hi_known_d2
+                    for ret_r in ret_group
+                ]
+                for ret_r in _top_routes(window_rets, False):
+                    _try_compose(out_cand, ret_r)
                 if early_return and _has_new_improver():
                     return _build_result(
                         lower_bound=best_global_lb,

@@ -424,6 +424,7 @@ def test_zeta_prototype_keeps_incumbent_without_claiming_capped_convergence(
         solver="highs", max_air_overrun_hops=0, time_limit_s=10.0,
         ip_time_limit_s=1.0, ip_reserve_s=2.0, iteration_ip_time_limit_s=0.0,
         gap_metric=gap_metric, lp_gap=0.0 if stop == "gain_bound" else 2e-4,
+        zeta_pricing_gain_stop_init=None,
     )
     options = ZetaOptions(backend=backend, lazy_successors=lazy, early_return=early_return)
     fixed: tuple[frozenset, ...] = ()
@@ -1159,7 +1160,11 @@ def test_bc_round_heuristic_swaps_chains_and_submip_public_api(submip_solver: st
     c_b_worst = Column(2, 5, 0, None, None, ((1, -1), (2, 0)), 25.0, frozenset({r_high_delay_b}))
     master.add_columns((c_a_trap, c_a_alt, c_b_best, c_b_worst))
     master.materialize_rows((r_contended, r_alt_a, r_high_delay_b))
-    assert ColGenParams().zeta_rounding_mode == "legacy"
+    shipped = ColGenParams()
+    assert shipped.zeta_rounding_mode == "bc"
+    assert shipped.zeta_detour_ladder_steps == 3
+    assert shipped.zeta_pricing_gain_stop_init == 1.0
+    assert shipped.zeta_columns_per_flight is None and shipped.columns_per_flight == 1
     bc_sel = master.bc_round_heuristic(
         np.array([0.55, 0.45, 0.50, 0.50]),
         np.random.default_rng(0),
@@ -1287,11 +1292,14 @@ def test_solve_zeta_bc_rounding_stats_workers_and_ip_budget(
         time_limit_s=20.0,
         n_pricing_workers=n_workers,
         turn_below_90=False,
-        zeta_rounding_mode="bc",
     )
     opts = ZetaOptions(backend="reference", connection_mode="hex12", turn_below_90=False)
     zres = solve_zeta(requests, cfg, (), base_params, options=opts)
     assert zres.stats["zeta_rounding_mode"] == "bc"
+    assert zres.stats["zeta_detour_ladder_steps"] == 3
+    assert zres.stats["columns_per_flight"] == 3
+    assert zres.stats["zeta_columns_per_flight"] is None
+    assert zres.stats["zeta_pricing_gain_stop_init"] == 1.0
     assert zres.stats["bc_heuristic_cost"] is not None
     assert zres.stats["legacy_round_heuristic_cost"] is not None
     assert zres.stats["legacy_best_incumbent_cost"] is not None
@@ -1299,6 +1307,16 @@ def test_solve_zeta_bc_rounding_stats_workers_and_ip_budget(
     assert zres.stats["collision_pair"] is None and zres.stats["violated_rows"] == 0
 
     if n_workers == 0:
+        single_col_res = solve_zeta(
+            requests,
+            cfg,
+            (),
+            replace(base_params, zeta_columns_per_flight=1),
+            options=opts,
+        )
+        assert single_col_res.stats["columns_per_flight"] == 1
+        assert single_col_res.stats["zeta_columns_per_flight"] == 1
+        assert single_col_res.stats["extra_columns"] == 0
         # M1 regression: even when bc_budget_s is tiny (~1 ms, e.g. large ip_reserve_s leaving
         # almost nothing between pricing completion and the reserved IP floor), bc_round_heuristic
         # respects its deadline and master.solve_ip still runs with positive remaining budget.

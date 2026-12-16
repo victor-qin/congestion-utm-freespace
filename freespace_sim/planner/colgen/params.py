@@ -302,7 +302,7 @@ class ColGenParams:
     zeta_async_settle: bool | None = None
     # Half-width H >= 0 of departure-step micro-ladder shifts synthesized around
     # each newly priced improving spatial route (0 disables).
-    zeta_detour_ladder_steps: int = 0
+    zeta_detour_ladder_steps: int = 3
     # Retain only shifted rungs whose reduced cost exceeds epsilon under current duals.
     zeta_detour_ladder_improving_only: bool = False
     # Maximum interior 2D hex-cell Jaccard overlap between distinct spatial routes
@@ -313,12 +313,18 @@ class ColGenParams:
     # under `early_return=False`).
     zeta_multi_route_expansions: int = 256
     # Pre-IP LP rounding algorithm ("legacy" or "bc").
-    zeta_rounding_mode: str = "legacy"
+    zeta_rounding_mode: str = "bc"
     # Optional Round-1 gain_stop threshold decaying by `zeta_pricing_gain_stop_decay`
-    # per round down to `zeta_pricing_gain_stop`. None keeps constant `zeta_pricing_gain_stop`.
-    zeta_pricing_gain_stop_init: float | None = None
+    # per round down to `zeta_pricing_gain_stop` when `zeta_pricing_gain_stop > 0`.
+    # None keeps constant `zeta_pricing_gain_stop`.
+    zeta_pricing_gain_stop_init: float | None = 1.0
     # Per-round multiplicative decay factor in (0, 1] for `zeta_pricing_gain_stop_init`.
     zeta_pricing_gain_stop_decay: float = 0.25
+    # Zeta multi-route pricing override: spatially distinct improving columns collected
+    # per flight. None (default) enables 3 columns per flight in solve_zeta (unless
+    # `columns_per_flight != 1` was explicitly set) while leaving `columns_per_flight = 1`
+    # untouched for DP/GPU solvers and direct `price_zeta` unit calls.
+    zeta_columns_per_flight: int | None = None
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -748,3 +754,13 @@ class ColGenParams:
             if not math.isfinite(gain_init) or gain_init < 0.0:
                 raise ValueError("zeta_pricing_gain_stop_init must be finite and non-negative")
             object.__setattr__(self, "zeta_pricing_gain_stop_init", gain_init)
+        if self.zeta_columns_per_flight is not None:
+            if isinstance(self.zeta_columns_per_flight, bool):
+                raise TypeError("zeta_columns_per_flight must be an integer or None")
+            try:
+                z_cols = operator.index(self.zeta_columns_per_flight)
+            except TypeError as exc:
+                raise TypeError("zeta_columns_per_flight must be an integer or None") from exc
+            if z_cols < 1:
+                raise ValueError("zeta_columns_per_flight must be positive")
+            object.__setattr__(self, "zeta_columns_per_flight", z_cols)

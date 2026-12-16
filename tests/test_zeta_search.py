@@ -1447,7 +1447,16 @@ def test_anyangle_pricing_reuses_geometry_with_new_prices_and_exact_clock_window
                                                    for column in known_before),
                                forbidden_rows=forbidden)
             if other.column is not None:
-                other = replace(other, column=replace(other.column, flight_id=fg.request.flight_id))
+                other = replace(
+                    other,
+                    column=replace(other.column, flight_id=fg.request.flight_id),
+                    extra_columns=tuple(
+                        replace(c, flight_id=fg.request.flight_id) for c in other.extra_columns
+                    ),
+                    shifted_columns=tuple(
+                        replace(c, flight_id=fg.request.flight_id) for c in other.shifted_columns
+                    ),
+                )
             assert _without_anyangle_cache_metrics(other) == _without_anyangle_cache_metrics(result)
             if other.column is not None:
                 assert other.column in legal and other.column.claims == result.column.claims
@@ -3399,23 +3408,28 @@ def test_min_iterations_validation_and_enforcement(monkeypatch) -> None:
         ColGenParams(zeta_work_stealing="yes")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="zeta_async_settle"):
         ColGenParams(zeta_async_settle=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="zeta_columns_per_flight"):
+        ColGenParams(zeta_columns_per_flight=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="zeta_columns_per_flight"):
+        ColGenParams(zeta_columns_per_flight=0)
     p = ColGenParams(min_iterations=2, max_iterations=4)
     assert p.min_iterations == 2 and p.max_iterations == 4
 
     # Backward-compatible unpickling of older ColGenParams state lacking trailing options.
     from dataclasses import fields
     legacy = ColGenParams()
-    state = [getattr(legacy, f.name) for f in fields(ColGenParams)[:-10]]
+    state = [getattr(legacy, f.name) for f in fields(ColGenParams)[:-11]]
     restored = object.__new__(ColGenParams)
     restored.__setstate__(state)
     assert restored.min_iterations == 1
     assert restored.zeta_work_stealing is None
     assert restored.zeta_async_settle is None
-    assert restored.zeta_detour_ladder_steps == 0
+    assert restored.zeta_detour_ladder_steps == 3
     assert restored.zeta_multi_route_expansions == 256
-    assert restored.zeta_rounding_mode == "legacy"
-    assert restored.zeta_pricing_gain_stop_init is None
+    assert restored.zeta_rounding_mode == "bc"
+    assert restored.zeta_pricing_gain_stop_init == 1.0
     assert restored.zeta_pricing_gain_stop_decay == 0.25
+    assert restored.zeta_columns_per_flight is None
 
     # Solver enforcement: when R1 already satisfies a loose lp_gap while finding improving columns,
     # min_iterations=1 stops in round 1 with lp_gap whereas min_iterations=2 runs a second round;
@@ -3454,7 +3468,7 @@ def test_min_iterations_validation_and_enforcement(monkeypatch) -> None:
     )
     assert res_min1.stats["termination_reason"] == "lp_gap"
     assert res_min1.stats["iterations"] == 1
-    assert res_min1.stats["history"][0]["new_columns"] == 1
+    assert res_min1.stats["history"][0]["new_columns"] >= 1
     res_min2 = zeta_solver.solve_zeta(
         [req1], cfg, (), replace(seeded_params, min_iterations=2), options=opts, seed_columns={1: [delayed]},
     )

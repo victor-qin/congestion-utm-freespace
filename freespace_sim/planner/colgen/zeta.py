@@ -465,13 +465,18 @@ def price_zeta(
     if not math.isfinite(pi_f):
         raise ValueError("flight dual must be finite")
     model = cost_model(graph.cfg, params)
+    max_routes = (
+        params.columns_per_flight
+        if params.zeta_columns_per_flight is None
+        else params.zeta_columns_per_flight
+    )
     settings = SearchSettings(
         model,
         params.epsilon,
         params.M - pi_f,
         partial(_improves, model=model, params=params, pi_f=pi_f),
         gain_stop=params.zeta_pricing_gain_stop,
-        max_routes=params.columns_per_flight,
+        max_routes=max_routes,
         max_spatial_overlap=params.zeta_spatial_overlap_max,
         extra_route_expansions=params.zeta_multi_route_expansions,
     )

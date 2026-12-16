@@ -155,7 +155,7 @@ def _round_gain_stop(params: ColGenParams, iteration: int) -> float:
     --------
     - output (float): gain-stop threshold applied for the pricing round.
     """
-    if params.zeta_pricing_gain_stop_init is None:
+    if params.zeta_pricing_gain_stop_init is None or params.zeta_pricing_gain_stop <= 0.0:
         return params.zeta_pricing_gain_stop
     decayed = params.zeta_pricing_gain_stop_init * (
         params.zeta_pricing_gain_stop_decay ** (iteration - 1)
@@ -380,6 +380,18 @@ def _solve_zeta(
     # Graphs copy the parameter flag; one solve must not mix two route domains.
     if params.turn_below_90 != options.turn_below_90:
         raise ValueError("ColGenParams.turn_below_90 and ZetaOptions.turn_below_90 must agree")
+    raw_zeta_cols_per_flight = params.zeta_columns_per_flight
+    eff_cols_per_flight = (
+        raw_zeta_cols_per_flight
+        if raw_zeta_cols_per_flight is not None
+        else (params.columns_per_flight if params.columns_per_flight != 1 else 3)
+    )
+    if params.columns_per_flight != eff_cols_per_flight or raw_zeta_cols_per_flight is not None:
+        params = replace(
+            params,
+            columns_per_flight=eff_cols_per_flight,
+            zeta_columns_per_flight=eff_cols_per_flight,
+        )
     deadline = started + params.time_limit_s
     reserve = params.ip_reserve_s
     if reserve is None:
@@ -949,6 +961,7 @@ def _solve_zeta(
         "zeta_pricing_gain_stop_decay": params.zeta_pricing_gain_stop_decay,
         "zeta_detour_ladder_steps": params.zeta_detour_ladder_steps,
         "columns_per_flight": params.columns_per_flight,
+        "zeta_columns_per_flight": raw_zeta_cols_per_flight,
         "extra_columns": extra_routes_total,
         "detour_ladder_columns": ladder_columns_total,
         "zeta_rounding_mode": params.zeta_rounding_mode,

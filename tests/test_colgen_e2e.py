@@ -2202,6 +2202,64 @@ def test_colgen_params_spatial_diversity_validation() -> None:
     assert legacy_obj == defaults
 
 
+def test_zeta_parallel_init_includes_denials_without_a_flight_graph() -> None:
+    """A same-hex request still incurs the denial penalty in the initial schedule."""
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+
+    cfg = SimConfig(planner="colgen", flight_levels_m=(100.0,), airspace_ceiling_m=125.0)
+    requests = [
+        FlightRequest(1, _point((0, 0), cfg), _point((2, 0), cfg), 0.0, 0.0),
+        FlightRequest(2, _point((5, 0), cfg), _point((5, 0), cfg), 0.0, 0.0),
+    ]
+    params = ColGenParams(solver="highs", n_pricing_workers=0, zeta_parallel_init=True)
+    result = solve_zeta(requests, cfg, (), params)
+    assert set(result.stats["graph_infeasible"]) == {2}
+    assert set(result.columns) == {1}
+    assert result.stats["init_incumbent_cost"] == pytest.approx(params.M + result.columns[1].delay_s)
+
+
+@pytest.mark.parametrize(("parallel_init", "failure", "termination"), [
+    (True, "worker_lost", "init_worker_lost"),
+    (True, "deadline", "time_limit"),
+    (False, "worker_lost", "obstacle_worker_lost"),
+    (False, "deadline", "time_limit"),
+    (False, None, "max_iterations"),
+])
+def test_zeta_obstacle_sweep_after_conflicting_seeds(
+    monkeypatch: pytest.MonkeyPatch, parallel_init: bool, failure: str | None, termination: str,
+) -> None:
+    """Keep a feasible incumbent on failure and re-solve when only obstacle searches add routes."""
+    from freespace_sim.planner.colgen import spatial_diversity, zeta_solver
+    from freespace_sim.planner.colgen.zeta import ZetaOptions, ZetaPricingResult
+
+    cfg = SimConfig(planner="colgen", flight_levels_m=(100.0,), airspace_ceiling_m=125.0,
+                    max_ground_delay_s=32.0, max_detour_factor=2.5)
+    requests = [
+        FlightRequest(1, _point((0, 0), cfg), _point((6, 0), cfg), 0.0, 0.0),
+        FlightRequest(2, _point((3, -3), cfg), _point((3, 3), cfg), 0.0, 0.0),
+    ]
+    params = ColGenParams(solver="highs", n_pricing_workers=0, seed_ladder_steps=0,
+                          max_iterations=2, zeta_parallel_init=parallel_init, zeta_obstacle_mode="br")
+    # Neither a new column nor a finite bound is available from ordinary pricing.
+    capped = ZetaPricingResult(None, 0.0, float("inf"), False, "search_cap", 0, 0, 0.0)
+    monkeypatch.setattr(zeta_solver, "price_zeta", Mock(return_value=capped))
+    if failure:
+        monkeypatch.setattr(spatial_diversity, "_run_obstacle_dispatch", Mock(return_value=((), failure)))
+    result = zeta_solver.solve_zeta(requests, cfg, (), params, options=ZetaOptions(backend="reference"))
+    stats = result.stats
+    assert stats["termination_reason"] == termination
+    assert not stats["pricing_search_complete"] and not stats["pricing_bound_certified"]
+    assert stats["collision_pair"] is None and stats["violated_rows"] == 0
+    if failure:
+        assert stats["served"] == 1
+        assert (stats["init_failure"] if parallel_init else stats["history"][0]["cg_obstacle_failure"]) == failure
+    else:
+        first, second = stats["history"]
+        assert first["new_columns"] == 0 and first["cg_obstacle_columns"] > 0
+        assert second["lp_cost"] < first["lp_cost"]
+        assert stats["served"] == 2
+
+
 @pytest.mark.parametrize(
     ("mode_name", "param_overrides"),
     [
@@ -2275,7 +2333,7 @@ def test_solve_zeta_spatial_diversity_serial_pool_parity(
         assert serial.stats["init_initial_conflicts"] > 0
         assert serial.stats["init_new_columns"] > 0
     if mode_name != "idea1_jacobi":
-        assert serial.stats["cg_obstacle_columns"] >= 0
+        assert serial.stats["cg_obstacle_columns"] > 0
         assert any(row["cg_obstacle_flights"] > 0 for row in serial.stats["history"])
         assert all(row["cg_obstacle_flights"] <= 4 for row in serial.stats["history"])
         assert serial.stats["new_spatial_routes"] > 0
@@ -2352,3 +2410,4 @@ def test_solve_zeta_round_trip_spatial_diversity_parity(obstacle_mode: str) -> N
     assert serial.master.columns == pooled.master.columns
     assert serial.stats["init_rounds_run"] >= 1
     assert serial.stats["init_initial_conflicts"] > 0
+    assert serial.stats["cg_obstacle_columns"] > 0

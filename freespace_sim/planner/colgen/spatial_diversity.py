@@ -1021,7 +1021,7 @@ def run_parallel_init_rounds(
         "init_initial_conflicted_flights": len(initial_conflicted),
         "init_final_conflicts": len(tracker.overloaded_rows()),
         "init_final_conflicted_flights": len(tracker.conflicted_flights()),
-        "init_incumbent_cost": len(graphs) * params.M - best_obj,
+        "init_incumbent_cost": len(master.flight_ids) * params.M - best_obj,
         "init_flip_flights": flip_flights,
         "init_failure": init_failure,
         "init_history": round_records,
@@ -1048,7 +1048,24 @@ def _cg_lp_profile(
     dict[RowKey, set[int]],
     dict[int, list[tuple[float, Column]]],
 ]:
-    """Compute LP primal trackers, per-flight contention/regret/excess cost, and row loads."""
+    """Build a feasible schedule and identify conflicts in the LP's preferred routes.
+
+    Parameters
+    ------------
+    - master (RestrictedMaster): master whose columns are indexed by the LP solution.
+    - x (np.ndarray): column weights from the last LP solve.
+    - graphs (Mapping[int, ZetaGraph]): flights eligible for obstacle searches.
+    - row_index (RowIndex): capacity authority for cell and terminal rows.
+    - fixed_loads (Mapping[RowKey, int]): occupancy from previously committed flights.
+    - pool_by_flight (Mapping[int, Sequence[Column]]): available routes, including new proposals.
+    - params (ColGenParams): supplies the cost of denying a flight.
+
+    Return
+    --------
+    - output (tuple): feasible and tentative reservation trackers, maximum LP weights, excess
+      costs, regrets, contention scores, fractional row loads, flights using each row with
+      weight at least 0.05, and each flight's LP-supported routes in preference order.
+    """
     n_x = int(x.shape[0])
     supp_by_flight: dict[int, list[tuple[float, Column]]] = {}
     p_max: dict[int, float] = {}

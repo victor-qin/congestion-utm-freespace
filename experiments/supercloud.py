@@ -57,7 +57,7 @@ import time
 import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -74,8 +74,9 @@ ALLOWED_MODULES = ("experiments.run", "pytest", "experiments.colgen_four_round",
 FORBIDDEN_OPTIONS = {"experiments.colgen_four_round": ("--source",)}
 CPU_PARTITION = "xeon-p8"
 GPU_PARTITION = "xeon-g6-volta"
+PARTITION_NODES = {CPU_PARTITION: 8, GPU_PARTITION: 4}
 PARTITION_CORES_PER_NODE = {CPU_PARTITION: 48, GPU_PARTITION: 40}
-PARTITION_GPUS_PER_NODE = {CPU_PARTITION: 0, GPU_PARTITION: 2}
+GPUS_PER_NODE = 2
 MAX_SNAPSHOT_FILE_BYTES = 20_000_000  # "20 MB" in the docs and error messages
 REQUIRED_IMPORTS = ("numpy", "numba", "fcl", "pulp", "scipy", "pandas", "pyarrow", "trimesh")
 OPTIONAL_IMPORTS = ("gurobipy", "cupy")
@@ -214,7 +215,7 @@ class LiveJob:
     - gpus (int): total allocated or requested GPUs across ``nodes`` (``%b * %D``).
     - state (str): Slurm job state (e.g. ``RUNNING``, ``PENDING``, ``COMPLETING``).
     - nodes (int): allocated or minimum requested compute nodes (``%D``; defaults to 1).
-    - partition (str): Slurm partition name (``%P``; empty when omitted in legacy 5-field lines).
+    - partition (str): Slurm partition list (``%P``; comma-separated when pending on ``-p a,b``).
 
     """
 
@@ -225,231 +226,6 @@ class LiveJob:
     state: str
     nodes: int = 1
     partition: str = ""
-
-    @property
-    def is_agent(self) -> bool:
-        """True when this job was submitted by ``experiments.supercloud``."""
-        return self.name.startswith(JOB_PREFIX)
-
-    @property
-    def effective_partition(self) -> str:
-        """Partition name, inferring ``xeon-g6-volta`` vs ``xeon-p8`` when ``partition`` is unset."""
-        if self.partition:
-            return self.partition
-        return GPU_PARTITION if self.gpus > 0 else CPU_PARTITION
-
-    def targets_partition(self, target: str) -> bool:
-        """
-        Check whether this job runs on or may schedule onto ``target`` (including ``-p p1,p2``).
-
-        Parameters
-        ------------
-        - target (str): Slurm partition name to test against.
-
-        Return
-        --------
-        - matches (bool): True when ``target`` matches ``partition`` or the inferred fallback.
-        """
-        if not self.partition:
-            return (GPU_PARTITION if self.gpus > 0 else CPU_PARTITION) == target
-        return target in {p.rstrip("*") for p in self.partition.split(",") if p}
-
-
-@dataclass(frozen=True)
-class QueueCapacity:
-    """
-    Live SuperCloud queue usage and remaining headroom for one user.
-
-    Separates jobs submitted by ``experiments.supercloud`` from manual non-agent jobs under the
-    same Slurm account so study drivers can fill ``[caps]`` (e.g. 8 concurrent 48-core jobs across
-    the 8-node ``xeon-p8`` ``GrpTRES`` allocation) when uncontended and yield cores/GPUs
-    automatically when manual user jobs are active on the target partition.
-
-    Attributes
-    ------------
-    - caps (Caps): configured ``[caps]`` limits from ``supercloud.toml``.
-    - agent_jobs (tuple[LiveJob, ...]): active (running or pending) agent jobs.
-    - user_jobs (tuple[LiveJob, ...]): active (running or pending) non-agent user jobs.
-    - slot_nodes (int): nodes per candidate job used to compute slot counts.
-    - slot_cores_per_node (int): CPU cores per node used to compute slot counts.
-    - slot_gpus (int): GPUs per candidate job used to compute slot counts.
-    - cap_free_jobs (int): remaining agent job count under ``caps.max_jobs``.
-    - cap_free_cores (int): remaining agent CPU cores under ``caps.max_cores_total``.
-    - cap_free_gpus (int): remaining agent GPUs under ``caps.max_gpus_total``.
-    - cap_slots (int): candidate jobs fitting strictly within ``[caps]`` (ignoring ``user_jobs``).
-    - available_jobs (int): remaining yield-adjusted job count (clamped to available cores/GPUs).
-    - available_cores (int): remaining cores on ``slot_partition`` bounded by ``cap_free_cores``.
-    - available_gpus (int): remaining ``xeon-g6-volta`` GPUs bounded by ``cap_free_gpus``.
-    - available_slots (int): candidate jobs fitting within ``[caps]`` and node-packed
-      ``slot_partition`` capacity after yielding to active non-agent user jobs.
-
-    """
-
-    caps: Caps
-    agent_jobs: tuple[LiveJob, ...]
-    user_jobs: tuple[LiveJob, ...]
-    slot_nodes: int
-    slot_cores_per_node: int
-    slot_gpus: int
-    cap_free_jobs: int
-    cap_free_cores: int
-    cap_free_gpus: int
-    cap_slots: int
-    available_cores: int
-    available_gpus: int
-    available_slots: int
-    available_jobs: int | None = None
-
-    def __post_init__(self) -> None:
-        """Derive ``available_jobs`` when omitted by direct dataclass callers."""
-        if self.available_jobs is None:
-            limit = min(self.cap_free_jobs, self.available_cores)
-            if self.slot_gpus > 0:
-                limit = min(limit, self.available_gpus)
-            object.__setattr__(self, "available_jobs", limit)
-
-    @property
-    def slot_partition(self) -> str:
-        """Target Slurm partition for the candidate slot."""
-        return GPU_PARTITION if self.slot_gpus > 0 else CPU_PARTITION
-
-    @property
-    def agent_cores(self) -> int:
-        """Total CPU cores held or requested by active agent jobs."""
-        return sum(j.cores for j in self.agent_jobs)
-
-    @property
-    def agent_gpus(self) -> int:
-        """Total GPUs held or requested by active agent jobs."""
-        return sum(j.gpus for j in self.agent_jobs)
-
-    @property
-    def user_cores(self) -> int:
-        """Total CPU cores held or requested across all active non-agent user jobs."""
-        return sum(j.cores for j in self.user_jobs)
-
-    @property
-    def user_gpus(self) -> int:
-        """Total GPUs held or requested across all active non-agent user jobs."""
-        return sum(j.gpus for j in self.user_jobs)
-
-    @property
-    def partition_user_cores(self) -> int:
-        """CPU cores held or requested by non-agent user jobs on ``slot_partition``."""
-        target = self.slot_partition
-        return sum(j.cores for j in self.user_jobs if j.targets_partition(target))
-
-    @property
-    def partition_user_gpus(self) -> int:
-        """GPUs held or requested by non-agent user jobs on ``slot_partition``."""
-        target = self.slot_partition
-        return sum(j.gpus for j in self.user_jobs if j.targets_partition(target))
-
-    @property
-    def slot_total_cores(self) -> int:
-        """Total CPU cores requested by one candidate slot across ``slot_nodes``."""
-        return self.slot_nodes * self.slot_cores_per_node
-
-    def to_dict(self) -> dict[str, object]:
-        """
-        Serialize queue usage, configured caps, and remaining headroom to a JSON-ready dictionary.
-
-        Parameters
-        ------------
-        - None
-
-        Return
-        --------
-        - payload (dict[str, object]): structured ``agent``, ``user``, ``caps``, ``slot``,
-          ``cap_headroom`` and ``available`` fields.
-        """
-        return {
-            "agent": {
-                "jobs": len(self.agent_jobs),
-                "running_jobs": sum(j.state == "RUNNING" for j in self.agent_jobs),
-                "pending_jobs": sum(j.state in _PENDING_STATES for j in self.agent_jobs),
-                "cores": self.agent_cores,
-                "gpus": self.agent_gpus,
-            },
-            "user": {
-                "jobs": len(self.user_jobs),
-                "running_jobs": sum(j.state == "RUNNING" for j in self.user_jobs),
-                "pending_jobs": sum(j.state in _PENDING_STATES for j in self.user_jobs),
-                "cores": self.user_cores,
-                "gpus": self.user_gpus,
-                "partition_cores": self.partition_user_cores,
-                "partition_gpus": self.partition_user_gpus,
-            },
-            "caps": {
-                "max_nodes_per_job": self.caps.max_nodes_per_job,
-                "max_cores_per_job": self.caps.max_cores_per_job,
-                "max_gpus_per_job": self.caps.max_gpus_per_job,
-                "max_hours_per_job": self.caps.max_hours_per_job,
-                "max_jobs": self.caps.max_jobs,
-                "max_cores_total": self.caps.max_cores_total,
-                "max_gpus_total": self.caps.max_gpus_total,
-            },
-            "slot": {
-                "partition": self.slot_partition,
-                "nodes": self.slot_nodes,
-                "cores_per_node": self.slot_cores_per_node,
-                "total_cores": self.slot_total_cores,
-                "gpus": self.slot_gpus,
-            },
-            "cap_headroom": {
-                "jobs": self.cap_free_jobs,
-                "cores": self.cap_free_cores,
-                "gpus": self.cap_free_gpus,
-                "slots": self.cap_slots,
-            },
-            "available": {
-                "jobs": self.available_jobs,
-                "cores": self.available_cores,
-                "gpus": self.available_gpus,
-                "slots": self.available_slots,
-            },
-        }
-
-    def format_summary(self) -> str:
-        """
-        Format a concise human-readable readout of active jobs, caps, and available slots.
-
-        Parameters
-        ------------
-        - None
-
-        Return
-        --------
-        - summary (str): multi-line text summary for terminal output.
-        """
-        def _counts(group: tuple[LiveJob, ...]) -> str:
-            """Format running/pending/other breakdown for a job tuple."""
-            run = sum(j.state == "RUNNING" for j in group)
-            pend = sum(j.state in _PENDING_STATES for j in group)
-            other = len(group) - run - pend
-            extra = f", {other} other" if other else ""
-            return f"{len(group)} jobs ({run} running, {pend} pending{extra})"
-
-        nodes_cap = (f"<={self.caps.max_nodes_per_job} nodes, "
-                     if self.caps.max_nodes_per_job is not None else "")
-        slot_shape = f"{self.slot_nodes}x{self.slot_cores_per_node} cores"
-        if self.slot_gpus:
-            slot_shape += f", {self.slot_gpus} GPUs"
-        return "\n".join([
-            f"agent active: {_counts(self.agent_jobs)}, "
-            f"{self.agent_cores} cores, {self.agent_gpus} GPUs",
-            f"user active:  {_counts(self.user_jobs)}, "
-            f"{self.user_cores} cores, {self.user_gpus} GPUs",
-            f"caps total:   {self.caps.max_jobs} jobs, {self.caps.max_cores_total} cores, "
-            f"{self.caps.max_gpus_total} GPUs (per job: {nodes_cap}"
-            f"<={self.caps.max_cores_per_job} cores, <={self.caps.max_gpus_per_job} GPUs)",
-            f"cap headroom: {self.cap_free_jobs} jobs, {self.cap_free_cores} cores, "
-            f"{self.cap_free_gpus} GPUs ({self.cap_slots} slots @ {slot_shape})",
-            f"available:    {self.available_jobs} jobs, {self.available_cores} cores, "
-            f"{self.available_gpus} GPUs "
-            f"({self.available_slots} slots @ {slot_shape} on {self.slot_partition}, "
-            f"yielding to user jobs)",
-        ])
 
 
 def _check_types(obj: object, path: Path) -> None:
@@ -494,18 +270,16 @@ def load_config(path: Path) -> SuperCloudConfig:
 
 def parse_squeue(text: str, *, include_user: bool = False) -> list[LiveJob]:
     """
-    Parse ``squeue -r -h -o '%i|%j|%C:%D:%P|%b|%T'`` (or legacy ``%C``) output into ``LiveJob``s.
+    Parse ``_SQUEUE_CMD`` output into ``LiveJob`` rows.
 
     Parameters
     ------------
-    - text (str): squeue output, one job (or expanded array element) per line.
-    - include_user (bool): when False (default), keep only jobs prefixed with ``JOB_PREFIX``;
-      when True, return both agent and non-agent user jobs.
+    - text (str): squeue output, one job (or ``-r`` expanded array task) per line.
+    - include_user (bool): include non-agent user jobs when True (default: agent jobs only).
 
     Return
     --------
-    - jobs (list[LiveJob]): parsed queue entries; an unparseable line raises SuperCloudError
-      rather than being skipped, so caps and capacity checks never undercount.
+    - jobs (list[LiveJob]): parsed queue entries; raises SuperCloudError on malformed lines.
     """
     jobs = []
     for line in text.splitlines():
@@ -517,234 +291,159 @@ def parse_squeue(text: str, *, include_user: bool = False) -> list[LiveJob]:
             name, cpu_spec, gres, state = rest.rsplit("|", 3)
             if not (include_user or name.startswith(JOB_PREFIX)):
                 continue
-            if ":" in cpu_spec:
-                cores_s, nodes_s, partition = cpu_spec.split(":", 2)
-                cores, nodes = int(cores_s), int(nodes_s)
-                partition = ",".join(p.rstrip("*") for p in partition.split(","))
-            else:
-                cores, nodes, partition = int(cpu_spec), (0 if int(cpu_spec) == 0 else 1), ""
-            # Slurm decrements `%C` and `%D` to `0:0` as nodes release during `COMPLETING`; only
-            # negative values or positive cores across zero nodes are malformed.
-            if cores < 0 or nodes < 0 or (nodes == 0 and cores > 0):
-                raise ValueError("negative counts or positive cores on zero nodes")
-            # Slurm `%b` reports per-node GRES (`tres-per-node`), so scale by allocated nodes.
+            cores_s, nodes_s, partition = cpu_spec.split(":", 2)
+            cores, nodes = int(cores_s), int(nodes_s)
+            if cores < 0 or nodes < 0:
+                raise ValueError("negative resource count")
+            nodes = max(nodes, 1) if cores else nodes
+            # `%b` reports per-node `--gres` GPUs (`--gpus` per-job GRES is not shown by `%b`).
             gpus = sum(int(n) for n in _GPU_RE.findall(gres)) * nodes
-            jobs.append(LiveJob(job_id, name, cores, gpus, state, nodes=nodes, partition=partition))
+            jobs.append(LiveJob(job_id, name, cores, gpus, state, nodes, partition))
         except ValueError as exc:
             raise SuperCloudError(f"unexpected squeue line {line!r}") from exc
     return jobs
 
 
-def _partition_core_budget(caps: Caps, partition: str) -> int:
-    """
-    Effective CPU core ceiling on ``partition`` when yielding to non-agent user jobs.
+def _per_job_cap_problems(req: JobRequest, caps: Caps) -> list[str]:
+    """Per-job resource bounds from ``[caps]``, shared by ``cap_problems`` and ``capacity``."""
+    problems = []
+    if (req.nodes < 1 or req.cores < 1 or req.gpus < 0
+            or not (math.isfinite(req.hours) and req.hours > 0)):
+        problems.append("nodes must be >= 1, cores >= 1, gpus >= 0 and hours a finite number > 0")
+    if caps.max_nodes_per_job is not None and req.nodes > caps.max_nodes_per_job:
+        problems.append(f"{req.nodes} nodes exceeds {caps.max_nodes_per_job} nodes per job")
+    if req.total_cores > caps.max_cores_per_job:
+        problems.append(f"{req.total_cores} cores ({req.nodes}x{req.cores}) exceeds "
+                        f"{caps.max_cores_per_job} cores per job")
+    if req.gpus > caps.max_gpus_per_job:
+        problems.append(f"{req.gpus} GPUs exceeds {caps.max_gpus_per_job} GPUs per job")
+    if req.hours > caps.max_hours_per_job:
+        problems.append(f"{req.hours} hours exceeds {caps.max_hours_per_job} hours per job")
+    return problems
 
-    ``xeon-g6-volta`` provides 40 cores and 2 V100 GPUs per node (standard MIT SuperCloud
-    ``GrpTRES``: ``node=4``, 160 cores); scale up automatically when ``caps.max_gpus_total > 8``
-    while never exceeding ``caps.max_cores_total``.
+
+def _node_problems(req: JobRequest) -> list[str]:
+    """Per-node hardware bounds on ``xeon-p8`` / ``xeon-g6-volta``, shared with ``capacity``."""
+    problems = []
+    if req.nodes > 1 and req.gpus > 0:
+        problems.append("multi-node GPU jobs are not supported (--nodes > 1 requires --gpus 0)")
+    if req.gpus > GPUS_PER_NODE:
+        problems.append(
+            f"{GPU_PARTITION} has at most {GPUS_PER_NODE} GPUs per node (got --gpus {req.gpus})"
+        )
+    max_cores = PARTITION_CORES_PER_NODE.get(req.partition)
+    if max_cores is not None and req.cores > max_cores:
+        hint = f"; use --nodes N --cores {max_cores} for multi-node jobs" if req.gpus == 0 else ""
+        problems.append(
+            f"{req.partition} has at most {max_cores} cores per node (got --cores {req.cores}){hint}"
+        )
+    return problems
+
+
+def _node_packed_slots(part_nodes: int, node_cores: int, jobs: list[LiveJob],
+                       slot_nodes: int, slot_cores: int) -> int:
+    """
+    Upper bound on ``slot_nodes x slot_cores`` jobs fitting in ``part_nodes`` nodes.
+
+    Packs active per-node CPU demands via First-Fit Decreasing so partial-node sweeps (e.g. eight
+    30-core tasks across eight 48-core ``xeon-p8`` nodes) do not fuse leftover fragments into
+    whole-node slots. Assumes tight packing of running tasks and packs CPU cores only (total GPU
+    limits bound GPU slots separately).
 
     Parameters
     ------------
-    - caps (Caps): configured ``[caps]`` limits.
-    - partition (str): target Slurm partition name.
-
-    Return
-    --------
-    - budget_cores (int): CPU core ceiling for ``partition``.
-    """
-    if partition == GPU_PARTITION:
-        gpu_nodes = max(4, math.ceil(caps.max_gpus_total / PARTITION_GPUS_PER_NODE[GPU_PARTITION]))
-        return min(caps.max_cores_total, gpu_nodes * PARTITION_CORES_PER_NODE[GPU_PARTITION])
-    return caps.max_cores_total
-
-
-def _node_packed_slots(
-    budget_cores: int,
-    node_cores: int,
-    partition_jobs: list[LiveJob],
-    slot_nodes: int,
-    slot_cores_per_node: int,
-) -> int:
-    """
-    Bound schedulable ``slot_nodes x slot_cores_per_node`` jobs under per-node core packing.
-
-    Slurm cannot split one node's ``slot_cores_per_node`` request across leftover fragments on
-    separate nodes (e.g. eight 30-core tasks across eight 48-core ``xeon-p8`` nodes leave 144
-    aggregate cores but zero 48-core nodes). Pack active per-node demands via First-Fit Decreasing
-    into ``budget_cores`` worth of ``node_cores`` bins, then count multi-node slots greedily across
-    distinct bins.
-
-    Parameters
-    ------------
-    - budget_cores (int): total CPU core budget on the target partition.
+    - part_nodes (int): user's ``GrpTRES`` node limit on the target partition.
     - node_cores (int): physical CPU cores per node on the target partition.
-    - partition_jobs (list[LiveJob]): active jobs running on or targeting the partition.
-    - slot_nodes (int): nodes required by each candidate job (>= 1).
-    - slot_cores_per_node (int): CPU cores per node required by each candidate job (>= 1).
+    - jobs (list[LiveJob]): active jobs running on or targeting the partition.
+    - slot_nodes (int): distinct nodes required per candidate job.
+    - slot_cores (int): CPU cores per node required per candidate job.
 
     Return
     --------
-    - slots (int): maximum candidate jobs that fit without cross-node core fragmentation.
+    - slots (int): maximum candidate jobs fitting without cross-node core fragmentation.
     """
-    full_nodes, rem_cores = divmod(max(0, budget_cores), node_cores)
-    bins = [node_cores] * full_nodes + ([rem_cores] if rem_cores > 0 else [])
-    demands: list[int] = []
-    for job in partition_jobs:
-        if job.cores <= 0:
-            continue
-        used_nodes = max(1, job.nodes)
-        base, extra = divmod(job.cores, used_nodes)
-        for idx in range(used_nodes):
-            per_node = base + (1 if idx < extra else 0)
-            while per_node > node_cores:
-                demands.append(node_cores)
-                per_node -= node_cores
-            if per_node > 0:
-                demands.append(per_node)
-
-    for demand in sorted(demands, reverse=True):
+    bins = [node_cores] * part_nodes
+    demands = [min(node_cores, base + (i < rem))
+               for j in jobs if j.cores > 0
+               for n in (max(1, math.ceil(j.cores / node_cores), j.nodes),)
+               for base, rem in (divmod(j.cores, n),) for i in range(n)]
+    for d in sorted(demands, reverse=True):
         for i, free in enumerate(bins):
-            if free >= demand:
-                bins[i] -= demand
+            if free >= d:
+                bins[i] -= d
                 break
         else:
-            overflow = demand
             bins.sort(reverse=True)
             for i in range(len(bins)):
-                take = min(bins[i], overflow)
-                bins[i] -= take
-                overflow -= take
-                if overflow == 0:
-                    break
-
-    per_bin = [free // slot_cores_per_node for free in bins if free >= slot_cores_per_node]
-    if slot_nodes == 1:
-        return sum(per_bin)
-    slots = 0
-    while len(per_bin) >= slot_nodes:
-        per_bin.sort(reverse=True)
-        if per_bin[slot_nodes - 1] < 1:
-            break
-        for i in range(slot_nodes):
-            per_bin[i] -= 1
-        slots += 1
-    return slots
+                take = min(bins[i], d)
+                bins[i], d = bins[i] - take, d - take
+    per = [free // slot_cores for free in bins if free >= slot_cores]
+    return max(t for t in range(sum(per) // slot_nodes + 1)
+               if sum(min(p, t) for p in per) >= slot_nodes * t)
 
 
-def compute_capacity(
-    caps: Caps,
-    jobs: list[LiveJob],
-    *,
-    nodes: int = 1,
-    cores: int | None = None,
-    gpus: int = 0,
-) -> QueueCapacity:
+def compute_capacity(caps: Caps, jobs: list[LiveJob], *,
+                     nodes: int = 1, cores: int | None = None, gpus: int = 0) -> dict:
     """
-    Compute remaining ``[caps]`` and yield-adjusted slot headroom from parsed ``squeue`` jobs.
+    Compute remaining ``[caps]`` and partition-allocation slot headroom from parsed ``squeue`` rows.
 
     Parameters
     ------------
     - caps (Caps): configured ``[caps]`` limits from ``supercloud.toml``.
     - jobs (list[LiveJob]): active jobs for the user (both agent and non-agent entries).
     - nodes (int): nodes per candidate slot (>= 1).
-    - cores (int | None): CPU cores per node for one candidate slot; defaults to a full
-      ``xeon-p8`` node (48) for CPU slots or 20 cores per GPU (up to 40) for GPU slots.
+    - cores (int | None): CPU cores per node per slot (default: 48 CPU, or 20 per GPU up to 40).
     - gpus (int): GPUs per candidate slot (>= 0).
 
     Return
     --------
-    - capacity (QueueCapacity): breakdown of active jobs, ``[caps]`` headroom and yield-adjusted
-      available slots.
+    - report (dict): ``agent``, ``user``, ``caps``, ``slot``, ``cap_headroom`` and ``available``.
     """
-    if nodes < 1 or gpus < 0:
-        raise SuperCloudError("nodes must be >= 1, cores >= 1 and gpus >= 0")
-    if any(
-        j.cores < 0 or j.gpus < 0 or j.nodes < 0 or (j.nodes == 0 and (j.cores > 0 or j.gpus > 0))
-        for j in jobs
-    ):
-        raise SuperCloudError(
-            "LiveJob entries must have cores, gpus, nodes >= 0 (and nodes >= 1 when resources > 0)"
-        )
-    if nodes > 1 and gpus > 0:
-        raise SuperCloudError("multi-node GPU jobs are not supported (--nodes > 1 requires --gpus 0)")
-    partition = GPU_PARTITION if gpus > 0 else CPU_PARTITION
-    max_node_gpus = PARTITION_GPUS_PER_NODE[partition]
-    if gpus > max_node_gpus:
-        raise SuperCloudError(
-            f"{partition} has at most {max_node_gpus} GPUs per node (got --gpus {gpus})"
-        )
-    max_node_cores = PARTITION_CORES_PER_NODE[partition]
-    resolved_cores = (
-        (min(20 * gpus, max_node_cores) if gpus > 0 else max_node_cores)
-        if cores is None else cores
-    )
-    if resolved_cores < 1:
-        raise SuperCloudError("nodes must be >= 1, cores >= 1 and gpus >= 0")
-    if resolved_cores > max_node_cores:
-        multi_hint = (
-            f"; use --nodes N --cores {max_node_cores} for multi-node jobs" if gpus == 0 else ""
-        )
-        raise SuperCloudError(
-            f"{partition} has at most {max_node_cores} cores per node "
-            f"(got --cores {resolved_cores}){multi_hint}"
-        )
+    part = GPU_PARTITION if gpus > 0 else CPU_PARTITION
+    node_cores = PARTITION_CORES_PER_NODE[part]
+    if cores is None:
+        cores = min(20 * gpus, node_cores) if gpus > 0 else node_cores
+    req = JobRequest("capacity", "", (), cores, gpus, caps.max_hours_per_job, nodes=nodes)
+    if problems := _node_problems(req) + _per_job_cap_problems(req, caps):
+        raise _refused(problems)
 
-    agent_jobs = tuple(j for j in jobs if j.is_agent)
-    user_jobs = tuple(j for j in jobs if not j.is_agent)
-    agent_cores = sum(j.cores for j in agent_jobs)
-    agent_gpus = sum(j.gpus for j in agent_jobs)
-    # SuperCloud enforces separate GrpTRES limits per partition (`xeon-p8`, `xeon-g6-volta`,
-    # `jupyter-cpu`, ...), so bound available headroom by both global agent `[caps]` and
-    # combined (agent + manual user) occupancy on the target partition.
-    partition_jobs = [j for j in jobs if j.targets_partition(partition)]
-    partition_cores = sum(j.cores for j in partition_jobs)
-    partition_budget = _partition_core_budget(caps, partition)
-    gpu_partition_gpus = sum(j.gpus for j in jobs if j.targets_partition(GPU_PARTITION))
+    def tally(group: list[LiveJob]) -> dict[str, int]:
+        """Count total, running and pending jobs plus aggregate cores and GPUs."""
+        return {"jobs": len(group), "running": sum(j.state == "RUNNING" for j in group),
+                "pending": sum(j.state in _PENDING_STATES for j in group),
+                "cores": sum(j.cores for j in group), "gpus": sum(j.gpus for j in group)}
 
-    cap_free_jobs = max(0, caps.max_jobs - len(agent_jobs))
-    cap_free_cores = max(0, caps.max_cores_total - agent_cores)
-    cap_free_gpus = max(0, caps.max_gpus_total - agent_gpus)
-    available_cores = min(cap_free_cores, max(0, partition_budget - partition_cores))
-    available_gpus = min(cap_free_gpus, max(0, caps.max_gpus_total - gpu_partition_gpus))
-    available_jobs = min(cap_free_jobs, available_cores)
-    if gpus > 0:
-        available_jobs = min(available_jobs, available_gpus)
+    def on_part(j: LiveJob, target: str) -> bool:
+        """True when ``j`` runs on or may schedule onto ``target``."""
+        return target in (j.partition or (GPU_PARTITION if j.gpus else CPU_PARTITION)).split(",")
 
-    slot_total_cores = nodes * resolved_cores
-    fits_per_job = (
-        (caps.max_nodes_per_job is None or nodes <= caps.max_nodes_per_job)
-        and slot_total_cores <= caps.max_cores_per_job
-        and gpus <= caps.max_gpus_per_job
-    )
-    if not fits_per_job:
-        cap_slots = 0
-        available_slots = 0
-    else:
-        cap_slots = min(cap_free_jobs, cap_free_cores // slot_total_cores)
-        packed_slots = _node_packed_slots(
-            partition_budget, max_node_cores, partition_jobs, nodes, resolved_cores
-        )
-        available_slots = min(cap_slots, available_cores // slot_total_cores, packed_slots)
-        if gpus > 0:
-            cap_slots = min(cap_slots, cap_free_gpus // gpus)
-            available_slots = min(available_slots, available_gpus // gpus)
+    agent = tally([j for j in jobs if j.name.startswith(JOB_PREFIX)])
+    user = tally([j for j in jobs if not j.name.startswith(JOB_PREFIX)])
+    cap_jobs = max(0, caps.max_jobs - agent["jobs"])
+    cap_cores = max(0, caps.max_cores_total - agent["cores"])
+    cap_gpus = max(0, caps.max_gpus_total - agent["gpus"])
+    cap_slots = min(cap_jobs, cap_cores // req.total_cores,
+                    *([cap_gpus // gpus] if gpus > 0 else []))
 
-    return QueueCapacity(
-        caps=caps,
-        agent_jobs=agent_jobs,
-        user_jobs=user_jobs,
-        slot_nodes=nodes,
-        slot_cores_per_node=resolved_cores,
-        slot_gpus=gpus,
-        cap_free_jobs=cap_free_jobs,
-        cap_free_cores=cap_free_cores,
-        cap_free_gpus=cap_free_gpus,
-        cap_slots=cap_slots,
-        available_cores=available_cores,
-        available_gpus=available_gpus,
-        available_slots=available_slots,
-        available_jobs=available_jobs,
-    )
+    volta_nodes = max(PARTITION_NODES[GPU_PARTITION],
+                      math.ceil(caps.max_gpus_total / GPUS_PER_NODE))
+    part_nodes = (volta_nodes if gpus > 0
+                  else max(PARTITION_NODES[CPU_PARTITION],
+                           math.ceil(caps.max_cores_total / node_cores)))
+    part_jobs = [j for j in jobs if on_part(j, part)]
+    volta_gpus = sum(j.gpus for j in jobs if on_part(j, GPU_PARTITION))
+    avail_cores = min(cap_cores, max(0, part_nodes * node_cores - sum(j.cores for j in part_jobs)))
+    avail_gpus = min(cap_gpus, max(0, volta_nodes * GPUS_PER_NODE - volta_gpus))
+    packed = _node_packed_slots(part_nodes, node_cores, part_jobs, nodes, cores)
+    avail_slots = min(cap_slots, packed, *([avail_gpus // gpus] if gpus > 0 else []))
+    return {
+        "agent": agent, "user": user, "caps": asdict(caps),
+        "slot": {"partition": part, "nodes": nodes, "cores_per_node": cores,
+                 "total_cores": req.total_cores, "gpus": gpus},
+        "cap_headroom": {"jobs": cap_jobs, "cores": cap_cores, "gpus": cap_gpus,
+                         "slots": cap_slots},
+        "available": {"cores": avail_cores, "gpus": avail_gpus, "slots": avail_slots},
+    }
 
 
 def cap_problems(req: JobRequest, caps: Caps, live: list[LiveJob]) -> list[str]:
@@ -761,21 +460,7 @@ def cap_problems(req: JobRequest, caps: Caps, live: list[LiveJob]) -> list[str]:
     --------
     - problems (list[str]): one message per broken cap.
     """
-    problems = []
-    if (req.nodes < 1 or req.cores < 1 or req.gpus < 0
-            or not (math.isfinite(req.hours) and req.hours > 0)):
-        problems.append("nodes must be >= 1, cores >= 1, gpus >= 0 and hours a finite number > 0")
-    if caps.max_nodes_per_job is not None and req.nodes > caps.max_nodes_per_job:
-        problems.append(f"{req.nodes} nodes exceeds {caps.max_nodes_per_job} nodes per job")
-    if req.total_cores > caps.max_cores_per_job:
-        problems.append(
-            f"{req.total_cores} cores ({req.nodes}x{req.cores}) exceeds "
-            f"{caps.max_cores_per_job} cores per job"
-        )
-    if req.gpus > caps.max_gpus_per_job:
-        problems.append(f"{req.gpus} GPUs exceeds {caps.max_gpus_per_job} GPUs per job")
-    if req.hours > caps.max_hours_per_job:
-        problems.append(f"{req.hours} hours exceeds {caps.max_hours_per_job} hours per job")
+    problems = _per_job_cap_problems(req, caps)
     if len(live) + 1 > caps.max_jobs:
         problems.append(f"{len(live)} agent jobs already queued; cap is {caps.max_jobs} in total")
     used_cores = sum(j.cores for j in live)
@@ -816,23 +501,7 @@ def check_request(req: JobRequest, cfg: SuperCloudConfig, live: list[LiveJob]) -
         if used:
             problems.append(f"{req.module} may not get {option} ({used}): the job must run the "
                             "shipped snapshot")
-    if req.nodes > 1 and req.gpus > 0:
-        problems.append("multi-node GPU jobs are not supported (--nodes > 1 requires --gpus 0)")
-    max_node_gpus = PARTITION_GPUS_PER_NODE.get(req.partition)
-    if max_node_gpus is not None and req.gpus > max_node_gpus:
-        problems.append(
-            f"{req.partition} has at most {max_node_gpus} GPUs per node (got --gpus {req.gpus})"
-        )
-    max_node_cores = PARTITION_CORES_PER_NODE.get(req.partition)
-    if max_node_cores is not None and req.cores >= 1 and req.cores > max_node_cores:
-        multi_hint = (
-            f"; use --nodes N --cores {max_node_cores} for multi-node jobs"
-            if req.gpus == 0 else ""
-        )
-        problems.append(
-            f"{req.partition} has at most {max_node_cores} cores per node "
-            f"(got --cores {req.cores}){multi_hint}"
-        )
+    problems += _node_problems(req)
     if req.gurobi and not cfg.allow_gurobi:
         problems.append("Gurobi jobs are disabled (allow_gurobi = false in the config)")
     bad_env = [name for name, _ in req.env if not _ENV_NAME_RE.match(name)]
@@ -1067,33 +736,24 @@ def live_agent_jobs(cfg: SuperCloudConfig) -> list[LiveJob]:
     return parse_squeue(_ssh(cfg, _SQUEUE_CMD))
 
 
-def live_user_jobs(cfg: SuperCloudConfig) -> list[LiveJob]:
-    """All jobs (agent and non-agent) currently running or pending for this user."""
-    return parse_squeue(_ssh(cfg, _SQUEUE_CMD), include_user=True)
-
-
-def queue_capacity(
-    cfg: SuperCloudConfig,
-    *,
-    nodes: int = 1,
-    cores: int | None = None,
-    gpus: int = 0,
-) -> QueueCapacity:
+def queue_capacity(cfg: SuperCloudConfig, *,
+                   nodes: int = 1, cores: int | None = None, gpus: int = 0) -> dict:
     """
-    Query ``squeue`` on SuperCloud and compute live ``[caps]`` and yield-adjusted slot headroom.
+    Query ``squeue`` on SuperCloud and compute live ``[caps]`` and partition slot headroom.
 
     Parameters
     ------------
     - cfg (SuperCloudConfig): connection settings and ``[caps]``.
     - nodes (int): nodes per candidate slot (>= 1).
-    - cores (int | None): CPU cores per node for one candidate slot (default: 48 CPU / 20 per GPU).
+    - cores (int | None): CPU cores per node per slot (default: 48 CPU, or 20 per GPU).
     - gpus (int): GPUs per candidate slot (>= 0).
 
     Return
     --------
-    - capacity (QueueCapacity): live queue breakdown and remaining slot counts.
+    - report (dict): structured queue usage and remaining slot counts (see ``compute_capacity``).
     """
-    return compute_capacity(cfg.caps, live_user_jobs(cfg), nodes=nodes, cores=cores, gpus=gpus)
+    jobs = parse_squeue(_ssh(cfg, _SQUEUE_CMD), include_user=True)
+    return compute_capacity(cfg.caps, jobs, nodes=nodes, cores=cores, gpus=gpus)
 
 
 def toplevel(path: Path) -> Path:
@@ -1580,18 +1240,11 @@ def main(argv: list[str] | None = None) -> int:
     p_doc = sub.add_parser("doctor", help="check ssh, cluster paths, python env, rsync, licence")
     p_doc.add_argument("--gpu", action="store_true",
                        help="also compile and run a CUDA kernel on a V100 node (queues a job)")
-    p_cap = sub.add_parser(
-        "capacity",
-        help="live agent + user queue usage and available slots against [caps]",
-    )
-    p_cap.add_argument("--nodes", type=int, default=1,
-                       help="nodes per candidate slot (default: 1)")
-    p_cap.add_argument("--cores", type=int, default=None,
-                       help="CPU cores per node per slot (default: 48 CPU, or 20 per GPU)")
-    p_cap.add_argument("--gpus", type=int, default=0,
-                       help="V100 GPUs per candidate slot (default: 0)")
-    p_cap.add_argument("--json", action="store_true",
-                       help="print structured JSON for study drivers")
+    p_cap = sub.add_parser("capacity", help="live agent + user queue usage and free slots")
+    p_cap.add_argument("--nodes", type=int, default=1, help="nodes per candidate slot")
+    p_cap.add_argument("--cores", type=int, default=None, help="CPU cores per node per slot")
+    p_cap.add_argument("--gpus", type=int, default=0, help="V100 GPUs per candidate slot")
+    p_cap.add_argument("--json", action="store_true", help="print JSON for study drivers")
     p_sub = sub.add_parser("submit", help="snapshot this worktree and submit one job")
     p_sub.add_argument("--name", required=True, help="short label, part of the run id")
     p_sub.add_argument("--nodes", type=int, default=1,
@@ -1627,7 +1280,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if doctor(cfg, args.gpu) else 1
         if args.cmd == "capacity":
             cap = queue_capacity(cfg, nodes=args.nodes, cores=args.cores, gpus=args.gpus)
-            print(json.dumps(cap.to_dict(), indent=2) if args.json else cap.format_summary())
+            if args.json:
+                print(json.dumps(cap, indent=2))
+            else:
+                for k in ("agent", "user", "slot", "cap_headroom", "available"):
+                    items = (f"{n}={v}" if k == "slot" else f"{v} {n}" for n, v in cap[k].items())
+                    print(f"{k + ':':14}" + ", ".join(items))
             return 0
         worktree = toplevel(Path.cwd())
         if args.cmd == "submit":

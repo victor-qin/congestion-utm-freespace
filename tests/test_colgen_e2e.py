@@ -2095,3 +2095,260 @@ def test_zeta_colgen_round_trip_modes_overflight_walls_and_guards():
     )
     if not pr_t0.complete and pr_t0.merge_error_bound == 0.0 and pr_t0.reason != "improving_column":
         assert pr_t0.reason != "merge_uncertainty"
+
+
+def test_flight_row_tracker_invariants() -> None:
+    """FlightRowTracker maintains O(|claims|) loads, capacities, exemptions, and clean removals."""
+    from freespace_sim.planner.colgen.network import RowIndex, RowKey
+    from freespace_sim.planner.colgen.row_tracker import FlightRowTracker
+    from freespace_sim.planner.colgen.translate import Column
+
+    hub = Terminal("hub", capacity=2, radius=150.0)
+    row_index = RowIndex()
+    row_index.register_terminal(hub)
+
+    c1 = RowKey.cell(0, 0, 0, 1)
+    c2 = RowKey.cell(1, 0, 0, 2)
+    c3 = RowKey.cell(2, 0, 0, 3)
+    t1 = RowKey.term("hub", 1)
+    fixed_row = RowKey.cell(9, 9, 0, 1)
+
+    tracker = FlightRowTracker(row_index, fixed_loads={fixed_row: 1})
+    assert fixed_row in tracker.saturated_rows()
+    assert not tracker.overloaded_rows()
+
+    col1 = Column(1, 0, 0, None, None, ((0, 0), (1, 0)), 1.0, frozenset({c1, c2, t1}))
+    col2 = Column(2, 0, 0, None, None, ((0, 0), (2, 0)), 2.0, frozenset({c1, c3, t1}))
+    col3 = Column(3, 0, 0, None, None, ((1, 0), (2, 0)), 3.0, frozenset({t1}))
+
+    tracker.set_flight(1, col1)
+    tracker.set_flight(2, col2)
+    # c1 has load 2 > 1 (overloaded), t1 has load 2 == 2 (saturated, not overloaded).
+    assert tracker.overloaded_rows() == frozenset({c1})
+    assert tracker.saturated_rows() == frozenset({c1, c2, c3, t1, fixed_row})
+    assert tracker.conflicted_flights() == frozenset({1, 2})
+    assert tracker.flight_conflict_counts() == {1: 1, 2: 1}
+    assert tracker.conflict_pairs() == {(1, 2): 1}
+
+    # Verify forbidden_rows_excluding(f) matches a freshly built tracker excluding f.
+    for fid in (1, 2):
+        fresh = FlightRowTracker(row_index, fixed_loads={fixed_row: 1})
+        for other_fid, other_col in tracker.columns().items():
+            if other_fid != fid:
+                fresh.set_flight(other_fid, other_col)
+        assert tracker.forbidden_rows_excluding(fid) == fresh.saturated_rows()
+
+    # Overloading cap=2 terminal row with flight 3 keeps t1 forbidden when excluding only 1 flight.
+    tracker.set_flight(3, col3)
+    assert t1 in tracker.overloaded_rows()
+    assert t1 not in tracker.exempt_rows_for(1)
+    assert not tracker.can_accept(Column(4, 0, 0, None, None, ((0, 0), (1, 0)), 1.0, frozenset({t1})))
+    assert tracker.can_accept(
+        Column(1, 0, 0, None, None, ((0, 0), (1, 0)), 1.0, frozenset({c2})),
+        ignore_flight=1,
+    )
+
+    # Replace flight 1 to resolve c1 conflict, then remove all flights.
+    col1_alt = Column(1, 1, 0, None, None, ((0, 0), (1, 0)), 5.0, frozenset({c2}))
+    tracker.set_flight(1, col1_alt)
+    assert c1 not in tracker.overloaded_rows()
+    assert tracker.row_load(c1) == 1
+    assert tracker.remove_flight(1) == col1_alt
+    assert tracker.remove_flight(2) == col2
+    assert tracker.remove_flight(3) == col3
+    assert tracker.remove_flight(99) is None
+    assert len(tracker) == 0
+    assert not tracker.conflicted_flights()
+
+    clean_tracker = FlightRowTracker(row_index)
+    clean_tracker.set_flight(1, col1)
+    clean_tracker.remove_flight(1)
+    assert not clean_tracker._row_load
+    assert not clean_tracker._row_flights
+    assert not clean_tracker._row_cap
+    assert not clean_tracker._saturated_rows
+    assert not clean_tracker._overloaded_rows
+
+
+def test_colgen_params_spatial_diversity_validation() -> None:
+    """New spatial diversity ColGenParams keep defaults, validate domains, and survive pickle upgrades."""
+    from dataclasses import fields
+    import pickle
+
+    defaults = ColGenParams()
+    assert defaults.zeta_parallel_init is False
+    assert defaults.zeta_obstacle_mode == "off"
+
+    for bad in (
+        {"zeta_parallel_init": 1},
+        {"zeta_parallel_init": "yes"},
+        {"zeta_obstacle_mode": 1},
+        {"zeta_obstacle_mode": "invalid"},
+        {"zeta_obstacle_mode": "best_response"},
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            ColGenParams(**bad)
+
+    restored = pickle.loads(
+        pickle.dumps(replace(defaults, zeta_parallel_init=True, zeta_obstacle_mode="hs"))
+    )
+    assert restored.zeta_parallel_init is True
+    assert restored.zeta_obstacle_mode == "hs"
+
+    # Simulate legacy pickle state truncated before the 2 appended fields.
+    legacy_state = [getattr(defaults, f.name) for f in fields(ColGenParams)][:-2]
+    legacy_obj = ColGenParams.__new__(ColGenParams)
+    legacy_obj.__setstate__(legacy_state)
+    assert legacy_obj == defaults
+
+
+@pytest.mark.parametrize(
+    ("mode_name", "param_overrides"),
+    [
+        ("idea1_jacobi", {"zeta_parallel_init": True}),
+        ("idea2_br", {"zeta_obstacle_mode": "br"}),
+        ("idea2_hs", {"zeta_obstacle_mode": "hs"}),
+        ("combo_br", {"zeta_parallel_init": True, "zeta_obstacle_mode": "br"}),
+    ],
+)
+def test_solve_zeta_spatial_diversity_serial_pool_parity(
+    mode_name: str,
+    param_overrides: dict[str, object],
+) -> None:
+    """Parallel initialization and detours preserve serial/pool parity, feasibility and bounds."""
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(12_000.0, 12_000.0),
+        dt_s=4.0,
+        max_ground_delay_s=32.0,
+        max_detour_factor=2.5,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+
+    def pt(cell: tuple[int, int]):
+        p = _point(cell, cfg)
+        return vec(p[0] + 6_000.0, p[1] + 6_000.0, p[2])
+
+    # Four simultaneous crossing flights with distinct endpoints whose geodesics collide at (3, 0),
+    # plus one isolated uncontested flight (5) excluded from CG obstacle searches.
+    requests = [
+        FlightRequest(1, pt((0, 0)), pt((6, 0)), 0.0, 0.0),
+        FlightRequest(2, pt((0, 2)), pt((6, -2)), 0.0, 0.0),
+        FlightRequest(3, pt((3, -3)), pt((3, 3)), 0.0, 0.0),
+        FlightRequest(4, pt((1, 3)), pt((5, -3)), 0.0, 0.0),
+        FlightRequest(5, pt((-6, -2)), pt((-6, 0)), 0.0, 0.0),
+    ]
+    base_params = ColGenParams(
+        solver="highs",
+        seed_ladder_steps=2,
+        max_air_overrun_hops=3,
+        max_iterations=3,
+        time_limit_s=30.0,
+        columns_per_flight=2,
+        zeta_detour_ladder_steps=1,
+        zeta_pricing_gain_stop=0.0,
+        turn_below_90=False,
+        **param_overrides,
+    )
+    opts = ZetaOptions(backend="reference", connection_mode="hex12", arrival_snap_s=1.0, turn_below_90=False)
+
+    serial = solve_zeta(requests, cfg, (), replace(base_params, n_pricing_workers=0), options=opts)
+    pooled = solve_zeta(requests, cfg, (), replace(base_params, n_pricing_workers=2), options=opts)
+
+    for res in (serial, pooled):
+        assert res.stats["served"] == len(requests), mode_name
+        assert res.stats["collision_pair"] is None, mode_name
+        assert res.stats["violated_rows"] == 0, mode_name
+        assert res.stats["global_bound_valid"], mode_name
+        assert res.stats["global_cost_lower_bound"] <= res.stats["objective_cost"] + 1e-5, mode_name
+
+    assert serial.columns == pooled.columns, mode_name
+    assert serial.master.columns == pooled.master.columns, mode_name
+    if mode_name in ("idea1_jacobi", "combo_br"):
+        assert serial.stats["init_rounds_run"] >= 1
+        assert serial.stats["init_initial_conflicts"] > 0
+        assert serial.stats["init_new_columns"] > 0
+    if mode_name != "idea1_jacobi":
+        assert serial.stats["cg_obstacle_columns"] >= 0
+        assert any(row["cg_obstacle_flights"] > 0 for row in serial.stats["history"])
+        assert all(row["cg_obstacle_flights"] <= 4 for row in serial.stats["history"])
+        assert serial.stats["new_spatial_routes"] > 0
+
+
+@pytest.mark.parametrize("obstacle_mode", ["br", "hs"])
+def test_solve_zeta_round_trip_spatial_diversity_parity(obstacle_mode: str) -> None:
+    """Round-trip schedules with obstacle searches agree across serial and pooled solves."""
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(12_000.0, 12_000.0),
+        dt_s=4.0,
+        turnaround_s=16.0,
+        max_ground_delay_s=32.0,
+        max_detour_factor=2.5,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+
+    def pt(cell: tuple[int, int]):
+        p = _point(cell, cfg)
+        return vec(p[0] + 6_000.0, p[1] + 6_000.0, p[2])
+
+    hub = Terminal("rt_sd_hub", capacity=2, radius=180.0)
+    statics = [(pt((0, 0)), hub)]
+    requests = [
+        FlightRequest(1, pt((0, 0)), pt((4, 0)), 0.0, 0.0, origin_terminal=hub, return_to_origin=True),
+        FlightRequest(2, pt((0, 0)), pt((4, 1)), 0.0, 0.0, origin_terminal=hub, return_to_origin=True),
+        FlightRequest(3, pt((4, -2)), pt((4, 2)), 0.0, 0.0, return_to_origin=True),
+        FlightRequest(4, pt((-4, -1)), pt((-4, 1)), 0.0, 0.0, return_to_origin=True),
+    ]
+    base_params = ColGenParams(
+        solver="highs",
+        seed_ladder_steps=2,
+        max_air_overrun_hops=2,
+        max_iterations=3,
+        time_limit_s=30.0,
+        columns_per_flight=2,
+        zeta_detour_ladder_steps=1,
+        zeta_pricing_gain_stop=0.0,
+        turn_below_90=False,
+        zeta_parallel_init=True,
+        zeta_obstacle_mode=obstacle_mode,
+    )
+    opts = ZetaOptions(
+        backend="compiled",
+        compiled_loop=True,
+        compiled_history=True,
+        connection_mode="hex12",
+        arrival_snap_s=1.0,
+        turn_below_90=False,
+    )
+
+    serial = solve_zeta(requests, cfg, statics, replace(base_params, n_pricing_workers=0), options=opts)
+    pooled = solve_zeta(requests, cfg, statics, replace(base_params, n_pricing_workers=2), options=opts)
+
+    for res in (serial, pooled):
+        assert res.stats["served"] == len(requests)
+        assert res.stats["collision_pair"] is None
+        assert res.stats["violated_rows"] == 0
+        assert res.stats["global_bound_valid"]
+        assert res.stats["global_cost_lower_bound"] <= res.stats["objective_cost"] + 1e-5
+        for fid in (1, 2, 3, 4):
+            assert res.columns[fid].is_round_trip
+            assert res.intents[fid].leg_starts
+            assert any(r.kind == "cell" and r.level == -1 for r in res.columns[fid].claims)
+
+    assert serial.columns == pooled.columns
+    assert serial.master.columns == pooled.master.columns
+    assert serial.stats["init_rounds_run"] >= 1
+    assert serial.stats["init_initial_conflicts"] > 0

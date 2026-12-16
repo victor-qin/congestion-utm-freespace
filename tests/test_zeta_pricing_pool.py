@@ -1591,3 +1591,150 @@ def test_zeta_round_trip_pool_matches_serial_with_stealing_and_walls(work_steali
                     assert res.column.is_round_trip
                     assert res.column.claims.isdisjoint(forb)
                     known[fid].append(res.column)
+
+
+@pytest.mark.parametrize("work_stealing", [False, True])
+def test_graph_claimable_scope_and_obstacle_sweep_parity(work_stealing: bool) -> None:
+    """Scoped obstacle sweeps match full-set search and preserve pool prefix invariants."""
+    from freespace_sim.planner.colgen.spatial_diversity import (
+        ObstacleView,
+        SweepObstacleIndex,
+        graph_claimable_scope,
+        price_obstacle_views,
+    )
+    from freespace_sim.planner.colgen.zeta import synthesize_shifted_columns
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool
+    from freespace_sim.planner.colgen.objective import cost_model
+    from freespace_sim.planner.zeta.search import search
+    from freespace_sim.planner.zeta.model import SearchSettings
+    from freespace_sim.types import Terminal
+
+    cfg = _cfg(
+        max_ground_delay_s=24.0,
+        max_detour_factor=2.5,
+        fixed_exit_lanes=True,
+    )
+    hub = Terminal("scope_hub", capacity=2, radius=180.0)
+    hub_pt = hg.hex_center(0, 0, hg.circumradius(cfg))
+    hub_vec = vec(hub_pt[0], hub_pt[1], cfg.ground_level_m)
+    cust_a = vec(*hg.hex_center(5, 0, hg.circumradius(cfg)), cfg.ground_level_m)
+    cust_b = vec(*hg.hex_center(0, 5, hg.circumradius(cfg)), cfg.ground_level_m)
+    cust_c = vec(*hg.hex_center(-5, 3, hg.circumradius(cfg)), cfg.ground_level_m)
+    requests = [
+        FlightRequest(1, hub_vec, cust_a, 0.0, 0.0, origin_terminal=hub),
+        FlightRequest(2, cust_b, hub_vec, 0.0, 0.0, dest_terminal=hub),
+        FlightRequest(3, cust_c, cust_a, 0.0, 0.0),
+    ]
+    params = _params(
+        n_pricing_workers=2,
+        max_air_overrun_hops=3,
+        columns_per_flight=2,
+        zeta_detour_ladder_steps=2,
+    )
+    opts = ZetaOptions(
+        backend="reference",
+        connection_mode="primitive",
+        connection_radius_m=525.0,
+        arrival_snap_s=1.0,
+        turn_below_90=True,
+    )
+    params = replace(params, turn_below_90=True)
+    catalog = StaticTerminalCatalog(((hub_vec, hub),), cfg)
+    row_index = RowIndex()
+    row_index.register_terminal(hub)
+    model = cost_model(cfg, params)
+    graphs = {
+        req.flight_id: ZetaGraph(
+            build_flight_graph(req, cfg, catalog, params),
+            cfg,
+            row_index,
+            opts,
+        )
+        for req in requests
+    }
+
+    known: dict[int, list[Column]] = {}
+    for fid, graph in graphs.items():
+        scope = graph_claimable_scope(graph)
+        seeds = graph.seed_columns(params)
+        assert seeds
+        known[fid] = list(seeds)
+        for col in seeds:
+            assert all(scope.contains(row) for row in col.claims)
+            for shifted in synthesize_shifted_columns(graph, col, model, 2):
+                assert all(scope.contains(row) for row in shifted.claims)
+
+    # Block interior cells of flight 1 and 3 seeds plus distant out-of-scope rows.
+    mid_cell_1 = known[1][0].cell_path[len(known[1][0].cell_path) // 2]
+    mid_cell_3 = known[3][0].cell_path[len(known[3][0].cell_path) // 2]
+    base_forbidden = frozenset({
+        *(RowKey.cell(mid_cell_1[0], mid_cell_1[1], 0, s) for s in range(0, 20)),
+        *(RowKey.cell(mid_cell_3[0], mid_cell_3[1], 0, s) for s in range(0, 20)),
+        RowKey.cell(999, 999, 0, 500),
+    })
+    fixed_forbidden = frozenset({RowKey.term("scope_hub", 1)})
+    exempt_1 = frozenset({RowKey.cell(mid_cell_1[0], mid_cell_1[1], 0, 0)})
+    extra_1 = frozenset({RowKey.cell(mid_cell_1[0], mid_cell_1[1], 0, 2)})
+
+    # Verify SweepObstacleIndex filtering matches full-set search exactly.
+    obs_idx = SweepObstacleIndex(base_forbidden, fixed_forbidden)
+    local_1 = obs_idx.local_forbidden_for(graphs[1], exempt_1, extra_1)
+    full_1 = (base_forbidden - exempt_1) | fixed_forbidden | extra_1
+    prev_opts = graphs[1].options
+    graphs[1].options = replace(
+        prev_opts,
+        early_return=True,
+        endpoint_dp_check=False,
+        endpoint_dp_table_handoff=False,
+        max_expansions=8_000,
+    )
+    try:
+        settings = SearchSettings(
+            model,
+            params.epsilon,
+            target_cost=params.M,
+            max_routes=1,
+            max_spatial_overlap=params.zeta_spatial_overlap_max,
+            extra_route_expansions=0,
+        )
+        res_local = search(graphs[1], {}, settings, forbidden_rows=local_1)
+        res_full = search(graphs[1], {}, settings, forbidden_rows=full_1)
+    finally:
+        graphs[1].options = prev_opts
+    assert res_local.route == res_full.route
+    assert res_local.extra_routes == res_full.extra_routes
+    if res_local.route is not None:
+        assert all(graph_claimable_scope(graphs[1]).contains(r) for r in res_local.route.claims)
+
+    specs = {
+        1: (ObstacleView(exempt_rows=exempt_1, extra_forbidden=extra_1),),
+        3: (ObstacleView(),),
+    }
+    serial_obs = {
+        fid: price_obstacle_views(
+            graphs[fid],
+            views,
+            params,
+            known_columns=known[fid],
+            base_forbidden=base_forbidden,
+            fixed_forbidden=fixed_forbidden,
+            obs_index=obs_idx,
+        )
+        for fid, views in specs.items()
+    }
+    with ZetaPricingPool(graphs, params, work_stealing=work_stealing) as pool:
+        seed_sweep = pool.run_seed_sweep({}, fixed_forbidden)
+        assert seed_sweep.complete and seed_sweep.failure is None
+        pool_known = {fid: list(seed.columns) for fid, seed in seed_sweep.results}
+        obs_sweep = pool.run_obstacle_sweep(specs, base_forbidden, fixed_forbidden, pool_known)
+        assert obs_sweep.complete and obs_sweep.failure is None
+        obs_by_fid = dict(obs_sweep.results)
+        assert set(obs_by_fid) == {1, 3}
+        assert not pool._cost  # Obstacle sweeps must not pollute dual-pricing rebalance costs.
+        for fid in (1, 3):
+            assert obs_by_fid[fid].primary_columns == serial_obs[fid].primary_columns
+            assert obs_by_fid[fid].columns == serial_obs[fid].columns
+            pool_known[fid].extend(obs_by_fid[fid].columns)
+        # Subsequent dual-priced sweep remains clean and consistent with updated pool_known.
+        follow_sweep = pool.run_sweep({}, {fid: 0.0 for fid in graphs}, pool_known, fixed_forbidden)
+        assert follow_sweep.complete and follow_sweep.failure is None

@@ -44,6 +44,7 @@ from .zeta_pool import (
     search_label_cap,
 )
 from . import zeta_pool as _zeta_pool_mod
+from .spatial_diversity import run_cg_obstacle_round, run_parallel_init_rounds
 
 
 @dataclass(frozen=True)
@@ -486,6 +487,24 @@ def _solve_zeta(
     last_legacy_selection: dict[int, Column] | None = None
     extra_routes_total = 0
     ladder_columns_total = 0
+    init_stats: dict[str, Any] = {
+        "init_rounds_run": 0,
+        "init_wall_s": 0.0,
+        "init_new_columns": 0,
+        "init_new_spatial_routes": 0,
+        "init_expanded": 0,
+        "init_initial_conflicts": 0,
+        "init_initial_conflicted_flights": 0,
+        "init_final_conflicts": 0,
+        "init_final_conflicted_flights": 0,
+        "init_incumbent_cost": None,
+        "init_flip_flights": 0,
+        "init_failure": None,
+        "init_history": [],
+    }
+    cg_obstacle_wall_s = 0.0
+    cg_obstacle_columns_total = 0
+    cg_obstacle_expanded_total = 0
     pool_params = replace(
         params,
         zeta_work_stealing=True if params.zeta_work_stealing is None else params.zeta_work_stealing,
@@ -561,8 +580,30 @@ def _solve_zeta(
         master.set_heuristic(incumbent)
         if provided_primary and master.is_claim_feasible(provided_primary):
             incumbent = _keep_incumbent(master, incumbent, master.complete_selection(provided_primary))
+        if params.zeta_parallel_init and seed_failure is None and graphs:
+            if time.monotonic() >= pricing_deadline:
+                init_stats["init_failure"] = "deadline"
+            else:
+                init_selection, init_stats = run_parallel_init_rounds(
+                    graphs=graphs,
+                    master=master,
+                    row_index=row_index,
+                    fixed_loads=fixed_loads,
+                    forbidden=forbidden,
+                    pool_by_flight=pool_by_flight,
+                    seen=seen,
+                    params=params,
+                    cfg=cfg,
+                    workers=workers,
+                    pricing_deadline=pricing_deadline,
+                    is_real_pool=is_real_pool,
+                )
+                incumbent = _keep_incumbent(master, incumbent, init_selection)
+        init_failure = init_stats.get("init_failure")
         if seed_failure is not None:
             termination = "seed_" + seed_failure
+        elif init_failure is not None:
+            termination = "time_limit" if init_failure == "deadline" else "init_" + init_failure
         duals: dict[RowKey, float] = {}
         flight_duals: dict[int, float] = {}
         dual_objective = math.nan
@@ -570,7 +611,7 @@ def _solve_zeta(
         dual_selection_status: str | None = None
         prev_no_proposal_gain_stop: float | None = None
         for iteration in range(1, params.max_iterations + 1):
-            if seed_failure is not None:
+            if seed_failure is not None or init_failure is not None:
                 break
             heap.freeze()
             if time.monotonic() >= pricing_deadline:
@@ -741,7 +782,7 @@ def _solve_zeta(
                 lp_gap_cost = _relative_cost_gap(lp_cost, lower_cost)
                 lp_gap_revenue = _relative_revenue_gap(global_upper, lp_objective)
             lp_gap = lp_gap_revenue if params.gap_metric == "revenue" else lp_gap_cost
-            history.append({
+            history_entry = {
                 "iteration": iteration,
                 "lp_objective": lp_objective,
                 "dual_selection": dual_selection,
@@ -788,7 +829,14 @@ def _solve_zeta(
                 "endpoint_dp_stops": sum(result.endpoint_dp_stops for _, result in results),
                 "endpoint_dp_handoffs": sum(result.endpoint_dp_handoffs for _, result in results),
                 "endpoint_dp_s": sum(result.endpoint_dp_s for _, result in results),
-            })
+                "cg_obstacle_wall_s": 0.0,
+                "cg_obstacle_flights": 0,
+                "cg_obstacle_views": 0,
+                "cg_obstacle_columns": 0,
+                "cg_obstacle_expanded": 0,
+                "cg_obstacle_failure": None,
+            }
+            history.append(history_entry)
             if sweep_failure is not None:
                 termination = "pricing_" + sweep_failure
                 break
@@ -801,10 +849,44 @@ def _solve_zeta(
                 complete = True
                 termination = "converged"
                 break
+            obs_added = 0
+            if params.zeta_obstacle_mode != "off" and graphs:
+                if time.monotonic() >= pricing_deadline:
+                    termination = "time_limit"
+                    break
+                obs_added, obs_cand, obs_round_stats = run_cg_obstacle_round(
+                    master=master,
+                    x=x,
+                    graphs=graphs,
+                    row_index=row_index,
+                    fixed_loads=fixed_loads,
+                    forbidden=forbidden,
+                    pool_by_flight=pool_by_flight,
+                    seen=seen,
+                    params=params,
+                    workers=workers,
+                    pricing_deadline=pricing_deadline,
+                    is_real_pool=is_real_pool,
+                )
+                incumbent = _keep_incumbent(master, incumbent, obs_cand)
+                history_entry.update(obs_round_stats)
+                cg_obstacle_wall_s += obs_round_stats["cg_obstacle_wall_s"]
+                cg_obstacle_columns_total += obs_added
+                cg_obstacle_expanded_total += obs_round_stats["cg_obstacle_expanded"]
+                if obs_added > 0:
+                    lp_current = False
+                    real_dual_lp = None
+                    prev_no_proposal_gain_stop = None
+                obs_failure = obs_round_stats.get("cg_obstacle_failure")
+                if obs_failure is not None:
+                    termination = (
+                        "time_limit" if obs_failure == "deadline" else "obstacle_" + obs_failure
+                    )
+                    break
             if lp_gap <= params.lp_gap and (iteration >= params.min_iterations or not proposals):
                 termination = "lp_gap"
                 break
-            if not sweep_complete and not proposals:
+            if not sweep_complete and not proposals and obs_added == 0:
                 if round_gain_stop > params.zeta_pricing_gain_stop and gain_bound_searches > 0:
                     prev_no_proposal_gain_stop = round_gain_stop
                     continue
@@ -982,6 +1064,12 @@ def _solve_zeta(
         "zeta_pricing_gain_stop": params.zeta_pricing_gain_stop,
         "zeta_pricing_gain_stop_init": params.zeta_pricing_gain_stop_init,
         "zeta_pricing_gain_stop_decay": params.zeta_pricing_gain_stop_decay,
+        "zeta_parallel_init": params.zeta_parallel_init,
+        "zeta_obstacle_mode": params.zeta_obstacle_mode,
+        "cg_obstacle_wall_s": cg_obstacle_wall_s,
+        "cg_obstacle_columns": cg_obstacle_columns_total,
+        "cg_obstacle_expanded": cg_obstacle_expanded_total,
+        **init_stats,
         "zeta_detour_ladder_steps": params.zeta_detour_ladder_steps,
         "columns_per_flight": params.columns_per_flight,
         "zeta_columns_per_flight": raw_zeta_cols_per_flight,

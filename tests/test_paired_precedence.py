@@ -132,16 +132,34 @@ def test_an_itinerary_is_denied_whole_when_its_return_cannot_be_planned(monkeypa
     assert out.request is req                               # the itinerary, not the leg it split off
 
 
-def test_colgen_refuses_an_itinerary_rather_than_dropping_the_return():
-    """Colgen prices one path per flight, so an itinerary would be solved as its outbound alone —
-    indistinguishable in the output from a one-way delivery. It must fail loudly instead."""
+def test_colgen_plans_a_round_trip_itinerary_with_pad_dwell():
+    """Colgen plans round-trip requests as one itinerary with customer pad dwell and return leg."""
+    from freespace_sim import verify
+    from freespace_sim.dss import DSS
+    from freespace_sim.geometry import CylinderSpec
+    from freespace_sim.ledger import ReservationLedger
+    from freespace_sim.mechanism import FCFSMechanism
     from freespace_sim.planner.colgen.batch import run_batch
+    from freespace_sim.planner.colgen.params import ColGenParams
     from freespace_sim.scenario import scenario_from_requests
 
+    cfg = SimConfig(flight_levels_m=(100.0,), airspace_ceiling_m=125.0)
+    ledger = ReservationLedger(cfg)
+    dss = DSS(ledger, FCFSMechanism())
     scen = scenario_from_requests([
         FlightRequest(1, HUB, CUST, 0.0, return_to_origin=True, turnaround_s=30.0)])
-    with pytest.raises(NotImplementedError, match="round-trip itineraries"):
-        run_batch(scen, SimConfig(), None, None, (), None, None, None)
+    intents, _stats = run_batch(
+        scen, cfg, ledger, dss, (), lambda *_a: None, None, None,
+        params=ColGenParams(solver="highs"),
+    )
+    assert len(intents) == 1 and intents[0].accepted
+    assert intents[0].leg_starts
+    assert any(
+        isinstance(v.shape, CylinderSpec)
+        and v.shape.z_hi <= cfg.ground_level_m + cfg.ground_box_height_m + 1e-6
+        for v in intents[0].volumes or ()
+    )
+    assert verify.find_interflight_conflict(intents, cfg) is None
 
 
 def test_the_pad_hold_is_deconflicted_by_the_search():

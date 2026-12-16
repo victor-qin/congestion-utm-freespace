@@ -105,14 +105,14 @@ import traceback
 import uuid
 import warnings
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 
 from ...config import SimConfig
 from ...progress import RollingRate
 from ...types import FlightRequest, as_terminal
-from .network import FlightGraph, StaticTerminalCatalog, build_flight_graph
+from .network import FlightGraph, RowKey, StaticTerminalCatalog, build_flight_graph
 from .params import ColGenParams
 from .objective import cost_model
 from .pricing import (
@@ -675,6 +675,8 @@ def _init_worker(
     cfg: SimConfig,
     params: ColGenParams,
     catalog: StaticTerminalCatalog,
+    forbidden_rows: AbstractSet[RowKey] = frozenset(),
+    ground_pad_rows: bool = False,
 ) -> None:
     """Build this worker's view of ITS OWN flights. Runs once per worker per solve.
 
@@ -699,6 +701,7 @@ def _init_worker(
     - cfg (SimConfig): simulation config, stored and used to build each graph.
     - params (ColGenParams): solver controls, stored and used to build each graph.
     - catalog (StaticTerminalCatalog): the shared wall catalogue every graph must see.
+    - forbidden_rows (AbstractSet[RowKey]): fixed-claim walls saturated for this whole solve.
 
     Return
     --------
@@ -710,8 +713,21 @@ def _init_worker(
     _WORKER["sweep"] = None
     try:
         _WORKER["worker_index"] = int(worker)
+        worker_ground_pad_rows = bool(
+            ground_pad_rows
+            or any(row.kind == "cell" and row.level == -1 for row in forbidden_rows)
+            or any(
+                request.return_to_origin
+                or request.parked_since_s is not None
+                or request.pad_hold_after_s > 0.0
+                for request in worker_requests
+            )
+        )
+        _WORKER["ground_pad_rows"] = worker_ground_pad_rows
         _WORKER["graphs"] = {
-            request.flight_id: build_flight_graph(request, cfg, catalog, params)
+            request.flight_id: build_flight_graph(
+                request, cfg, catalog, params, _ground_pad_rows=worker_ground_pad_rows
+            )
             for request in worker_requests
         }
         # A set, not a frozenset: work stealing adds and releases flights mid-solve.
@@ -719,6 +735,7 @@ def _init_worker(
         _WORKER["cfg"] = cfg
         _WORKER["params"] = params
         _WORKER["catalog"] = catalog
+        _WORKER["forbidden_rows"] = frozenset(forbidden_rows)
     except Exception:
         # The traceback as TEXT, because the exception object itself may not survive the
         # trip back: it is re-raised below as a `RuntimeError`, which always pickles.
@@ -825,7 +842,12 @@ def _adopt_flights(
         flight_id = request.flight_id
         if flight_id not in graphs:
             graphs[flight_id] = build_flight_graph(
-                request, _WORKER["cfg"], _WORKER["catalog"], _WORKER["params"])
+                request,
+                _WORKER["cfg"],
+                _WORKER["catalog"],
+                _WORKER["params"],
+                _ground_pad_rows=bool(_WORKER.get("ground_pad_rows", False)),
+            )
         _WORKER["worker_flights"].add(flight_id)
         if state is not None and state[0] == epoch:
             if flight_dual is not None:
@@ -842,7 +864,11 @@ def _release_flights(flight_ids: Iterable[int]) -> None:
         _WORKER.get("worker_flights", set()).discard(flight_id)
 
 
-def _worker_main(conn, worker_index, requests, cfg, params, catalog) -> None:
+def _worker_main(
+    conn, worker_index, requests, cfg, params, catalog,
+    forbidden_rows: AbstractSet[RowKey] = frozenset(),
+    ground_pad_rows: bool = False,
+) -> None:
     """One pricing worker: build this worker's flights, then serve the parent's pipe.
 
     Replaces ``mp.Pool``'s task queue, and the reason is teardown. A pool's handler THREADS
@@ -894,7 +920,10 @@ def _worker_main(conn, worker_index, requests, cfg, params, catalog) -> None:
     """
 
     try:
-        _init_worker(worker_index, requests, cfg, params, catalog)
+        _init_worker(
+            worker_index, requests, cfg, params, catalog, forbidden_rows,
+            ground_pad_rows=ground_pad_rows,
+        )
         # The initializer RECORDS rather than raises (see `_init_worker`), so the error --
         # if any -- rides the readiness message. The parent then fails the whole pool with
         # the cause, instead of discovering it on some later flight.
@@ -1003,8 +1032,13 @@ def _seed_one(epoch: tuple, flight_id: int) -> tuple:
     graph, state = _worker_state(epoch, flight_id)
     started = time.perf_counter()
     try:
-        column = seed_column(graph, _WORKER["cfg"], deadline=state[4],
-                             model=cost_model(_WORKER["cfg"], _WORKER["params"]))
+        column = seed_column(
+            graph,
+            _WORKER["cfg"],
+            forbidden_rows=_WORKER.get("forbidden_rows", frozenset()),
+            deadline=state[4],
+            model=cost_model(_WORKER["cfg"], _WORKER["params"]),
+        )
     except PricingTimeout:
         return flight_id, False, 0.0, None, time.perf_counter() - started, {}, {}
     except ValueError:
@@ -1074,6 +1108,7 @@ def _price_one(epoch: tuple, flight_id: int) -> tuple:
             flight_duals[flight_id],
             _WORKER["cfg"],
             _WORKER["params"],
+            forbidden_rows=_WORKER.get("forbidden_rows", frozenset()),
             **extra_kwargs,
             heuristic_only=heuristic_only,
             known_column=known_columns.get(flight_id),
@@ -1197,6 +1232,7 @@ def price_sweep(
     flight_duals: dict[int, float],
     known_columns: dict[int, Column],
     *,
+    forbidden_rows: AbstractSet[RowKey] = frozenset(),
     deadline: float | None = None,
     pool: "PricingPool | None" = None,
     heuristic_only: bool = False,
@@ -1240,35 +1276,42 @@ def price_sweep(
     - output (SweepResult): ordered results with independent completion and proof status.
     """
 
+    forbidden_key = frozenset(forbidden_rows)
     if isinstance(pool, PricingPool) and (
         pool._cfg != cfg or pool._params != params or pool._catalog != catalog
+        or pool._forbidden_rows != forbidden_key
         or pool._request_definitions != tuple(_request_definition(r) for r in requests)
     ):
         raise ValueError("pricing pool does not match the current request/config/catalog snapshot")
     if params.pricing_device == "gpu":
+        if any(getattr(graph, "return_graph", None) is not None for graph in graphs.values()):
+            raise NotImplementedError(
+                "GPU colgen pricing does not yet support round-trip itineraries; use pricing_device='cpu'"
+            )
         if pool is not None:
             raise ValueError("GPU pricing cannot use a CPU pricing pool")
         if heuristic_only:
             raise ValueError("GPU pricing does not implement the CPU cheap-pricing stage")
         result = _sweep_gpu(
             pricing_order, graphs, cfg, params, dual_view, flight_duals,
-            known_columns, deadline, platform,
+            known_columns, deadline, platform, forbidden_rows=forbidden_key,
         )
     elif params.n_pricing_workers == 0:
         if platform is not None:
             raise ValueError("A GPU platform cannot be supplied to CPU pricing")
         result = _sweep_sequential(
             pricing_order, graphs, cfg, params, dual_view, flight_duals,
-            known_columns, deadline, heuristic_only,
+            known_columns, deadline, heuristic_only, forbidden_rows=forbidden_key,
         )
     else:
         if platform is not None:
             raise ValueError("A GPU platform cannot be supplied to CPU pricing")
         result = _sweep_parallel(
             pricing_order, requests, cfg, params, catalog, duals, flight_duals,
-            known_columns, deadline, pool, heuristic_only,
+            known_columns, deadline, pool, heuristic_only, forbidden_rows=forbidden_key,
         )
-    if params.pricing_device == "cpu" and (heuristic_only or not result.complete):
+    unproved = any(r.get("unproved_overlap") for r in result.flight_records)
+    if params.pricing_device == "cpu" and (heuristic_only or not result.complete or unproved):
         result = replace(result, certified=False,
                          status="deadline" if not result.complete else "approximate")
     return _receipt(result, requests, graphs, cfg, params, catalog)
@@ -1316,6 +1359,7 @@ def _sweep_gpu(
     params: ColGenParams, dual_view: DualView, flight_duals: Mapping[int, float],
     known_columns: Mapping[int, Column], deadline: float | None,
     platform: PricingPlatform | None,
+    *, forbidden_rows: AbstractSet[RowKey] = frozenset(),
 ) -> SweepResult:
     """Run bounded GPU batches and retain feasible incumbents without inventing a bound.
 
@@ -1356,11 +1400,13 @@ def _sweep_gpu(
     log.info("pricing sweep: %d flights on %s GPU, %s arithmetic",
              len(pricing_order), params.pricing_gpu_backend,
              "CPU-verified" if params.pricing_cpu_recompute else "unchecked FP32")
+    forbidden_key = frozenset(forbidden_rows)
     prepared_batches = None
     if params.pricing_gpu_prepare_workers:
         prepared_batches = platform.price_batches([
             PricingProblem(graphs[fid], cfg, params, dual_view, flight_duals[fid],
-                           known_column=known_columns.get(fid)) for fid in pricing_order
+                           known_column=known_columns.get(fid),
+                           forbidden_rows=forbidden_key) for fid in pricing_order
         ], params.pricing_gpu_batch_size, deadline)
     try:
         for start in range(0, len(pricing_order), params.pricing_gpu_batch_size):
@@ -1369,7 +1415,8 @@ def _sweep_gpu(
                 break
             batch_ids = pricing_order[start:start + params.pricing_gpu_batch_size]
             problems = [PricingProblem(graphs[fid], cfg, params, dual_view, flight_duals[fid],
-                                       known_column=known_columns.get(fid)) for fid in batch_ids]
+                                       known_column=known_columns.get(fid),
+                                       forbidden_rows=forbidden_key) for fid in batch_ids]
             batch_started = time.perf_counter()
             results = (platform.price_batch(problems, deadline=deadline) if prepared_batches is None
                        else next(prepared_batches))
@@ -1451,7 +1498,7 @@ def _sweep_gpu(
 
 def _sweep_sequential(
     pricing_order, graphs, cfg, params, dual_view, flight_duals, known_columns, deadline,
-    heuristic_only=False,
+    heuristic_only=False, *, forbidden_rows: AbstractSet[RowKey] = frozenset(),
 ) -> SweepResult:
     """The original in-process loop, kept verbatim as the parity baseline.
 
@@ -1500,6 +1547,7 @@ def _sweep_sequential(
                 flight_duals[flight_id],
                 cfg,
                 params,
+                forbidden_rows=forbidden_rows,
                 **extra_kwargs,
                 heuristic_only=heuristic_only,
                 known_column=known_columns.get(flight_id),
@@ -1610,7 +1658,10 @@ class PricingPool:
     holds one graph per flight.
     """
 
-    def __init__(self, requests, cfg: SimConfig, params: ColGenParams, catalog) -> None:
+    def __init__(
+        self, requests, cfg: SimConfig, params: ColGenParams, catalog,
+        *, forbidden_rows: AbstractSet[RowKey] = frozenset(),
+    ) -> None:
         """Assign every request its initial worker and prepare an unstarted pool.
 
         Builds the flight->worker map (:func:`_worker_assignment`); the processes themselves
@@ -1622,6 +1673,7 @@ class PricingPool:
         - cfg (SimConfig): simulation config, forwarded to each worker.
         - params (ColGenParams): supplies ``n_pricing_workers`` (must be >= 1) and chunksize.
         - catalog (StaticTerminalCatalog): the shared wall catalogue, forwarded to workers.
+        - forbidden_rows (AbstractSet[RowKey]): fixed-claim walls saturated for the solve.
 
         Return
         --------
@@ -1632,6 +1684,16 @@ class PricingPool:
         self._cfg = cfg
         self._params = params
         self._catalog = catalog
+        self._forbidden_rows = frozenset(forbidden_rows)
+        self._ground_pad_rows = bool(
+            any(row.kind == "cell" and row.level == -1 for row in self._forbidden_rows)
+            or any(
+                request.return_to_origin
+                or request.parked_since_s is not None
+                or request.pad_hold_after_s > 0.0
+                for request in self._requests
+            )
+        )
         self._n_workers = int(params.n_pricing_workers)
         if self._n_workers <= 0:
             raise ValueError("PricingPool needs at least one worker")
@@ -1718,12 +1780,17 @@ class PricingPool:
                             f"{self._n_workers}"
                         )
                     parent_conn, child_conn = ctx.Pipe()
+                    args = (
+                        child_conn, worker, worker_requests[worker], self._cfg,
+                        self._params, self._catalog,
+                    )
+                    if self._ground_pad_rows:
+                        args = (*args, self._forbidden_rows, True)
+                    elif self._forbidden_rows:
+                        args = (*args, self._forbidden_rows)
                     proc = ctx.Process(
                         target=_worker_main,
-                        args=(
-                            child_conn, worker, worker_requests[worker], self._cfg,
-                            self._params, self._catalog,
-                        ),
+                        args=args,
                         daemon=True,
                     )
                     proc.start()
@@ -1748,6 +1815,8 @@ class PricingPool:
                         "cfg": self._cfg,
                         "params": self._params,
                         "catalog": self._catalog,
+                        **({"forbidden_rows": self._forbidden_rows} if self._forbidden_rows else {}),
+                        **({"ground_pad_rows": True} if self._ground_pad_rows else {}),
                         "workers": tuple((w, worker_requests[w]) for w in indices),
                     }
                     for rank, (_host, indices) in enumerate(self._host_plan[1:])
@@ -2096,6 +2165,7 @@ class PricingPool:
 def _sweep_parallel(
     pricing_order, requests, cfg, params, catalog, duals, flight_duals,
     known_columns, deadline, pool: "PricingPool | None" = None, heuristic_only=False,
+    *, forbidden_rows: AbstractSet[RowKey] = frozenset(),
 ) -> SweepResult:
     """Fan the sweep across the workers, on a caller-owned pool when there is one.
 
@@ -2126,7 +2196,7 @@ def _sweep_parallel(
     if pool is not None:
         return pool.run_sweep(pricing_order, duals, flight_duals, known_columns, deadline,
                               heuristic_only)
-    with PricingPool(requests, cfg, params, catalog) as own:
+    with PricingPool(requests, cfg, params, catalog, forbidden_rows=forbidden_rows) as own:
         return own.run_sweep(pricing_order, duals, flight_duals, known_columns, deadline,
                              heuristic_only)
 

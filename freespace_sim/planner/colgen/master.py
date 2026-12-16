@@ -1060,7 +1060,7 @@ def _row_sort_key(row: RowKey) -> tuple[str, ...]:
 
 def _column_sort_key(column: Column) -> tuple[object, ...]:
     """A deterministic tie-break key over a column's identifying fields."""
-    return (
+    base = (
         column.flight_id,
         column.delay_s,
         column.departure_step,
@@ -1068,6 +1068,15 @@ def _column_sort_key(column: Column) -> tuple[object, ...]:
         -1 if column.origin_lane_idx is None else column.origin_lane_idx,
         -1 if column.dest_lane_idx is None else column.dest_lane_idx,
         column.cell_path,
+    )
+    if not column.is_round_trip:
+        return base
+    return (
+        *base,
+        column.return_departure_step,
+        -1 if column.return_origin_lane_idx is None else column.return_origin_lane_idx,
+        -1 if column.return_dest_lane_idx is None else column.return_dest_lane_idx,
+        column.return_cell_path,
     )
 
 

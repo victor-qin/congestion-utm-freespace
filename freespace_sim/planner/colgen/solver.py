@@ -18,7 +18,7 @@ from contextlib import ExitStack
 import math
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -35,6 +35,7 @@ from .network import (
     StaticTerminalCatalog,
     build_flight_graph,
     column_claims,
+    shifted_claims_are_exact,
 )
 from .master import BackendDualSelection, BackendLpResult, BackendTimeout, RestrictedMaster
 from .master import gurobi_lp_method as _gurobi_lp_method
@@ -355,6 +356,11 @@ def _shift_column(
     return replace(
         column,
         departure_step=departure_step,
+        return_departure_step=(
+            None
+            if column.return_departure_step is None
+            else column.return_departure_step + delta
+        ),
         # A pure clock translation adds GROUND delay only; the route, and so the air
         # term, is invariant.  See colgen.objective.
         delay_s=column.delay_s + model.ground_weight * (delta * cfg.dt_s),
@@ -374,20 +380,46 @@ def _retime_column(
 ) -> Column:
     """Re-time a certified route and price its absolute ground and preserved air terms."""
 
-    shifted = replace(
-        column,
-        departure_step=departure_step,
-        claims=_shift_claims(column.claims, departure_step - column.departure_step),
-        delay_s=model.evaluate(
+    delta = departure_step - column.departure_step
+    ret_step = None if column.return_departure_step is None else column.return_departure_step + delta
+    delay_s = (
+        0.0
+        if ret_step is not None
+        else model.evaluate(
             ground_s=(departure_step - graph.base_step) * cfg.dt_s,
             air_hold_s=air_hold_s,
             air_detour_s=air_detour_s,
-        ),
+        )
     )
-    return _canonical_column(shifted, graph, cfg)
+    shifted = replace(
+        column,
+        departure_step=departure_step,
+        return_departure_step=ret_step,
+        claims=_shift_claims(column.claims, delta),
+        delay_s=delay_s,
+    )
+    return _canonical_column(shifted, graph, cfg, model=model if shifted.is_round_trip else None)
 
 
-def _add_departure_ladder(master, seed, graph, cfg, model, steps: int, stride: int = 1) -> int:
+def _column_latest_departure(column: Column, graph: FlightGraph) -> int:
+    """Return the latest legal departure step for pure time-shifts of ``column``."""
+    latest = graph.leg_latest_departure(
+        column.level, column.origin_lane_idx, len(column.cell_path) - 1
+    )
+    if column.is_round_trip:
+        ret_graph = graph.return_graph
+        assert ret_graph is not None and column.return_departure_step is not None
+        ret_latest = ret_graph.leg_latest_departure(
+            column.level, column.return_origin_lane_idx, len(column.return_cell_path) - 1
+        )
+        latest = min(latest, column.departure_step + (ret_latest - column.return_departure_step))
+    return latest
+
+
+def _add_departure_ladder(
+    master, seed, graph, cfg, model, steps: int, stride: int = 1,
+    *, forbidden_rows: AbstractSet[RowKey] = frozenset(),
+) -> int:
     """Offer the master `steps` pure clock translations of one flight's seed.
 
     One rung of the warm pool's init (see context/figures/cg_loop.png).
@@ -411,6 +443,7 @@ def _add_departure_ladder(master, seed, graph, cfg, model, steps: int, stride: i
     - model (CostModel): cost weights for each shifted column's ``delay_s``.
     - steps (int): maximum number of departure alternatives to offer.
     - stride (int): lattice steps between alternatives; trades resolution for span.
+    - forbidden_rows (AbstractSet[RowKey]): fixed-claim walls that any added rung must avoid.
 
     Return
     --------
@@ -430,16 +463,8 @@ def _add_departure_ladder(master, seed, graph, cfg, model, steps: int, stride: i
     # monotone in `step` so `break` is right -- but `column_claims` raises `ValueError` for
     # eight other reasons too, and every one of them would be silently read as "the ladder
     # ended here" rather than as the regression it would be.
-    origin_lane_steps = (
-        0 if seed.origin_lane_idx is None else graph.origin_lanes[seed.origin_lane_idx].steps
-    )
-    path_latest_departure = (
-        graph.max_step
-        - graph.takeoff_steps[seed.level]
-        - origin_lane_steps
-        - (len(seed.cell_path) - 1)
-    )
-    latest = min(graph.latest_departure_step, path_latest_departure)
+    latest = _column_latest_departure(seed, graph)
+    max_ground_steps = graph.max_ground_steps
     added = 0
     # `steps` stays a COLUMN COUNT under any stride -- the span is `steps * stride` -- so
     # the two knobs are independent and the calibrated depth above keeps its meaning.
@@ -449,11 +474,39 @@ def _add_departure_ladder(master, seed, graph, cfg, model, steps: int, stride: i
         step = seed.departure_step + k * stride
         if step > latest:
             break
-        shifted = replace(
-            seed, departure_step=step, claims=frozenset(),
-            delay_s=seed.delay_s + model.ground_weight * ((step - seed.departure_step) * cfg.dt_s),
-        )
-        master.add_column(_canonical_column(shifted, graph, cfg))
+        delta = step - seed.departure_step
+        if seed.is_round_trip:
+            assert seed.return_departure_step is not None
+            new_ret_dep = seed.return_departure_step + delta
+            new_arr_1 = graph.outbound_arrival_step(
+                step, seed.origin_lane_idx, len(seed.cell_path) - 1
+            )
+            new_ret_base = graph.return_base_step(new_arr_1, seed.level)
+            if not new_ret_base <= new_ret_dep <= new_ret_base + max_ground_steps:
+                continue
+            exact_shift = shifted_claims_are_exact(seed, graph, cfg, step)
+            shifted = replace(
+                seed,
+                departure_step=step,
+                return_departure_step=new_ret_dep,
+                claims=frozenset(),
+                delay_s=seed.delay_s + model.ground_weight * (delta * cfg.dt_s),
+            )
+            try:
+                canonical = _canonical_column(
+                    shifted, graph, cfg, model=None if exact_shift else model
+                )
+            except ValueError:
+                continue
+        else:
+            shifted = replace(
+                seed, departure_step=step, claims=frozenset(),
+                delay_s=seed.delay_s + model.ground_weight * (delta * cfg.dt_s),
+            )
+            canonical = _canonical_column(shifted, graph, cfg)
+        if forbidden_rows and not canonical.claims.isdisjoint(forbidden_rows):
+            continue
+        master.add_column(canonical)
         added += 1
     return added
 
@@ -501,28 +554,32 @@ def _initial_feasible_selection(
         if deadline is not None and time.monotonic() >= deadline:
             break
         seed = seeds[graph.request.flight_id]
-        origin_lane_steps = (
-            0
-            if seed.origin_lane_idx is None
-            else graph.origin_lanes[seed.origin_lane_idx].steps
-        )
-        path_latest_departure = (
-            graph.max_step
-            - graph.takeoff_steps[seed.level]
-            - origin_lane_steps
-            - (len(seed.cell_path) - 1)
-        )
-        latest_departure = min(graph.latest_departure_step, path_latest_departure)
+        latest_departure = _column_latest_departure(seed, graph)
+        max_ground_steps = graph.max_ground_steps
         for departure_step in range(seed.departure_step, latest_departure + 1):
             if deadline is not None and time.monotonic() >= deadline:
                 return dict(sorted(selected.items()))
             candidate = _shift_column(seed, departure_step, cfg, model)
+            if candidate.is_round_trip:
+                assert candidate.return_departure_step is not None
+                arr_1 = graph.outbound_arrival_step(
+                    departure_step, candidate.origin_lane_idx, len(candidate.cell_path) - 1
+                )
+                ret_base = graph.return_base_step(arr_1, candidate.level)
+                if not ret_base <= candidate.return_departure_step <= ret_base + max_ground_steps:
+                    continue
             if any(loads[row] + 1 > row_index.cap(row) for row in candidate.claims):
                 continue
             # Time translation is exact for this fixed path.  Re-run the
             # authoritative gate once for the chosen shift as a defensive
             # assertion against future claim-window changes.
-            candidate = _canonical_column(candidate, graph, cfg)
+            if candidate.is_round_trip:
+                try:
+                    candidate = _canonical_column(candidate, graph, cfg, model=model)
+                except ValueError:
+                    continue
+            else:
+                candidate = _canonical_column(candidate, graph, cfg)
             if any(loads[row] + 1 > row_index.cap(row) for row in candidate.claims):
                 continue
             selected[graph.request.flight_id] = candidate
@@ -669,12 +726,21 @@ def _greedy_feasible_selection(
 def _column_key(column: Column) -> tuple[Any, ...]:
     """A backend-independent tie-break key for reproducible incumbents."""
 
-    return (
+    base = (
         column.departure_step,
         column.level,
         -1 if column.origin_lane_idx is None else column.origin_lane_idx,
         -1 if column.dest_lane_idx is None else column.dest_lane_idx,
         column.cell_path,
+    )
+    if not column.is_round_trip:
+        return base
+    return (
+        *base,
+        column.return_departure_step,
+        -1 if column.return_origin_lane_idx is None else column.return_origin_lane_idx,
+        -1 if column.return_dest_lane_idx is None else column.return_dest_lane_idx,
+        column.return_cell_path,
     )
 
 
@@ -1400,6 +1466,22 @@ class ColGenSolver:
         # graph must see the identical wall catalogue, so snapshot it once.
         if not params.seed_nominal_routes and not any((seed_columns or {}).values()):
             raise ValueError("seed_nominal_routes=False requires non-empty seed_columns")
+        if params.pricing_device == "gpu" and any(
+            request.return_to_origin for request in ordered_requests
+        ):
+            raise NotImplementedError(
+                "GPU colgen pricing does not yet support round-trip itineraries; use pricing_device='cpu'"
+            )
+        committed_loads = _fixed_loads(fixed_claims)
+        use_ground_pad_rows = bool(
+            any(row.kind == "cell" and row.level == -1 for row in committed_loads)
+            or any(
+                request.return_to_origin
+                or request.parked_since_s is not None
+                or request.pad_hold_after_s > 0.0
+                for request in ordered_requests
+            )
+        )
         graph_build_started = time.monotonic()
         static_catalog = StaticTerminalCatalog(static_terms, cfg)
         static_term_snapshot = static_catalog.entries
@@ -1419,7 +1501,11 @@ class ColGenSolver:
                 )
             try:
                 graphs[request.flight_id] = build_flight_graph(
-                    request, cfg, static_catalog, params,
+                    request,
+                    cfg,
+                    static_catalog,
+                    params,
+                    _ground_pad_rows=use_ground_pad_rows,
                 )
             except FlightGraphInfeasible as exc:
                 graph_infeasible.add(request.flight_id)
@@ -1452,13 +1538,15 @@ class ColGenSolver:
             if terminal is not None:
                 row_index.register_terminal(terminal)
 
-        committed_loads = _fixed_loads(fixed_claims)
         for row, load in committed_loads.items():
             if load > row_index.cap(row):
                 raise ValueError(
                     f"fixed claims already exceed capacity at {tuple(row)!r}: "
                     f"load {load} > capacity {row_index.cap(row)}"
                 )
+        forbidden_rows = frozenset(
+            row for row, load in committed_loads.items() if load >= row_index.cap(row)
+        )
 
         master = RestrictedMaster(
             flight_ids,
@@ -1501,7 +1589,9 @@ class ColGenSolver:
         sweep_pool = (
             None
             if params.pricing_device == "gpu" or params.n_pricing_workers == 0 or not graphs
-            else PricingPool(pricing_requests, cfg, params, static_catalog)
+            else PricingPool(
+                pricing_requests, cfg, params, static_catalog, forbidden_rows=forbidden_rows
+            )
         )
         if sweep_pool is not None:
             resources.callback(sweep_pool.close)
@@ -1519,22 +1609,31 @@ class ColGenSolver:
             try:
                 if params.initial_routes == "astar" and time.monotonic() >= pricing_deadline:
                     raise PricingTimeout
+                seed = None
+                used_astar = False
                 if flight_id in astar_bases:
-                    seed = astar_bases[flight_id]
-                elif worker_seeds is not None:
-                    # Parent insertion has its own cost; a finished worker batch must not
-                    # bypass the solve's cutoff while canonicalizing a long seed prefix.
-                    if (flight_id == worker_seeds.timeout_flight_id
-                            or time.monotonic() >= pricing_deadline):
-                        raise PricingTimeout
-                    seed = seed_results[flight_id]
-                else:
-                    seed_builder = _shortest_seed if params.pricing_device == "gpu" else seed_column
-                    seed = seed_builder(
-                        graphs[flight_id], cfg, deadline=pricing_deadline, model=model
+                    candidate = _canonical_column(
+                        astar_bases[flight_id], graphs[flight_id], cfg, model=model
                     )
-                    if seed is not None and params.initial_routes == "astar":
-                        astar_fallbacks += 1
+                    if not forbidden_rows or candidate.claims.isdisjoint(forbidden_rows):
+                        seed = candidate
+                        used_astar = True
+                if not used_astar:
+                    if worker_seeds is not None:
+                        # Parent insertion has its own cost; a finished worker batch must not
+                        # bypass the solve's cutoff while canonicalizing a long seed prefix.
+                        if (flight_id == worker_seeds.timeout_flight_id
+                                or time.monotonic() >= pricing_deadline):
+                            raise PricingTimeout
+                        seed = seed_results[flight_id]
+                    else:
+                        seed_builder = _shortest_seed if params.pricing_device == "gpu" else seed_column
+                        seed = seed_builder(
+                            graphs[flight_id], cfg, forbidden_rows=forbidden_rows,
+                            deadline=pricing_deadline, model=model
+                        )
+                        if seed is not None and params.initial_routes == "astar":
+                            astar_fallbacks += 1
                 if seed is None:
                     seedless_flights.add(flight_id)
                     continue
@@ -1566,11 +1665,15 @@ class ColGenSolver:
                 seedless_flights.add(flight_id)
                 continue
             seed = _canonical_column(seed, graphs[flight_id], cfg)
+            if forbidden_rows and not seed.claims.isdisjoint(forbidden_rows):
+                seedless_flights.add(flight_id)
+                continue
             seeds[flight_id] = seed
             master.add_column(seed)
             ladder_columns += _add_departure_ladder(
                 master, seed, graphs[flight_id], cfg, model,
                 params.seed_ladder_steps, params.seed_ladder_stride,
+                forbidden_rows=forbidden_rows,
             )
         seed_elapsed_s = time.monotonic() - seed_started
 
@@ -1622,6 +1725,8 @@ class ColGenSolver:
                 continue
             for position, column in enumerate(extras):
                 canonical = _canonical_column(column, graphs[flight_id], cfg, model=model)
+                if forbidden_rows and not canonical.claims.isdisjoint(forbidden_rows):
+                    continue
                 master.add_column(canonical)
                 seeded_columns += 1
                 if position == 0:
@@ -1629,7 +1734,10 @@ class ColGenSolver:
                     half_width = params.provided_seed_ladder_steps
                     if half_width:
                         graph = graphs[flight_id]
-                        _add_departure_ladder(master, canonical, graph, cfg, model, half_width)
+                        _add_departure_ladder(
+                            master, canonical, graph, cfg, model, half_width,
+                            forbidden_rows=forbidden_rows,
+                        )
                         # Earlier variants cannot predate the requested lattice
                         # departure. Pure clock shifts preserve certified geometry.
                         before = min(half_width, canonical.departure_step - graph.base_step)
@@ -1637,8 +1745,21 @@ class ColGenSolver:
                         air_hold_s = intent.air_hold_s
                         air_detour_s = intent.air_detour_m / cfg.nominal_speed_mps
                         for steps in range(1, before + 1):
-                            master.add_column(
-                                _retime_column(
+                            if canonical.is_round_trip:
+                                try:
+                                    retimed = _retime_column(
+                                        canonical,
+                                        canonical.departure_step - steps,
+                                        graph,
+                                        cfg,
+                                        model,
+                                        air_hold_s=air_hold_s,
+                                        air_detour_s=air_detour_s,
+                                    )
+                                except ValueError:
+                                    continue
+                            else:
+                                retimed = _retime_column(
                                     canonical,
                                     canonical.departure_step - steps,
                                     graph,
@@ -1647,7 +1768,9 @@ class ColGenSolver:
                                     air_hold_s=air_hold_s,
                                     air_detour_s=air_detour_s,
                                 )
-                            )
+                            if forbidden_rows and not retimed.claims.isdisjoint(forbidden_rows):
+                                continue
+                            master.add_column(retimed)
         # The seed columns are also a candidate INCUMBENT, not only pool contents.  Adding
         # them to the pool alone leaves them reachable exclusively through the final IP --
         # and when that IP is truncated the run returns the shifted-seed heuristic instead,
@@ -1951,6 +2074,7 @@ class ColGenSolver:
                         dual_view,
                         flight_duals,
                         best_heuristic,
+                        forbidden_rows=forbidden_rows,
                         deadline=pricing_deadline,
                         pool=sweep_pool,
                         heuristic_only=not pricing_exact,
@@ -1997,6 +2121,9 @@ class ColGenSolver:
                                 except (ValueError, NotImplementedError):
                                     if params.pricing_gpu_validate_routes:
                                         raise
+                                    kernel_counters["gpu_unchecked_rejections"] += 1
+                                    continue
+                                if forbidden_rows and not canonical.claims.isdisjoint(forbidden_rows):
                                     kernel_counters["gpu_unchecked_rejections"] += 1
                                     continue
                                 priced_columns.append(canonical)

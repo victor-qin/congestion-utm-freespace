@@ -652,8 +652,13 @@ class ZetaGraph:
 
     def rows(self, volume: Volume4D) -> frozenset[RowKey]:
         """Use the same full-volume claim conversion as canonical returned columns."""
-        return volume_claims(volume, self.cfg, row_index=self.row_index,
-                             protected_terminal_ids=self.protected)
+        return volume_claims(
+            volume,
+            self.cfg,
+            row_index=self.row_index,
+            protected_terminal_ids=self.protected,
+            ground_pad_rows=self.fg.ground_pad_rows,
+        )
 
     def intent(self, column: Route) -> OperationalIntent:
         """Rebuild an any-angle column through the simulator's reservation authority."""
@@ -698,8 +703,13 @@ class ZetaGraph:
                 or (self.endpoint_validator is not None and not self.endpoint_validator(intent))):
             self._canonical[key] = None
             return None
-        claims = reservation_claims(intent.volumes, self.cfg, row_index=self.row_index,
-                                     protected_terminal_ids=self.protected)
+        claims = reservation_claims(
+            intent.volumes,
+            self.cfg,
+            row_index=self.row_index,
+            protected_terminal_ids=self.protected,
+            ground_pad_rows=self.fg.ground_pad_rows,
+        )
         result = replace(column, physical_cost=model.intent_cost(intent, self.cfg), claims=claims)
         self._canonical[key] = result
         return result

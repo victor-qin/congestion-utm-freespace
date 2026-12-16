@@ -273,9 +273,12 @@ def _collect_priced_proposals(
     return proposals, extra_added, ladder_added
 
 
-def _spatial_key(column: Column) -> tuple[int, tuple[tuple[int, int], ...]]:
-    """Ignore departure shifts and redundant forward-collinear waypoint knots."""
-    return column.flight_id, corners_spatial_key(column.cell_path)
+def _spatial_key(column: Column) -> tuple[Any, ...]:
+    """Ignore departure shifts and redundant forward-collinear waypoint knots on each leg."""
+    out_corners = corners_spatial_key(column.cell_path)
+    if not column.is_round_trip:
+        return column.flight_id, out_corners
+    return column.flight_id, out_corners, corners_spatial_key(column.return_cell_path)
 
 
 def tighten_zeta_options(
@@ -334,7 +337,9 @@ def solve_zeta(
     - params (ColGenParams): objective, departure ladder, iteration and solver budgets.
     - options (ZetaOptions): declared finite waypoint connections and pricing work caps.
     - fixed_claims (Sequence[frozenset[RowKey]]): prior reservations converted with the same
-      full-volume claim semantics; their capacities remain unavailable to this batch.
+      full-volume claim semantics; their capacities remain unavailable to this batch. When
+      combining fixed claims across windows that include round trips, build earlier claims
+      with ``ground_pad_rows=True`` so ``level = -1`` customer-pad occupancy is represented.
     - seed_columns (Mapping[int, Sequence[Column]] | None): optional routes, recanonicalized
       before entering the pool. The prototype does not accept legacy DP claim proxies.
 
@@ -375,6 +380,17 @@ def _solve_zeta(
     flight_ids = tuple(request.flight_id for request in ordered)
     if len(set(flight_ids)) != len(flight_ids):
         raise ValueError("flight ids must be unique")
+    for request in ordered:
+        if request.return_to_origin and as_terminal(request.dest_terminal) is not None:
+            raise NotImplementedError(
+                f"flight {request.flight_id}: Zeta colgen round-trip itineraries require a "
+                "non-terminal customer destination (dest_terminal is None)"
+            )
+        if request.parked_since_s is not None or request.pad_hold_after_s > 0.0:
+            raise NotImplementedError(
+                f"flight {request.flight_id}: Zeta column generation does not support "
+                "single-leg parked_since_s or pad_hold_after_s holds"
+            )
     if not params.seed_nominal_routes and not any((seed_columns or {}).values()):
         raise ValueError("seed_nominal_routes=False requires supplied columns")
     # Graphs copy the parameter flag; one solve must not mix two route domains.
@@ -415,6 +431,9 @@ def _solve_zeta(
     dual_rule = "min_norm" if use_min_norm else None
     _check_dual_rule_backend(dual_rule, master.backend_name)
     forbidden = frozenset(row for row, load in fixed_loads.items() if load >= row_index.cap(row))
+    use_ground_pad_rows = any(req.return_to_origin for req in ordered) or any(
+        row[0] == "cell" and row[3] == -1 for row in fixed_loads
+    )
     graphs: dict[int, ZetaGraph] = {}
     infeasible: dict[int, str] = {}
     graph_started = time.monotonic()
@@ -422,7 +441,11 @@ def _solve_zeta(
         if time.monotonic() >= pricing_deadline:
             break
         try:
-            fg = build_flight_graph(request, cfg, catalog, params)
+            fg = (
+                build_flight_graph(request, cfg, catalog, params, _ground_pad_rows=True)
+                if use_ground_pad_rows
+                else build_flight_graph(request, cfg, catalog, params)
+            )
             graphs[request.flight_id] = ZetaGraph(fg, cfg, row_index, options)
         except FlightGraphInfeasible as exc:
             infeasible[request.flight_id] = str(exc)

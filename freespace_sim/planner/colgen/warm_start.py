@@ -179,18 +179,6 @@ def intent_to_column(intent, graph, cfg: "SimConfig", model=None):
     if float(getattr(intent, "air_hold_s", 0.0)) > 1e-9:
         return None, "air hold is not representable"
     radius = hg.circumradius(cfg)
-    cells: list[tuple[int, int]] = []
-    for point, _t in intent.centerline:
-        cell = hg.enu_to_axial(float(point[0]), float(point[1]), radius)
-        if not cells or cells[-1] != cell:
-            cells.append(cell)
-    if len(cells) < 2:
-        return None, "degenerate path"
-    if len(cells) - 1 > graph.max_air_hops:
-        return None, "path exceeds pricing hop budget"
-    departure_step = graph.base_step + int(round(intent.ground_delay_s / cfg.dt_s))
-    if not graph.base_step <= departure_step <= graph.latest_departure_step:
-        return None, "departure outside graph window"
 
     def lane_idx(lanes, cell):
         for index, lane in enumerate(lanes):
@@ -198,32 +186,100 @@ def intent_to_column(intent, graph, cfg: "SimConfig", model=None):
                 return index
         return None
 
-    origin_idx = lane_idx(graph.origin_lanes, cells[0]) if graph.origin_terminal else None
-    dest_idx = lane_idx(graph.dest_lanes, cells[-1]) if graph.dest_terminal else None
-    if graph.origin_terminal is not None and origin_idx is None:
-        return None, "origin cell is not a lane cell"
-    if graph.dest_terminal is not None and dest_idx is None:
-        return None, "dest cell is not a lane cell"
-    if graph.origin_terminal is None and cells[0] != graph.origin_cell:
-        return None, "origin cell mismatch"
-    if graph.dest_terminal is None and cells[-1] != graph.dest_cell:
-        return None, "dest cell mismatch"
-    for before, after in zip(cells, cells[1:]):
-        if hg.hex_distance(before, after) != 1:
-            # Every cruise transition must be one adjacent-cell hop.
-            return None, "path contains a non-neighbour hop"
-    if graph.turn_below_90 and not path_turns_valid(cells):
-        return None, "path turns by 90 degrees or more"
+    def _rasterize_leg(leg_points, leg_graph):
+        cells: list[tuple[int, int]] = []
+        for point, _t in leg_points:
+            cell = hg.enu_to_axial(float(point[0]), float(point[1]), radius)
+            if not cells or cells[-1] != cell:
+                cells.append(cell)
+        if len(cells) < 2:
+            return None, "degenerate path"
+        if len(cells) - 1 > leg_graph.max_air_hops:
+            return None, "path exceeds pricing hop budget"
+        origin_idx = lane_idx(leg_graph.origin_lanes, cells[0]) if leg_graph.origin_terminal else None
+        dest_idx = lane_idx(leg_graph.dest_lanes, cells[-1]) if leg_graph.dest_terminal else None
+        if leg_graph.origin_terminal is not None and origin_idx is None:
+            return None, "origin cell is not a lane cell"
+        if leg_graph.dest_terminal is not None and dest_idx is None:
+            return None, "dest cell is not a lane cell"
+        if leg_graph.origin_terminal is None and cells[0] != leg_graph.origin_cell:
+            return None, "origin cell mismatch"
+        if leg_graph.dest_terminal is None and cells[-1] != leg_graph.dest_cell:
+            return None, "dest cell mismatch"
+        for before, after in zip(cells, cells[1:]):
+            if hg.hex_distance(before, after) != 1:
+                # Every cruise transition must be one adjacent-cell hop.
+                return None, "path contains a non-neighbour hop"
+        if leg_graph.turn_below_90 and not path_turns_valid(cells):
+            return None, "path turns by 90 degrees or more"
+        return (origin_idx, dest_idx, tuple(cells)), None
 
-    column = Column(
-        flight_id=intent.request.flight_id,
-        departure_step=departure_step,
-        level=0,
-        origin_lane_idx=origin_idx,
-        dest_lane_idx=dest_idx,
-        cell_path=tuple(cells),
-        delay_s=0.0,
-    )
+    ret_graph = getattr(graph, "return_graph", None)
+    if ret_graph is not None:
+        leg_starts = tuple(getattr(intent, "leg_starts", ()) or ())
+        if not leg_starts or not 0 < leg_starts[0] < len(intent.centerline):
+            return None, "missing return leg split"
+        split = leg_starts[0]
+        out_parsed, out_why = _rasterize_leg(intent.centerline[:split], graph)
+        if out_parsed is None:
+            return None, out_why
+        ret_parsed, ret_why = _rasterize_leg(intent.centerline[split:], ret_graph)
+        if ret_parsed is None:
+            return None, ret_why
+        out_orig_idx, out_dest_idx, out_cells = out_parsed
+        ret_orig_idx, ret_dest_idx, ret_cells = ret_parsed
+        from ...verify import realized_takeoff_s
+
+        takeoff_1 = realized_takeoff_s(intent)
+        if takeoff_1 is None:
+            return None, "missing outbound takeoff time"
+        departure_step = int(round(takeoff_1 / cfg.dt_s))
+        if not graph.base_step <= departure_step <= graph.latest_departure_step:
+            return None, "departure outside graph window"
+        arr_1 = graph.outbound_arrival_step(departure_step, out_orig_idx, len(out_cells) - 1)
+        ret_first_t = float(intent.centerline[split][1])
+        ret_climb_plus_lane = (
+            ret_graph.takeoff_steps[0]
+            + (0 if ret_orig_idx is None else ret_graph.origin_lanes[ret_orig_idx].steps)
+        ) * cfg.dt_s
+        ret_departure_step = int(round((ret_first_t - ret_climb_plus_lane) / cfg.dt_s))
+        ret_base = graph.return_base_step(arr_1, 0)
+        if ret_departure_step < ret_base:
+            ret_departure_step = ret_base
+        if not ret_base <= ret_departure_step <= ret_base + graph.max_ground_steps:
+            return None, "return departure outside graph window"
+        if not ret_graph.base_step <= ret_departure_step <= ret_graph.latest_departure_step:
+            return None, "return departure outside return graph window"
+        column = Column(
+            flight_id=intent.request.flight_id,
+            departure_step=departure_step,
+            level=0,
+            origin_lane_idx=out_orig_idx,
+            dest_lane_idx=out_dest_idx,
+            cell_path=out_cells,
+            delay_s=0.0,
+            return_departure_step=ret_departure_step,
+            return_origin_lane_idx=ret_orig_idx,
+            return_dest_lane_idx=ret_dest_idx,
+            return_cell_path=ret_cells,
+        )
+    else:
+        parsed, why = _rasterize_leg(intent.centerline, graph)
+        if parsed is None:
+            return None, why
+        origin_idx, dest_idx, cells = parsed
+        departure_step = graph.base_step + int(round(intent.ground_delay_s / cfg.dt_s))
+        if not graph.base_step <= departure_step <= graph.latest_departure_step:
+            return None, "departure outside graph window"
+        column = Column(
+            flight_id=intent.request.flight_id,
+            departure_step=departure_step,
+            level=0,
+            origin_lane_idx=origin_idx,
+            dest_lane_idx=dest_idx,
+            cell_path=cells,
+            delay_s=0.0,
+        )
     if model is None:
         return column, None
     # Costed from the column's OWN translated geometry, not from the source intent: the
@@ -233,6 +289,8 @@ def intent_to_column(intent, graph, cfg: "SimConfig", model=None):
         translated = column_to_intent(column, graph.request, cfg)
     except ValueError as exc:
         return None, f"translation rejected: {str(exc)[:50]}"
+    if not translated.accepted:
+        return None, f"translation rejected: {translated.denial_reason}"
     return replace(
         column,
         delay_s=model.intent_cost(translated, cfg),
@@ -276,7 +334,14 @@ def _column_at(intent, graph, cfg: "SimConfig", model, delta: int, base=None):
         step = column.departure_step + delta
         if step > graph.latest_departure_step:
             return None, "shift leaves the departure window"
-        column = replace(column, departure_step=step)
+        ret_step = (
+            None
+            if column.return_departure_step is None
+            else column.return_departure_step + delta
+        )
+        if ret_step is not None and graph.return_graph is not None and ret_step > graph.return_graph.latest_departure_step:
+            return None, "shift leaves the return departure window"
+        column = replace(column, departure_step=step, return_departure_step=ret_step)
         # Recomputed, never carried: `delay_s` is the objective coefficient and a held
         # column is strictly more expensive than the one it was shifted from.
         #
@@ -288,6 +353,8 @@ def _column_at(intent, graph, cfg: "SimConfig", model, delta: int, base=None):
             translated = column_to_intent(column, graph.request, cfg)
         except ValueError as exc:
             return None, f"shifted translation rejected: {str(exc)[:50]}"
+        if not translated.accepted:
+            return None, f"shifted translation rejected: {translated.denial_reason}"
         column = replace(
             column,
             delay_s=model.intent_cost(translated, cfg),

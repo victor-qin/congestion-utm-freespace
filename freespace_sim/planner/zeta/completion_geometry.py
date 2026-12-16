@@ -164,9 +164,13 @@ def geometry(
                     # Bypass the global shape-retaining LRU; keep bounded cell sets only.
                     if graph.options.leg_cache:
                         from .leg_cache import get_footprint
-                        footprint = get_footprint(shape, cfg)
+                        footprint = get_footprint(
+                            shape, cfg, ground_pad_rows=graph.fg.ground_pad_rows,
+                        )
                     else:
-                        footprint = volume_spatial_cells.__wrapped__(shape, cfg)
+                        footprint = volume_spatial_cells.__wrapped__(
+                            shape, cfg, ground_pad_rows=graph.fg.ground_pad_rows,
+                        )
                     footprints[key] = footprint
                     if len(footprints) > _FOOTPRINT_CACHE_LIMIT:
                         footprints.popitem(last=False)

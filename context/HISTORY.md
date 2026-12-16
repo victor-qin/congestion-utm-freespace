@@ -2,6 +2,27 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
+- 2026-12-14T01:32Z [CODE/TOOL] Round-trip colgen itineraries (`FlightGraph.return_graph`) carry
+  four invariants that any receding-horizon, GPU, or Zeta round-trip extension must preserve:
+  (1) `return_graph` widens `latest_departure_step` to accommodate delayed outbound arrivals while
+  keeping `return_graph.request.t_departure` anchored at the earliest return release, so single-leg
+  validation of `return_graph` must raise `max_ground_delay_s` to cover `latest_departure_step`
+  (`_single_leg_intent_cfg`) while composed round-trip validation enforces per-leg
+  `(d_2 - return_base_step(arr_1)) <= max_ground_steps`; (2) shifting a round-trip column by
+  `delta` steps shifts `outbound_release_s(arr_1)` by `delta * dt_s`, where 1-ulp floating-point
+  or fractional-`dt_s` `ceil` boundaries can jump `return_base_step` by `delta +- 1` unless
+  `shifted_claims_are_exact` checks `(new_ret_base - old_ret_base) == delta` and `_retime_column`
+  reconciles `delay_s` with `model`; (3) 2-leg DP bootstraps must be gated on
+  `optimistic_rc_ub - incumbent > boot_rc_threshold` so `emptiest_airspace_tiebreak` `~1e-6` dual
+  nudges do not scan 5,400 roots on uncongested flights while still preventing 67M-label overflows
+  on 16 km multi-lane corridors; and (4) `FlightGraph.outbound_release_s` must take
+  `max(arr_t + hover + dwell, arr_t + time_buffer_s)` and return-dwell end must anchor on the
+  physical takeoff cylinder `back_intent.volumes[0].t_start` (not `min(v.t_start)` across
+  pre-buffered cruise boxes), while refusing hub-destination round trips (`dest_terminal is not None`)
+  whose untagged ground box would collide with permanent terminal walls. Files:
+  `freespace_sim/planner/colgen/{network,pricing,dp_prepare,solver,translate}.py`,
+  `freespace_sim/planner/route_domain.py`.
+
 - 2026-12-13T16:52Z [CODE/TOOL] Self-recursive `@njit(cache=True)` functions compile and pass
   in-process on first call, but raise SIGSEGV (exit 139) when reloaded from `__pycache__/*.nbc`
   disk cache in fresh Python subprocesses or `ZetaPricingPool` workers (Numba 0.66 / Python 3.14).

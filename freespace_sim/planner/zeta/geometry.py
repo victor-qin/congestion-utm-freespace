@@ -44,6 +44,8 @@ def _hex_polygon(q: int, r: int, pitch: float) -> Polygon:
 def volume_spatial_cells(
     shape: BoxSpec | CylinderSpec,
     cfg: SimConfig,
+    *,
+    ground_pad_rows: bool = False,
 ) -> frozenset[tuple[int, int, int]]:
     """Cover a static volume footprint with all intersected hex/level cells.
 
@@ -51,6 +53,8 @@ def volume_spatial_cells(
     ------------
     - shape (BoxSpec | CylinderSpec): filed spatial shape, independent of its time window.
     - cfg (SimConfig): hex pitch and existing cruise-level bands.
+    - ground_pad_rows (bool): when True, also emit ``level = -1`` cells when ``shape``
+      overlaps the customer-pad ground band ``[ground_level_m, ground_level_m + ground_box_height_m]``.
 
     Return
     --------
@@ -63,7 +67,16 @@ def volume_spatial_cells(
     xmin, ymin, zmin, xmax, ymax, zmax = shape.flat_aabb()
     if not all(math.isfinite(value) for value in (xmin, ymin, zmin, xmax, ymax, zmax)):
         raise ValueError("reservation shape bounds must be finite")
-    levels = tuple(
+    ground_levels = (
+        (-1,)
+        if (
+            ground_pad_rows
+            and zmin <= cfg.ground_level_m + cfg.ground_box_height_m + 1e-8
+            and zmax >= cfg.ground_level_m - 1e-8
+        )
+        else ()
+    )
+    levels = ground_levels + tuple(
         level for level, height in enumerate(cfg.flight_levels_m)
         if height + cfg.corridor_height_m / 2.0 >= zmin - 1e-8
         and height - cfg.corridor_height_m / 2.0 <= zmax + 1e-8
@@ -171,12 +184,16 @@ def volume_spatial_cells(
 
 @lru_cache(maxsize=32768)
 def _cell_claims(
-    shape: BoxSpec | CylinderSpec, cfg: SimConfig, first: int, stop: int,
+    shape: BoxSpec | CylinderSpec,
+    cfg: SimConfig,
+    first: int,
+    stop: int,
+    ground_pad_rows: bool = False,
 ) -> frozenset[RowKey]:
     """Reuse immutable claims when exact geometry and overlapping period indices agree."""
     return frozenset(
         RowKey.cell(q, r, level, step)
-        for q, r, level in volume_spatial_cells(shape, cfg)
+        for q, r, level in volume_spatial_cells(shape, cfg, ground_pad_rows=ground_pad_rows)
         for step in range(first, stop)
     )
 
@@ -187,6 +204,7 @@ def volume_claims(
     *,
     row_index: RowIndex,
     protected_terminal_ids: AbstractSet[Hashable] = frozenset(),
+    ground_pad_rows: bool = False,
 ) -> frozenset[RowKey]:
     """Reserve a filed volume's complete footprint and exact half-open time periods.
 
@@ -198,6 +216,8 @@ def volume_claims(
     - protected_terminal_ids (AbstractSet[Hashable]): terminals whose permanent walls are
       enforced against every route and fixed commitment by the caller. Only those cylinders
       may omit cell claims, preserving the simulator's same-terminal exemption.
+    - ground_pad_rows (bool): when True, also claim ``level = -1`` ground-pad cell rows
+      for untagged volumes overlapping the customer-pad ground band.
 
     Return
     --------
@@ -215,7 +235,9 @@ def volume_claims(
         row_index.cap(RowKey.term(volume.terminal_id, 0))
         return rows
     periods = terminal_claim_steps(volume.t_start, volume.t_end, cfg)
-    return _cell_claims(volume.shape, cfg, periods.start, periods.stop)
+    return _cell_claims(
+        volume.shape, cfg, periods.start, periods.stop, ground_pad_rows,
+    )
 
 
 def reservation_claims(
@@ -224,6 +246,7 @@ def reservation_claims(
     *,
     row_index: RowIndex,
     protected_terminal_ids: AbstractSet[Hashable] = frozenset(),
+    ground_pad_rows: bool = False,
 ) -> frozenset[RowKey]:
     """Union complete filed-volume claims so each route pays for a row only once.
 
@@ -234,6 +257,7 @@ def reservation_claims(
     - row_index (RowIndex): registered terminal-capacity authority.
     - protected_terminal_ids (AbstractSet[Hashable]): permanent-wall protection guaranteed
       by the caller, with the same precondition as volume_claims.
+    - ground_pad_rows (bool): when True, include ``level = -1`` customer-pad ground claims.
 
     Return
     --------
@@ -242,7 +266,11 @@ def reservation_claims(
     return frozenset(
         row for volume in volumes
         for row in volume_claims(
-            volume, cfg, row_index=row_index, protected_terminal_ids=protected_terminal_ids,
+            volume,
+            cfg,
+            row_index=row_index,
+            protected_terminal_ids=protected_terminal_ids,
+            ground_pad_rows=ground_pad_rows,
         )
     )
 

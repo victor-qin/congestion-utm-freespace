@@ -471,14 +471,16 @@ def _first_free_shift(
     for step in range(base_col.departure_step, zg.fg.latest_departure_step + 1):
         if is_expired():
             break
-        cand_raw = (
-            base_col if step == base_col.departure_step else replace(base_col, departure_step=step)
+        delta = step - base_col.departure_step
+        cand = (
+            zg.canonical_column(base_col, model)
+            if delta == 0
+            else zg.shift_seed_column(base_col, delta, model)
         )
-        cand = zg.canonical_column(cand_raw, model)
         if cand is None:
             return None, 0, step == base_col.departure_step
         if all(loads[row] < row_index.cap(row) for row in cand.claims):
-            return cand, step - base_col.departure_step, False
+            return cand, delta, False
     return None, 0, False
 
 
@@ -538,11 +540,27 @@ def prepare_zeta_seeds(
     row_index = RowIndex()
     for _point, terminal in catalog.entries:
         row_index.register_terminal(terminal)
+    for req in fcfs_ordered:
+        if req.parked_since_s is not None or req.pad_hold_after_s > 0.0:
+            raise NotImplementedError(
+                f"flight {req.flight_id}: Zeta column generation does not support "
+                "single-leg parked_since_s or pad_hold_after_s holds"
+            )
+    if mode == "zeta_fcfs" and any(req.return_to_origin for req in fcfs_ordered):
+        raise ValueError(
+            "--zeta-seed zeta_fcfs only supports one-way requests; "
+            "use default, straight_fcfs, or astar_fcfs for round trips"
+        )
+    use_ground_pad_rows = any(req.return_to_origin for req in fcfs_ordered)
     fgs: dict[int, Any] = {}
     zgs: dict[int, Any] = {}
     for request in fcfs_ordered:
         try:
-            fg = build_flight_graph(request, config, catalog, solve_params)
+            fg = (
+                build_flight_graph(request, config, catalog, solve_params, _ground_pad_rows=True)
+                if use_ground_pad_rows
+                else build_flight_graph(request, config, catalog, solve_params)
+            )
             fgs[request.flight_id] = fg
             zgs[request.flight_id] = ZetaGraph(fg, config, row_index, options)
         except FlightGraphInfeasible:

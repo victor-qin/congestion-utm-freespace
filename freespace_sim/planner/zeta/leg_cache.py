@@ -140,21 +140,30 @@ def get_leg(a: Point, b: Point, cfg: SimConfig) -> tuple[LegPart, ...]:
     return result
 
 
-def get_footprint(shape: BoxSpec | CylinderSpec, cfg: SimConfig) -> frozenset[Space]:
+def get_footprint(
+    shape: BoxSpec | CylinderSpec,
+    cfg: SimConfig,
+    *,
+    ground_pad_rows: bool = False,
+) -> frozenset[Space]:
     """Reuse the full simulator spatial coverage independently of current priced rows.
 
     Parameters
     ------------
     - shape (BoxSpec | CylinderSpec): exact immutable physical reservation shape.
     - cfg (SimConfig): hex pitch and cruise-level bands used by the simulator converter.
+    - ground_pad_rows (bool): when True, also include ``level = -1`` ground-pad cells.
 
     Return
     --------
     - output (frozenset[Space]): every intersected hex/level cell, including unpriced cells.
       No forbidden-row or terminal-access result is retained.
     """
-    key = ("footprint", shape, cfg.corridor_segment_len_m, cfg.corridor_height_m,
-           cfg.flight_levels_m)
+    base_key: tuple[object, ...] = (
+        "footprint", shape, cfg.corridor_segment_len_m, cfg.corridor_height_m,
+        cfg.flight_levels_m,
+    )
+    key = (*base_key, cfg.ground_level_m, cfg.ground_box_height_m) if ground_pad_rows else base_key
     with _LOCK:
         cached = _GEOMETRY.get(key)
         if cached is not _MISSING:
@@ -162,7 +171,7 @@ def get_footprint(shape: BoxSpec | CylinderSpec, cfg: SimConfig) -> frozenset[Sp
             return cast(frozenset[Space], cached)
         _COUNTS["footprint_misses"] += 1
     # Avoid also retaining the same shape in the converter's separate global LRU.
-    result = volume_spatial_cells.__wrapped__(shape, cfg)
+    result = volume_spatial_cells.__wrapped__(shape, cfg, ground_pad_rows=ground_pad_rows)
     with _LOCK:
         size = (2048 + sys.getsizeof(result) + 192 * len(result)
                 + sys.getsizeof(cfg.flight_levels_m) + 32 * len(cfg.flight_levels_m))

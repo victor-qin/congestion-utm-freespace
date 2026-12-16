@@ -1052,8 +1052,14 @@ def _spawn_peer_workers(
         cfg = spec["cfg"]
         params = spec["params"]
         catalog = spec["catalog"]
+        forbidden_rows = spec.get("forbidden_rows", frozenset())
+        ground_pad_rows = bool(spec.get("ground_pad_rows", False))
         for worker_index, worker_requests in spec["workers"]:
-            worker_args = (int(worker_index), worker_requests, cfg, params, catalog)
+            worker_args = (
+                (int(worker_index), worker_requests, cfg, params, catalog, forbidden_rows, True)
+                if ground_pad_rows
+                else (int(worker_index), worker_requests, cfg, params, catalog, forbidden_rows)
+            )
             proc = ctx.Process(
                 target=_remote_worker_bootstrap,
                 args=(host, port, authkey, int(worker_index), target, worker_args),

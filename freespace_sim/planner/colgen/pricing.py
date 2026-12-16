@@ -23,6 +23,7 @@ SEARCH for one (see :func:`_bootstrap_incumbent`).
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import enum
 import math
@@ -42,7 +43,7 @@ import numpy as np
 
 from ...config import SimConfig
 from ...conflict import volumes_conflict
-from ...types import IntentStatus, as_terminal
+from ...types import FlightRequest, IntentStatus, as_terminal
 from ...volumes import (
     column_dwell_s,
     enroute_detour_m,
@@ -64,6 +65,9 @@ from .network import (
     Cell,
     FlightGraph,
     RowKey,
+    _certificate_key,
+    _dwell_claims,
+    _single_leg_intent_cfg,
     column_claims,
     record_claim_certificate,
     shifted_claims_are_exact,
@@ -574,10 +578,11 @@ def _endpoint_claims_uncached(
         )
     cells = endpoint_claim_cells(point, cfg.effective_hover_radius_m, cfg)
     steps = endpoint_claim_steps(t0, t1, cfg, timing_steps=timing_steps)
+    levels = (*range(len(fg.levels)), -1) if fg.ground_pad_rows else range(len(fg.levels))
     return frozenset(
         RowKey.cell(q, r, level, row_step)
         for q, r in cells
-        for level in range(len(fg.levels))
+        for level in levels
         for row_step in steps
     )
 
@@ -953,7 +958,8 @@ def certify_column(column: Column, fg: FlightGraph, cfg: SimConfig, model: CostM
         raise ValueError("certification requires the SimConfig used to build the flight graph")
     if is_certified_column(column, fg, model):
         return column
-    intent = column_to_intent(column, fg.request, cfg)
+    intent_cfg = cfg if column.is_round_trip else _single_leg_intent_cfg(fg, cfg)
+    intent = column_to_intent(column, fg.request, intent_cfg)
     if intent.status is not IntentStatus.ACCEPTED:
         raise ValueError("column does not translate to an accepted intent")
     claims = column_claims(column, fg, cfg, _intent=intent)
@@ -1040,11 +1046,33 @@ def _shifted_seed_incumbent(
             if _rows_hit_forbidden(seed.claims, forbidden_rows, delta_steps=delta_steps):
                 continue
             dual_cost = duals.shifted_claim_cost(terms, delta_steps)
+            if seed.is_round_trip:
+                assert seed.return_departure_step is not None
+                arr_1 = fg.outbound_arrival_step(
+                    departure_step, seed.origin_lane_idx, len(seed.cell_path) - 1
+                )
+                ret_dep = seed.return_departure_step + delta_steps
+                ret_base = fg.return_base_step(arr_1, seed.level)
+                ground_steps = (departure_step - fg.base_step) + (ret_dep - ret_base)
+            else:
+                ground_steps = departure_step - fg.base_step
             delay_s = model.evaluate(
-                ground_s=(departure_step - fg.base_step) * cfg.dt_s,
+                ground_s=ground_steps * cfg.dt_s,
                 air_detour_s=air_detour_s)
         else:
-            shifted = certify_column(replace(seed, departure_step=departure_step), fg, cfg, model)
+            try:
+                shifted_raw = replace(
+                    seed,
+                    departure_step=departure_step,
+                    return_departure_step=(
+                        None
+                        if seed.return_departure_step is None
+                        else seed.return_departure_step + delta_steps
+                    ),
+                )
+                shifted = certify_column(shifted_raw, fg, cfg, model)
+            except ValueError:
+                continue
             if not shifted.claims.isdisjoint(forbidden_rows):
                 continue
             dual_cost = duals.claim_cost(shifted.claims)
@@ -1056,7 +1084,7 @@ def _shifted_seed_incumbent(
             best = (reduced_cost, shifted)  # fast-path column built once after the scan
             best_delta = delta_steps
             best_delay_s = delay_s
-        if dual_cost == 0.0 and duals.max_negative_credit == 0.0:
+        if dual_cost == 0.0 and duals.max_negative_credit == 0.0 and delay_s >= seed.delay_s:
             break
     if best_delta is not None and best[1] is None:
         best = (
@@ -1070,6 +1098,14 @@ def _shifted_seed_incumbent(
                 cell_path=seed.cell_path,
                 delay_s=best_delay_s,
                 claims=_shift_claims(seed.claims, best_delta),
+                return_departure_step=(
+                    None
+                    if seed.return_departure_step is None
+                    else seed.return_departure_step + best_delta
+                ),
+                return_origin_lane_idx=seed.return_origin_lane_idx,
+                return_dest_lane_idx=seed.return_dest_lane_idx,
+                return_cell_path=seed.return_cell_path,
             ),
         )
     if best is not None and best_delta is not None:
@@ -1778,7 +1814,7 @@ def _canonical_route_metrics(
         return _DEFER
     if departure + fg.takeoff_steps[0] + lane_steps + len(path) - 1 > fg.max_step:
         return _DEFER
-    if departure > base + int(math.floor(cfg.max_ground_delay_s / dt + 1e-12)):
+    if departure > max(fg.latest_departure_step, base + int(math.floor(cfg.max_ground_delay_s / dt + 1e-12))):
         return _DEFER
     if not _route_hops_clear(fg, path, geometry):
         return _DEFER
@@ -1894,7 +1930,8 @@ def _reference_canonical(
         cell_path=label.path,
         delay_s=candidate.delay_s,
     )
-    intent = column_to_intent(provisional, fg.request, cfg,
+    intent_cfg = cfg if provisional.is_round_trip else _single_leg_intent_cfg(fg, cfg)
+    intent = column_to_intent(provisional, fg.request, intent_cfg,
                               **({} if validate else {"_validate": False}))
     if intent.status is not IntentStatus.ACCEPTED:
         return None
@@ -2084,10 +2121,447 @@ def _sink_certifier(
     return certify
 
 
+def _outbound_request(fg: FlightGraph) -> FlightRequest:
+    """Return a validated single-leg request matching ``fg``'s outbound geometry."""
+    req = fg.request
+    if (
+        not req.return_to_origin
+        and req.turnaround_s is None
+        and req.parked_since_s is None
+        and req.pad_hold_after_s <= 0.0
+    ):
+        return req
+    return FlightRequest(
+        flight_id=req.flight_id,
+        origin=req.origin,
+        dest=req.dest,
+        t_request=req.t_request,
+        t_departure=req.t_departure,
+        uss_id=req.uss_id,
+        origin_terminal=fg.origin_terminal,
+        dest_terminal=fg.dest_terminal,
+        return_to_origin=False,
+        turnaround_s=0.0,
+        parked_since_s=None,
+        pad_hold_after_s=0.0,
+    )
+
+
+def _eval_leg_metrics(
+    fg: FlightGraph,
+    cfg: SimConfig,
+    label: _Label,
+    dest_lane_idx: int | None,
+) -> tuple[float, float] | None:
+    """Return ``(ground_delay_s, air_detour_m)`` if one leg clears walls and detour budgets."""
+    metrics = _canonical_route_metrics(fg, cfg, label, dest_lane_idx)
+    if metrics is not _DEFER:
+        return metrics.ground_s, metrics.detour_m
+    provisional = Column(
+        flight_id=fg.request.flight_id,
+        departure_step=label.departure_step,
+        level=0,
+        origin_lane_idx=label.origin_lane_idx,
+        dest_lane_idx=dest_lane_idx,
+        cell_path=label.path,
+        delay_s=0.0,
+    )
+    leg_req = _outbound_request(fg) if fg.return_graph is not None else fg.request
+    intent = column_to_intent(provisional, leg_req, _single_leg_intent_cfg(fg, cfg))
+    if intent.status is not IntentStatus.ACCEPTED or not intent.volumes:
+        return None
+    if fg.static_walls:
+        for volume in intent.volumes:
+            for wall, _wall_bound in fg._wall_index.candidates(volume.flat_aabb()):
+                if volumes_conflict(volume, wall):
+                    return None
+    return float(intent.ground_delay_s), float(intent.air_detour_m)
+
+
+def _compose_round_trip_column(
+    fg: FlightGraph,
+    cfg: SimConfig,
+    out_col: Column,
+    ret_col: Column,
+    model: CostModel = DELAY_MODEL,
+    *,
+    _dwell: frozenset[RowKey] | None = None,
+    _out_detour_m: float | None = None,
+    _ret_detour_m: float | None = None,
+) -> Column | None:
+    """Compose certified outbound and return legs with customer-pad dwell into one column.
+
+    Parameters
+    ------------
+    - fg (FlightGraph): parent round-trip graph.
+    - cfg (SimConfig): geometry and clock configuration.
+    - out_col (Column): certified outbound single-leg column on ``fg``.
+    - ret_col (Column): certified return single-leg column on ``fg.return_graph``.
+    - model (CostModel): cost weights for the delay objective.
+
+    Return
+    --------
+    - output (Column | None): certified composed round-trip column, or ``None`` if return
+      ground hold exceeds ``cfg.max_ground_delay_s`` or wall/detour gates fail.
+    """
+    ret_fg = fg.return_graph
+    assert ret_fg is not None
+    arr_1 = fg.outbound_arrival_step(
+        out_col.departure_step, out_col.origin_lane_idx, len(out_col.cell_path) - 1
+    )
+    ret_base = fg.return_base_step(arr_1, out_col.level)
+    if not ret_base <= ret_col.departure_step <= ret_base + fg.max_ground_steps:
+        return None
+    out_detour_m = _out_detour_m
+    if out_detour_m is None:
+        out_label = _Label(
+            0.0, out_col.departure_step, out_col.origin_lane_idx, out_col.cell_path, _EMPTY_ROWS
+        )
+        out_eval = _eval_leg_metrics(fg, cfg, out_label, out_col.dest_lane_idx)
+        if out_eval is None:
+            return None
+        out_detour_m = out_eval[1]
+    ret_detour_m = _ret_detour_m
+    if ret_detour_m is None:
+        ret_label = _Label(
+            0.0, ret_col.departure_step, ret_col.origin_lane_idx, ret_col.cell_path, _EMPTY_ROWS
+        )
+        ret_eval = _eval_leg_metrics(ret_fg, cfg, ret_label, ret_col.dest_lane_idx)
+        if ret_eval is None:
+            return None
+        ret_detour_m = ret_eval[1]
+    dwell = (
+        _dwell_claims(fg, cfg, arr_1, ret_col.departure_step, out_col.level)
+        if _dwell is None
+        else _dwell
+    )
+    claims = out_col.claims | dwell | ret_col.claims
+    ground_s = (
+        (out_col.departure_step - fg.base_step) + (ret_col.departure_step - ret_base)
+    ) * cfg.dt_s
+    air_detour_s = (out_detour_m + ret_detour_m) / cfg.nominal_speed_mps
+    total_delay_s = model.evaluate(ground_s=ground_s, air_hold_s=0.0, air_detour_s=air_detour_s)
+    col = Column(
+        flight_id=fg.request.flight_id,
+        departure_step=out_col.departure_step,
+        level=out_col.level,
+        origin_lane_idx=out_col.origin_lane_idx,
+        dest_lane_idx=out_col.dest_lane_idx,
+        cell_path=out_col.cell_path,
+        delay_s=total_delay_s,
+        claims=claims,
+        return_departure_step=ret_col.departure_step,
+        return_origin_lane_idx=ret_col.origin_lane_idx,
+        return_dest_lane_idx=ret_col.dest_lane_idx,
+        return_cell_path=ret_col.cell_path,
+    )
+    cert_key = _certificate_key(col)
+    with fg._search_cache.lock:
+        has_cert = cert_key in fg._search_cache.certified_claims
+    if not has_cert:
+        intent = column_to_intent(col, fg.request, cfg)
+        if intent.status is not IntentStatus.ACCEPTED:
+            return None
+    record_claim_certificate(col, fg, cfg, claims)
+    return _remember_certified_column(col, fg, model, air_detour_s)
+
+
+def _shortest_single_leg_seed(
+    leg_fg: FlightGraph,
+    cfg: SimConfig,
+    view: DualView,
+    forbidden_key: frozenset[RowKey],
+    deadline: float | None,
+    model: CostModel,
+    *,
+    departure_step_override: int | None = None,
+) -> tuple[Column | None, bool, float]:
+    """Return ``(best_leg_column, delay_certified, detour_m)`` for one leg at one departure step."""
+    dep_step = leg_fg.base_step if departure_step_override is None else int(departure_step_override)
+    if not leg_fg.base_step <= dep_step <= leg_fg.latest_departure_step:
+        return None, False, 0.0
+    reference_time_s = (
+        enroute_reference_m(
+            leg_fg.request.origin,
+            leg_fg.request.dest,
+            leg_fg.origin_terminal,
+            leg_fg.dest_terminal,
+            cfg,
+        )
+        / cfg.nominal_speed_mps
+    )
+    ground_delay_s = (dep_step - leg_fg.base_step) * cfg.dt_s
+    specs: list[tuple[float, int, int, int, int | None, Cell, int, int | None]] = []
+    destination_options = _destination_options(leg_fg)
+    for origin_lane_idx, start, lane_steps in _origin_options(leg_fg):
+        origin_lane_dist = (
+            None if origin_lane_idx is None else leg_fg.origin_lanes[origin_lane_idx].dist
+        )
+        origin_fold = _fold_leg_s(leg_fg.request.origin, leg_fg.origin_terminal, origin_lane_dist, cfg)
+        if leg_fg.origin_terminal is None:
+            origin_fold_lb, origin_exact = origin_fold, True
+        else:
+            origin_fold_lb, origin_exact = _terminal_fold_leg_s(
+                leg_fg.request.origin, leg_fg.origin_terminal, start, cfg
+            )
+        for destination, destination_lane_indices in sorted(destination_options.items()):
+            hops_lb = hg.hex_distance(start, destination)
+            for dest_lane_idx in destination_lane_indices:
+                dest_lane_dist = (
+                    None if dest_lane_idx is None else leg_fg.dest_lanes[dest_lane_idx].dist
+                )
+                destination_fold = _fold_leg_s(
+                    leg_fg.request.dest, leg_fg.dest_terminal, dest_lane_dist, cfg
+                )
+                if leg_fg.dest_terminal is None:
+                    destination_fold_lb, destination_exact = destination_fold, True
+                else:
+                    destination_fold_lb, destination_exact = _terminal_fold_leg_s(
+                        leg_fg.request.dest, leg_fg.dest_terminal, destination, cfg
+                    )
+                delay_lb = _arc_delay_lower_bound_s(
+                    ground_delay_s=ground_delay_s,
+                    origin_fold_s=origin_fold_lb,
+                    hops=0,
+                    remaining_hops=hops_lb,
+                    destination_fold_s=destination_fold_lb,
+                    reference_time_s=reference_time_s,
+                    dt_s=cfg.dt_s,
+                    folding_exact=(reference_time_s > 0.0 and origin_exact and destination_exact),
+                    model=model,
+                )
+                specs.append(
+                    (
+                        delay_lb,
+                        hops_lb,
+                        -1 if origin_lane_idx is None else origin_lane_idx,
+                        -1 if dest_lane_idx is None else dest_lane_idx,
+                        origin_lane_idx,
+                        start,
+                        lane_steps,
+                        dest_lane_idx,
+                    )
+                )
+    specs.sort(key=lambda spec: spec[:4])
+    best: Column | None = None
+    best_key: tuple[Any, ...] | None = None
+    best_detour_m = 0.0
+    unresolved = False
+    for (
+        delay_lb,
+        _hops_lb,
+        _origin_tie,
+        _dest_tie,
+        origin_lane_idx,
+        start,
+        lane_steps,
+        dest_lane_idx,
+    ) in specs:
+        _check_deadline(deadline)
+        if best is not None and delay_lb > best.delay_s + _RECOMPUTE_EPS:
+            break
+        destination = (
+            leg_fg.dest_cell if dest_lane_idx is None else leg_fg.dest_lanes[dest_lane_idx].cell
+        )
+        path = _shortest_cell_path(leg_fg, start, destination, deadline=deadline)
+        if path is None:
+            continue
+        arrival_step = dep_step + leg_fg.takeoff_steps[0] + lane_steps + len(path) - 1
+        if arrival_step > leg_fg.max_step:
+            continue
+        label = _Label(0.0, dep_step, origin_lane_idx, path, frozenset())
+        claims = _path_claims(leg_fg, cfg, label, dest_lane_idx)
+        if not claims.isdisjoint(forbidden_key):
+            unresolved = True
+            continue
+        leg_eval = _eval_leg_metrics(leg_fg, cfg, label, dest_lane_idx)
+        if leg_eval is None:
+            unresolved = True
+            continue
+        leg_ground_s, leg_detour_m = leg_eval
+        leg_delay_s = model.evaluate(
+            ground_s=leg_ground_s,
+            air_hold_s=0.0,
+            air_detour_s=leg_detour_m / cfg.nominal_speed_mps,
+        )
+        col = Column(
+            flight_id=leg_fg.request.flight_id,
+            departure_step=dep_step,
+            level=0,
+            origin_lane_idx=origin_lane_idx,
+            dest_lane_idx=dest_lane_idx,
+            cell_path=path,
+            delay_s=leg_delay_s,
+            claims=claims,
+        )
+        key = (
+            col.delay_s,
+            len(col.cell_path) - 1,
+            col.departure_step,
+            -1 if col.origin_lane_idx is None else col.origin_lane_idx,
+            -1 if col.dest_lane_idx is None else col.dest_lane_idx,
+            col.cell_path,
+        )
+        if best_key is None or key < best_key:
+            best = col
+            best_key = key
+            best_detour_m = leg_detour_m
+    return best, (best is not None and not unresolved), best_detour_m
+
+
+def _cached_outbound_single_leg_seed(
+    fg: FlightGraph,
+    cfg: SimConfig,
+    deadline: float | None,
+    model: CostModel,
+) -> tuple[Column | None, bool, float]:
+    """Return and cache the unblocked nominal outbound single-leg seed on ``fg``."""
+    cache = fg._search_cache
+    with cache.lock:
+        entry = cache.out_leg_seed
+        if entry is not None and entry[0] == model:
+            return entry[1], entry[2], entry[3]
+        out_col, out_ok, out_det = _shortest_single_leg_seed(
+            fg, cfg, DualView({}, cfg), _EMPTY_ROWS, deadline, model
+        )
+        cache.out_leg_seed = (model, out_col, out_ok, out_det)
+        return out_col, out_ok, out_det
+
+
+def _store_cached_seed(
+    cache: Any,
+    model: CostModel,
+    forbidden_key: frozenset[RowKey],
+    columns: tuple[Column, ...],
+    delay_certified: bool,
+    *,
+    search_complete: bool = False,
+) -> tuple[Column, ...]:
+    """Store seed lookup results without letting wall-filtered calls evict the nominal seed."""
+    if not forbidden_key:
+        cache.seed_columns = columns
+        cache.seed_model = model
+        cache.seed_delay_certified = delay_certified
+        if search_complete:
+            cache.seed_search_complete = True
+    else:
+        key = (model, forbidden_key)
+        cache.seed_by_forbidden[key] = (columns, delay_certified)
+        cache.seed_by_forbidden.move_to_end(key)
+        while len(cache.seed_by_forbidden) > 4:
+            cache.seed_by_forbidden.popitem(last=False)
+    return columns
+
+
+def _shortest_round_trip_seed_columns(
+    fg: FlightGraph,
+    cfg: SimConfig,
+    *,
+    forbidden_rows: AbstractSet[RowKey] = _EMPTY_ROWS,
+    deadline: float | None = None,
+    model: CostModel = DELAY_MODEL,
+) -> tuple[Column, ...]:
+    """Certify and cache the deterministic shortest-delay round-trip seed column."""
+    forbidden_key = frozenset(forbidden_rows)
+    cache = fg._search_cache
+    with cache.lock:
+        if not forbidden_key:
+            if cache.seed_columns is not None and cache.seed_model == model:
+                return cache.seed_columns
+        else:
+            hit = cache.seed_by_forbidden.get((model, forbidden_key))
+            if hit is not None:
+                cache.seed_by_forbidden.move_to_end((model, forbidden_key))
+                return hit[0]
+        ret_fg = fg.return_graph
+        assert ret_fg is not None
+        view = DualView({}, cfg)
+        out_col, out_ok, out_detour_m = (
+            _cached_outbound_single_leg_seed(fg, cfg, deadline, model)
+            if not forbidden_key
+            else _shortest_single_leg_seed(fg, cfg, view, forbidden_key, deadline, model)
+        )
+        if out_col is None:
+            return _store_cached_seed(cache, model, forbidden_key, (), False)
+        arr_1 = fg.outbound_arrival_step(
+            out_col.departure_step, out_col.origin_lane_idx, len(out_col.cell_path) - 1
+        )
+        ret_base = fg.return_base_step(arr_1, out_col.level)
+        ret_col, ret_ok, ret_detour_m = _shortest_single_leg_seed(
+            ret_fg, cfg, view, forbidden_key, deadline, model, departure_step_override=ret_base
+        )
+        dwell = _dwell_claims(fg, cfg, arr_1, ret_base, out_col.level)
+        if ret_col is not None and dwell.isdisjoint(forbidden_key):
+            rt_col = _compose_round_trip_column(
+                fg,
+                cfg,
+                out_col,
+                ret_col,
+                model,
+                _dwell=dwell,
+                _out_detour_m=out_detour_m,
+                _ret_detour_m=ret_detour_m,
+            )
+            if rt_col is not None:
+                return _store_cached_seed(
+                    cache, model, forbidden_key, (rt_col,), bool(out_ok and ret_ok)
+                )
+        if forbidden_key:
+            base_ret_col, _base_ok, base_ret_detour = (
+                (ret_col, ret_ok, ret_detour_m)
+                if ret_col is not None
+                else _shortest_single_leg_seed(
+                    ret_fg, cfg, view, _EMPTY_ROWS, deadline, model, departure_step_override=ret_base
+                )
+            )
+            if base_ret_col is not None:
+                last_d2 = min(ret_base + fg.max_ground_steps, ret_fg.latest_departure_step)
+                for d2 in range(ret_base, last_d2 + 1):
+                    _check_deadline(deadline)
+                    dwell_d2 = _dwell_claims(fg, cfg, arr_1, d2, out_col.level)
+                    if not dwell_d2.isdisjoint(forbidden_key):
+                        break
+                    delta = d2 - base_ret_col.departure_step
+                    if delta == 0:
+                        ret_d2 = base_ret_col
+                    elif shifted_claims_are_exact(base_ret_col, ret_fg, cfg, d2):
+                        if _rows_hit_forbidden(base_ret_col.claims, forbidden_key, delta_steps=delta):
+                            continue
+                        ret_d2 = replace(
+                            base_ret_col,
+                            departure_step=d2,
+                            claims=_shift_claims(base_ret_col.claims, delta),
+                        )
+                    else:
+                        ret_label = _Label(
+                            0.0, d2, base_ret_col.origin_lane_idx, base_ret_col.cell_path, _EMPTY_ROWS
+                        )
+                        ret_claims_d2 = _path_claims(ret_fg, cfg, ret_label, base_ret_col.dest_lane_idx)
+                        if not ret_claims_d2.isdisjoint(forbidden_key):
+                            continue
+                        ret_d2 = replace(base_ret_col, departure_step=d2, claims=ret_claims_d2)
+                    if not ret_d2.claims.isdisjoint(forbidden_key):
+                        continue
+                    rt_col = _compose_round_trip_column(
+                        fg,
+                        cfg,
+                        out_col,
+                        ret_d2,
+                        model,
+                        _dwell=dwell_d2,
+                        _out_detour_m=out_detour_m,
+                        _ret_detour_m=base_ret_detour,
+                    )
+                    if rt_col is not None:
+                        return _store_cached_seed(cache, model, forbidden_key, (rt_col,), False)
+        return _store_cached_seed(cache, model, forbidden_key, (), False)
+
+
 def _shortest_seed_columns(
     fg: FlightGraph,
     cfg: SimConfig,
     *,
+    forbidden_rows: AbstractSet[RowKey] = _EMPTY_ROWS,
     deadline: float | None = None,
     model: CostModel = DELAY_MODEL,
 ) -> tuple[Column, ...]:
@@ -2097,27 +2571,43 @@ def _shortest_seed_columns(
     canonical seed beats the remaining bounds, no further spatial path is
     generated.  Exact ties are still explored for deterministic tie-breaking.
 
-    The result is cached on the graph, keyed on ``model`` -- not one seed per graph.  The key
-    matters because comparing two objectives on one graph (the natural way to write such a
-    comparison) would otherwise silently get the first model's seed twice, with no error.
+    The result is cached on the graph, keyed on ``model`` and ``forbidden_rows`` -- not one
+    seed per graph.  The key matters because comparing two objectives on one graph or reusing a
+    graph across wall sets would otherwise silently get a mismatched seed, with no error.
 
     Parameters
     ------------
     - fg (FlightGraph): the flight graph, supplying endpoints, lanes, and the search cache.
     - cfg (SimConfig): supplies the geometry, clock, and nominal speed.
+    - forbidden_rows (AbstractSet[RowKey]): rows the seed may not claim; empty by default.
     - deadline (float | None): ``time.monotonic`` deadline; ``None`` disables the check.
-    - model (CostModel): cost weights and the cache key; defaults to ``DELAY_MODEL``.
+    - model (CostModel): cost weights and part of the cache key; defaults to ``DELAY_MODEL``.
 
     Return
     --------
     - output (tuple[Column, ...]): a one-element tuple with the best certified shortest-delay
-      seed, or empty when none certifies; cached on the graph keyed by ``model``.
+      seed, or empty when none certifies; cached on the graph keyed by ``(model, forbidden_rows)``.
     """
 
+    forbidden_key = frozenset(forbidden_rows)
+    if fg.return_graph is not None:
+        return _shortest_round_trip_seed_columns(
+            fg,
+            cfg,
+            forbidden_rows=forbidden_key,
+            deadline=deadline,
+            model=model,
+        )
     cache = fg._search_cache
     with cache.lock:
-        if cache.seed_columns is not None and cache.seed_model == model:
-            return cache.seed_columns
+        if not forbidden_key:
+            if cache.seed_columns is not None and cache.seed_model == model:
+                return cache.seed_columns
+        else:
+            hit = cache.seed_by_forbidden.get((model, forbidden_key))
+            if hit is not None:
+                cache.seed_by_forbidden.move_to_end((model, forbidden_key))
+                return hit[0]
 
         view = DualView({}, cfg)
         reference_time_s = enroute_reference_m(
@@ -2243,7 +2733,7 @@ def _shortest_seed_columns(
                 0.0,
                 cfg,
                 0.0,
-                _EMPTY_ROWS,
+                forbidden_key,
                 model,
             )
             if canonical is None:
@@ -2263,16 +2753,20 @@ def _shortest_seed_columns(
                 best_key = key
 
         result = () if best is None else (best,)
-        cache.seed_columns = result
-        cache.seed_model = model
-        cache.seed_delay_certified = best is not None and not unresolved_shortest_path
-        return result
+        return _store_cached_seed(
+            cache,
+            model,
+            forbidden_key,
+            result,
+            best is not None and not unresolved_shortest_path,
+        )
 
 
 def _shortest_seed(
     fg: FlightGraph,
     cfg: SimConfig,
     *,
+    forbidden_rows: AbstractSet[RowKey] = _EMPTY_ROWS,
     deadline: float | None = None,
     model: CostModel = DELAY_MODEL,
 ) -> Column | None:
@@ -2282,27 +2776,40 @@ def _shortest_seed(
     ------------
     - fg (FlightGraph): the flight graph, supplying endpoints, lanes, and the search cache.
     - cfg (SimConfig): supplies the geometry, clock, and nominal speed.
+    - forbidden_rows (AbstractSet[RowKey]): rows the seed may not claim; empty by default.
     - deadline (float | None): ``time.monotonic`` deadline; ``None`` disables the check.
-    - model (CostModel): cost weights and the cache key; defaults to ``DELAY_MODEL``.
+    - model (CostModel): cost weights and part of the cache key; defaults to ``DELAY_MODEL``.
 
     Return
     --------
     - output (Column | None): the best certified seed column, or ``None`` when none certifies.
     """
 
-    columns = _shortest_seed_columns(fg, cfg, deadline=deadline, model=model)
+    columns = _shortest_seed_columns(
+        fg, cfg, forbidden_rows=forbidden_rows, deadline=deadline, model=model
+    )
     return None if not columns else columns[0]
 
 
 def _column_sort_key(column: Column) -> tuple[Any, ...]:
     """The reference's canonical column ordering (pricing's final tie-break)."""
 
-    return (
+    base = (
         len(column.cell_path) - 1,
         column.departure_step,
         -1 if column.origin_lane_idx is None else column.origin_lane_idx,
         -1 if column.dest_lane_idx is None else column.dest_lane_idx,
         column.cell_path,
+    )
+    if not column.is_round_trip:
+        return base
+    return (
+        *base,
+        len(column.return_cell_path) - 1,
+        column.return_departure_step,
+        -1 if column.return_origin_lane_idx is None else column.return_origin_lane_idx,
+        -1 if column.return_dest_lane_idx is None else column.return_dest_lane_idx,
+        column.return_cell_path,
     )
 
 
@@ -2428,6 +2935,8 @@ def _best_column(
     keep_roots: frozenset[tuple[int, int]] | None = None,
     additional_columns: list[Column] | None = None,
     column_limit: int = 1,
+    _arrival_cost_offset: Mapping[int, float] | None = None,
+    _rt_sink_hook: Any = None,
 ) -> tuple[float, Column | None]:
     """Return the most negative-reduced-cost column, or ``(-inf, None)`` when none exists.
 
@@ -2475,6 +2984,25 @@ def _best_column(
         )
     if not math.isfinite(pi_f):
         raise ValueError(f"flight-row dual must be finite, got {pi_f!r}")
+    if fg.return_graph is not None and _rt_sink_hook is None:
+        return _price_round_trip(
+            fg,
+            dual_view,
+            float(pi_f),
+            cfg,
+            None,
+            forbidden=forbidden_rows,
+            require_improving=False,
+            deadline=deadline,
+            additional_columns=additional_columns,
+            seed=seed,
+            model=model,
+            _use_seed=False,
+            _benefit_override=float(benefit),
+            _seed_incumbent=incumbent,
+            _keep_roots=keep_roots,
+            _columns_per_flight=column_limit,
+        )
 
     # Hoisted: the objective's weights are constant for the whole search, and `air_dt_s` in
     # particular sits in the arc relaxation below -- the innermost loop of the innermost
@@ -2682,17 +3210,20 @@ def _best_column(
         # (single level, so `takeoff_steps[0]` is the max), but the horizon is a real bound and
         # should stay visible if `_graph_max_step` changes.
         max_total_hops = min(fg.max_step - corridor_start, fg.max_air_hops)
+        has_arr_offsets = _arrival_cost_offset is not None
+        min_arr_offset = min(_arrival_cost_offset.values()) if _arrival_cost_offset else 0.0
         delay_lbs = [math.inf]
         destination_positive_costs = [math.inf]
         for total_hops in range(1, max_total_hops + 1):
             _check_deadline(deadline)
             delay_lb = delay_lower_bound(departure_step, lane_idx, total_hops, 0)
+            bound_delay = delay_lb + min_arr_offset if has_arr_offsets else delay_lb
             # Delay is monotone in total hops whenever the arc form is enabled,
             # and constant in the conservative ground-only fallback.  Once even
             # collecting every negative dual cannot match the incumbent, no
             # later hop count can matter to this exact search.
             if incumbent is not None and (
-                benefit - pi_f - delay_lb + dual_view.max_negative_credit
+                benefit - pi_f - bound_delay + dual_view.max_negative_credit
                 < incumbent[0] - _RECOMPUTE_EPS
             ):
                 break
@@ -2715,11 +3246,16 @@ def _best_column(
                     destination_cost,
                     math.fsum(max(0.0, dual_view.row_cost(row)) for row in unavoidable_claims),
                 )
-            if not math.isfinite(destination_cost):
+            arr_offset = (
+                0.0
+                if _arrival_cost_offset is None
+                else float(_arrival_cost_offset.get(arrival_step, math.inf))
+            )
+            if not math.isfinite(destination_cost) or not math.isfinite(arr_offset):
                 delay_lbs.append(math.inf)
                 destination_positive_costs.append(math.inf)
                 continue
-            delay_lbs.append(delay_lb)
+            delay_lbs.append(delay_lb + arr_offset if _arrival_cost_offset is not None else delay_lb)
             destination_positive_costs.append(destination_cost)
 
         result = tuple(delay_lbs), tuple(destination_positive_costs)
@@ -2874,6 +3410,22 @@ def _best_column(
             timing_steps=hops,
         )
         if not destination_claims.isdisjoint(forbidden_rows):
+            return
+        if _rt_sink_hook is not None:
+            for dest_lane_idx in destination_options[cell]:
+                improved = _rt_sink_hook(
+                    incumbent,
+                    label.departure_step,
+                    label.origin_lane_idx,
+                    dest_lane_idx,
+                    step,
+                    label.path,
+                    record_sink=True,
+                )
+                if improved is not None and (
+                    incumbent is None or improved[0] > incumbent[0] + _SCORE_EPS
+                ):
+                    incumbent = improved
             return
         for dest_lane_idx in destination_options[cell]:
             # `_path_claims` is deliberately left uncached: this is the verbatim oracle any
@@ -3040,6 +3592,8 @@ def _best_column(
                 if _prefer(next_label, next_layer.get(key)):
                     next_layer[key] = next_label
 
+    if _rt_sink_hook is not None:
+        return (-math.inf, None) if incumbent is None else incumbent
     best = _certify_candidates(
         candidates,
         fg,
@@ -3443,6 +3997,7 @@ def _best_column_compiled(
     additional_columns: list[Column] | None = None,
     column_limit: int = 1,
     preparation: dp_prepare.PricingPreparation | None = None,
+    _departure_steps: Iterable[int] | None = None,
 ) -> tuple[float, Column | None] | Declined:
     """``_best_column`` over the compiled search: ``(reduced_cost, column)``, or a reason.
 
@@ -3531,6 +4086,7 @@ def _best_column_compiled(
         envelopes=envelopes,
         keep_roots=keep_roots,
         preparation=preparation,
+        departure_steps=_departure_steps,
     )
     if not variants.ok:
         # Unreachable today, and kept anyway.  `prepare_variants` has exactly two returns and
@@ -3684,6 +4240,7 @@ def _feasible_compiled(
     view: DualView,
     deadline: float | None,
     model: CostModel,
+    departure_steps: Iterable[int] | None = None,
 ):
     """``find_feasible_column``'s search, compiled; a :class:`Declined` when it cannot run.
 
@@ -3756,7 +4313,12 @@ def _feasible_compiled(
 
     # --- the reference's start loop, verbatim, emitting roots instead of heap entries ----
     roots: list[tuple[int, int, int, int, float, int]] = []
-    for departure_step in range(fg.base_step, fg.latest_departure_step + 1):
+    dep_iter = (
+        range(fg.base_step, fg.latest_departure_step + 1)
+        if departure_steps is None
+        else departure_steps
+    )
+    for departure_step in dep_iter:
         _check_deadline(deadline)
         ground_delay_s = (departure_step - fg.base_step) * cfg.dt_s
         if best_column is not None and ground_delay_s > best_column.delay_s + _RECOMPUTE_EPS:
@@ -3870,6 +4432,8 @@ def find_feasible_column(
     improve_below_delay_s: float | None = None,
     deadline: float | None = None,
     model: CostModel = DELAY_MODEL,
+    _use_seed: bool = True,
+    _departure_steps: Iterable[int] | None = None,
 ) -> Column | None:
     """Best-first incumbent search over the lazy space-time topology.
 
@@ -3906,6 +4470,16 @@ def find_feasible_column(
         if not math.isfinite(improve_below_delay_s):
             raise ValueError("improvement delay threshold must be finite")
     forbidden = forbidden_rows
+    if fg.return_graph is not None:
+        return _find_feasible_round_trip_column(
+            fg,
+            cfg,
+            forbidden=forbidden,
+            improve_below_delay_s=improve_below_delay_s,
+            deadline=deadline,
+            model=model,
+            _use_seed=_use_seed,
+        )
     destination_options = _destination_options(fg)
     if not destination_options:
         return None
@@ -3990,10 +4564,12 @@ def find_feasible_column(
         )
 
     best_column: Column | None = None
-    try:
-        seed = seed_column(fg, cfg, deadline=deadline, model=model)
-    except ValueError:
-        seed = None
+    seed: Column | None = None
+    if _use_seed and _departure_steps is None:
+        try:
+            seed = seed_column(fg, cfg, deadline=deadline, model=model)
+        except ValueError:
+            seed = None
     if seed is not None:
         seed = certify_column(seed, fg, cfg, model)
         if seed.claims.isdisjoint(forbidden):
@@ -4058,6 +4634,7 @@ def find_feasible_column(
         view=view,
         deadline=deadline,
         model=model,
+        departure_steps=_departure_steps,
     )
     if not isinstance(compiled, Declined):
         return compiled
@@ -4078,7 +4655,12 @@ def find_feasible_column(
         ]
     ] = []
     best_state_path: dict[tuple[Any, ...], tuple[Cell, ...]] = {}
-    for departure_step in range(fg.base_step, fg.latest_departure_step + 1):
+    dep_iter = (
+        range(fg.base_step, fg.latest_departure_step + 1)
+        if _departure_steps is None
+        else _departure_steps
+    )
+    for departure_step in dep_iter:
         _check_deadline(deadline)
         ground_delay_s = (departure_step - fg.base_step) * cfg.dt_s
         if best_column is not None and ground_delay_s > best_column.delay_s + _RECOMPUTE_EPS:
@@ -4273,6 +4855,2138 @@ def find_feasible_column(
     return best_column
 
 
+def _find_feasible_round_trip_column(
+    fg: FlightGraph,
+    cfg: SimConfig,
+    *,
+    forbidden: AbstractSet[RowKey],
+    improve_below_delay_s: float | None,
+    deadline: float | None,
+    model: CostModel,
+    _use_seed: bool,
+) -> Column | None:
+    """Find a minimum-delay (or threshold-improving) feasible round-trip column.
+
+    Searches sequentially by best-first outbound leg followed by per-``d_2`` best-first
+    return leg to obtain a tight feasible incumbent in milliseconds, then refines via
+    :func:`_price_round_trip` only when a lower delay remains algebraically possible.
+
+    Parameters
+    ------------
+    - fg (FlightGraph): parent round-trip flight graph.
+    - cfg (SimConfig): simulation configuration matching ``fg``.
+    - forbidden (AbstractSet[RowKey]): capacity rows the returned column must avoid.
+    - improve_below_delay_s (float | None): optional early-return delay threshold.
+    - deadline (float | None): monotonic wall-clock cutoff, or ``None``.
+    - model (CostModel): cost objective scoring ground and air detour delay.
+    - _use_seed (bool): whether to consult cached nominal/shifted seeds before searching.
+
+    Return
+    --------
+    - output (Column | None): certified wall-free round-trip column, or ``None``.
+    """
+    ret_fg = fg.return_graph
+    assert ret_fg is not None
+    best_col: Column | None = None
+    view = DualView({}, cfg)
+    if _use_seed:
+        try:
+            seed_col = seed_column(fg, cfg, deadline=deadline, model=model)
+        except ValueError:
+            seed_col = None
+        if seed_col is not None:
+            seed_col = certify_column(seed_col, fg, cfg, model)
+            if seed_col.claims.isdisjoint(forbidden):
+                best_col = seed_col
+                with fg._search_cache.lock:
+                    seed_certified = fg._search_cache.seed_delay_certified
+                if seed_certified or (
+                    improve_below_delay_s is not None
+                    and seed_col.delay_s < improve_below_delay_s - _SCORE_EPS
+                ):
+                    return seed_col
+            shifted = _shifted_seed_incumbent(
+                seed_col,
+                fg,
+                view,
+                0.0,
+                cfg,
+                0.0,
+                forbidden,
+                None if best_col is None else (-best_col.delay_s, best_col),
+                deadline=deadline,
+                model=model,
+            )
+            if shifted is not None and (
+                best_col is None or shifted[1].delay_s < best_col.delay_s - _SCORE_EPS
+            ):
+                best_col = shifted[1]
+                if (
+                    improve_below_delay_s is not None
+                    and best_col.delay_s < improve_below_delay_s - _SCORE_EPS
+                ):
+                    return best_col
+        if forbidden and best_col is None:
+            wall_seeds = _shortest_round_trip_seed_columns(
+                fg, cfg, forbidden_rows=forbidden, deadline=deadline, model=model
+            )
+            if wall_seeds:
+                cand_seed = certify_column(wall_seeds[0], fg, cfg, model)
+                if cand_seed.claims.isdisjoint(forbidden):
+                    best_col = cand_seed
+                    if (
+                        improve_below_delay_s is not None
+                        and best_col.delay_s < improve_below_delay_s - _SCORE_EPS
+                    ):
+                        return best_col
+
+    out_fg = replace(fg, request=_outbound_request(fg), return_graph=None)
+    out_col = find_feasible_column(
+        out_fg,
+        cfg,
+        forbidden_rows=forbidden,
+        deadline=deadline,
+        model=model,
+        _use_seed=_use_seed,
+    )
+    if out_col is not None:
+        arr_1 = fg.outbound_arrival_step(
+            out_col.departure_step, out_col.origin_lane_idx, len(out_col.cell_path) - 1
+        )
+        rb = fg.return_base_step(arr_1, out_col.level)
+        last_d2 = min(rb + fg.max_ground_steps, ret_fg.latest_departure_step)
+        g1_steps = out_col.departure_step - fg.base_step
+        for d2 in range(rb, last_d2 + 1):
+            _check_deadline(deadline)
+            if best_col is not None:
+                min_ground_cost = model.ground_weight * (g1_steps + (d2 - rb)) * cfg.dt_s
+                if min_ground_cost + out_col.delay_s - model.ground_weight * g1_steps * cfg.dt_s > best_col.delay_s + _RECOMPUTE_EPS:
+                    break
+            dwell = _dwell_claims(fg, cfg, arr_1, d2, out_col.level)
+            if not dwell.isdisjoint(forbidden):
+                break
+            ret_col = find_feasible_column(
+                ret_fg,
+                cfg,
+                forbidden_rows=forbidden,
+                deadline=deadline,
+                model=model,
+                _use_seed=False,
+                _departure_steps=(d2,),
+            )
+            if ret_col is None:
+                continue
+            composed = _compose_round_trip_column(fg, cfg, out_col, ret_col, model, _dwell=dwell)
+            if composed is None or not composed.claims.isdisjoint(forbidden):
+                continue
+            if best_col is None or (
+                composed.delay_s < best_col.delay_s - _SCORE_EPS
+                or (
+                    abs(composed.delay_s - best_col.delay_s) <= _SCORE_EPS
+                    and _column_sort_key(composed) < _column_sort_key(best_col)
+                )
+            ):
+                best_col = composed
+                if (
+                    improve_below_delay_s is not None
+                    and best_col.delay_s < improve_below_delay_s - _SCORE_EPS
+                ):
+                    return best_col
+
+    _score, best_found = _price_round_trip(
+        fg,
+        view,
+        0.0,
+        cfg,
+        None,
+        forbidden=forbidden,
+        require_improving=False,
+        deadline=deadline,
+        model=model,
+        _use_seed=False,
+        _benefit_override=0.0,
+        _seed_incumbent=None if best_col is None else (-best_col.delay_s, best_col),
+        _boot_roots_override=1,
+    )
+    return best_col if best_found is None else best_found
+
+
+def _max_outbound_step(
+    fg: FlightGraph, cfg: SimConfig, arrival_step: int, offsets: tuple[int, int]
+) -> int:
+    """Return an upper bound on any clock step claimed by an outbound route arriving at ``arrival_step``."""
+    arr_t = arrival_step * cfg.dt_s
+    dest_end_t = (
+        arr_t + cfg.hover_time_s + column_dwell_s(fg.request.dest, fg.dest_terminal, cfg, fg.levels[0])
+    )
+    if fg.dest_terminal is None:
+        dest_steps = endpoint_claim_steps(arr_t, dest_end_t, cfg, timing_steps=fg.max_air_hops)
+    else:
+        dest_steps = terminal_claim_steps(arr_t, dest_end_t, cfg)
+    return max(arrival_step + offsets[1], dest_steps.stop - 1)
+
+
+def _outbound_pads_disjoint(fg: FlightGraph, cfg: SimConfig) -> bool:
+    """Return whether outbound non-destination claims cannot touch customer-pad ``level = -1`` rows."""
+    if fg.dest_terminal is not None:
+        return False
+    if fg.origin_terminal is not None:
+        return True
+    orig_cells = frozenset(
+        endpoint_claim_cells(fg.request.origin, cfg.effective_hover_radius_m, cfg)
+    )
+    dest_cells = frozenset(
+        endpoint_claim_cells(fg.request.dest, cfg.effective_hover_radius_m, cfg)
+    )
+    return orig_cells.isdisjoint(dest_cells)
+
+
+def _max_outbound_non_pad_step(
+    fg: FlightGraph,
+    cfg: SimConfig,
+    arrival_step: int,
+    offsets: tuple[int, int],
+    *,
+    pads_disjoint: bool,
+) -> int:
+    """Return an upper bound on any non-destination-pad clock step claimed by an outbound route."""
+    if not pads_disjoint:
+        return _max_outbound_step(fg, cfg, arrival_step, offsets)
+    min_lane_steps = min((lane.steps for lane in fg.origin_lanes), default=0)
+    max_dep = max(
+        fg.base_step,
+        arrival_step - fg.takeoff_steps[0] - min_lane_steps - max(1, fg.shortest_hops),
+    )
+    orig_t0 = max_dep * cfg.dt_s
+    orig_t1 = (
+        orig_t0
+        + cfg.hover_time_s
+        + column_dwell_s(fg.request.origin, fg.origin_terminal, cfg, fg.levels[0])
+    )
+    orig_steps = (
+        terminal_claim_steps(orig_t0, orig_t1, cfg)
+        if fg.origin_terminal is not None
+        else endpoint_claim_steps(orig_t0, orig_t1, cfg, timing_steps=0)
+    )
+    return max(arrival_step + offsets[1], orig_steps.stop - 1)
+
+
+def _boot_rc_gate_threshold(cfg: SimConfig, model: CostModel) -> float:
+    """Return a 1-step objective-currency slack threshold gating optional bootstraps."""
+    pos_weights = [w for w in (model.ground_weight, model.air_weight) if w > 0.0]
+    unit = min(pos_weights) if pos_weights else 1.0
+    return max(1e-6, unit * float(cfg.dt_s))
+
+
+def _record_rt_early_exit(
+    fg: FlightGraph,
+    entry_rc: float,
+    final_rc: float,
+    *,
+    heuristic_only: bool = False,
+) -> None:
+    """Update kernel counters and last-search diagnostics on an early round-trip exit."""
+    _LAST_SEARCH.pop("unproved_overlap", None)
+    if heuristic_only:
+        _KERNEL_STATS["cheap_priced"] += 1
+        _LAST_SEARCH.update(
+            flight_id=int(fg.request.flight_id),
+            heuristic_only=True,
+            entry_rc=float(entry_rc),
+            final_rc=float(final_rc),
+            compiled_s=0.0,
+            fallback_s=0.0,
+            declined=False,
+            declined_reason=None,
+        )
+        return
+    _KERNEL_STATS["priced"] += 1
+    _LAST_SEARCH.update(
+        flight_id=int(fg.request.flight_id),
+        entry_rc=float(entry_rc),
+        final_rc=float(final_rc),
+        compiled_s=0.0,
+        fallback_s=0.0,
+        declined=False,
+        declined_reason=None,
+    )
+
+
+def _round_trip_bootstrap(
+    fg: FlightGraph,
+    ret_fg: FlightGraph,
+    view: DualView,
+    pi_value: float,
+    cfg: SimConfig,
+    benefit: float,
+    forbidden: AbstractSet[RowKey],
+    model: CostModel,
+    *,
+    incumbent: tuple[float, Column] | None,
+    ret_min_air_lb: float,
+    eff_roots: int,
+    boot_ranking: str,
+    boot_method: str,
+    boot_max_labels: int,
+    deadline: float | None,
+) -> tuple[float, Column] | None:
+    """Construct a fast 2-leg reduced-cost incumbent from ``eff_roots`` ranked starts.
+
+    Parameters
+    ------------
+    - fg (FlightGraph): outbound round-trip flight graph.
+    - ret_fg (FlightGraph): return-leg flight graph.
+    - view (DualView): frozen capacity duals.
+    - pi_value (float): flight convexity dual.
+    - cfg (SimConfig): simulation configuration.
+    - benefit (float): per-flight master benefit ``M``.
+    - forbidden (AbstractSet[RowKey]): hard-excluded capacity rows.
+    - model (CostModel): objective cost model.
+    - incumbent (tuple[float, Column] | None): current certified ``(rc, column)`` cutoff.
+    - ret_min_air_lb (float): admissible return-leg delay lower bound.
+    - eff_roots (int): number of ranked roots explored per leg.
+    - boot_ranking (str): root ranking mode (``"bound"`` or ``"score"``).
+    - boot_method (str): bootstrap search mode (``"astar"`` or ``"dp"``).
+    - boot_max_labels (int): A* label limit.
+    - deadline (float | None): monotonic cutoff, or ``None``.
+
+    Return
+    --------
+    - output (tuple[float, Column] | None): tightened ``(rc, column)`` incumbent, or ``incumbent``.
+    """
+    dummy_out_b = Column(
+        flight_id=fg.request.flight_id,
+        departure_step=fg.latest_departure_step + 1,
+        level=0,
+        origin_lane_idx=None,
+        dest_lane_idx=None,
+        cell_path=(fg.origin_cell,) * max(2, fg.max_air_hops + 2),
+        delay_s=0.0,
+    )
+    out_boot_inc = (
+        None
+        if incumbent is None or view.max_negative_credit > 0.0
+        else (incumbent[0] + ret_min_air_lb - _RECOMPUTE_EPS, dummy_out_b)
+    )
+    boot_out_pair = _bootstrap_incumbent(
+        fg,
+        view,
+        pi_value,
+        cfg,
+        benefit,
+        forbidden,
+        model,
+        incumbent=out_boot_inc,
+        roots=eff_roots,
+        search_single_root=True,
+        ranking=boot_ranking,
+        method=boot_method,
+        max_labels=boot_max_labels,
+        deadline=deadline,
+    )
+    if boot_out_pair is None or boot_out_pair[1] is None or boot_out_pair[1] == dummy_out_b:
+        return incumbent
+    out_b = boot_out_pair[1]
+    arr_b = fg.outbound_arrival_step(
+        out_b.departure_step, out_b.origin_lane_idx, len(out_b.cell_path) - 1
+    )
+    rb_b = fg.return_base_step(arr_b, 0)
+    last_d2_b = min(rb_b + fg.max_ground_steps, ret_fg.latest_departure_step)
+    chosen_d2_b: int | None = None
+    chosen_dwell_b: frozenset[RowKey] = _EMPTY_ROWS
+    best_d2_est = math.inf
+    for cand_d2 in range(rb_b, last_d2_b + 1):
+        _check_deadline(deadline)
+        dw_b = _dwell_claims(fg, cfg, arr_b, cand_d2, 0)
+        if not dw_b.isdisjoint(forbidden):
+            break
+        orig_r_b = _endpoint_claims(ret_fg, cfg, origin=True, step=cand_d2, timing_steps=0)
+        if not orig_r_b.isdisjoint(forbidden):
+            continue
+        est_b = (
+            model.ground_weight * (cand_d2 - rb_b) * cfg.dt_s
+            + view.claim_cost(dw_b | orig_r_b)
+        )
+        if est_b < best_d2_est - _SCORE_EPS:
+            best_d2_est = est_b
+            chosen_d2_b = cand_d2
+            chosen_dwell_b = dw_b
+            if est_b <= 0.0:
+                break
+    if chosen_d2_b is None:
+        return incumbent
+    prep_rb = dp_prepare.PricingPreparation(
+        ret_fg,
+        cfg,
+        view,
+        benefit=benefit,
+        pi_f=0.0,
+        model=model,
+        forbidden_rows=forbidden,
+    )
+    top_rb, rows_rb = prep_rb.topology_rows
+    ret_b: Column | None = None
+    if top_rb.ok and rows_rb.ok:
+        env_rb = prep_rb.envelopes(None, deadline)
+        var_rb = dp_prepare.prepare_variants(
+            ret_fg,
+            cfg,
+            view,
+            top_rb,
+            rows_rb,
+            benefit=benefit,
+            pi_f=0.0,
+            model=model,
+            forbidden_rows=forbidden,
+            envelopes=env_rb,
+            preparation=prep_rb,
+            departure_steps=(chosen_d2_b,),
+        )
+        if var_rb.departure_step.size > 0:
+            key_rb = (
+                _root_bounds(top_rb, var_rb, env_rb, benefit, 0.0, view)
+                if boot_ranking == "bound"
+                else var_rb.score
+            )
+            ord_rb = np.argsort(-key_rb, kind="stable")[:eff_roots]
+            ret_pair_b = None
+            if boot_method == "astar":
+                ret_pair_b = _goal_directed_bootstrap(
+                    ret_fg,
+                    view,
+                    0.0,
+                    cfg,
+                    benefit,
+                    forbidden,
+                    model,
+                    var_rb,
+                    ord_rb,
+                    top_rb,
+                    env_rb,
+                    incumbent=None,
+                    max_labels=boot_max_labels,
+                    deadline=deadline,
+                    preparation=prep_rb,
+                )
+            keep_rb = frozenset(
+                (int(var_rb.departure_step[i]), int(var_rb.lane_idx[i])) for i in ord_rb
+            )
+            comp_rb = _best_column_compiled(
+                ret_fg,
+                view,
+                0.0,
+                cfg,
+                benefit,
+                forbidden,
+                incumbent=ret_pair_b,
+                deadline=deadline,
+                model=model,
+                keep_roots=keep_rb,
+                record_budget=False,
+                preparation=prep_rb,
+                _departure_steps=(chosen_d2_b,),
+            )
+            if isinstance(comp_rb, Declined):
+                comp_rb = _best_column(
+                    ret_fg,
+                    view,
+                    0.0,
+                    cfg,
+                    benefit,
+                    forbidden,
+                    seed=False,
+                    incumbent=ret_pair_b,
+                    deadline=deadline,
+                    model=model,
+                    keep_roots=keep_rb,
+                )
+            ret_b = (
+                comp_rb[1]
+                if comp_rb[1] is not None
+                else (None if ret_pair_b is None else ret_pair_b[1])
+            )
+    if ret_b is None:
+        return incumbent
+    rt_b = _compose_round_trip_column(fg, cfg, out_b, ret_b, model, _dwell=chosen_dwell_b)
+    if rt_b is not None and rt_b.claims.isdisjoint(forbidden):
+        rc_b = model.reduced_cost(
+            benefit=benefit,
+            cost=rt_b.delay_s,
+            dual_cost=view.claim_cost(rt_b.claims),
+            pi_f=pi_value,
+        )
+        if incumbent is None or rc_b > incumbent[0] + _SCORE_EPS:
+            return (rc_b, rt_b)
+    return incumbent
+
+
+def _round_trip_stage0_arrival_floors(
+    fg: FlightGraph,
+    ret_fg: FlightGraph,
+    view: DualView,
+    pi_value: float,
+    cfg: SimConfig,
+    benefit: float,
+    forbidden: AbstractSet[RowKey],
+    model: CostModel,
+    *,
+    dep_list: list[int],
+    origin_options: tuple[tuple[int | None, Cell, int], ...],
+    min_hops_by_cell: Mapping[Cell, int],
+    out_env: dp_prepare.CompletionEnvelopes,
+    ret_min_air_lb: float,
+    cutoff_pre: float | None,
+    keep_roots: frozenset[tuple[int, int]] | None,
+    deadline: float | None,
+) -> tuple[dict[int, float], dict[int, int], dict[int, float], dict[int, int], dict[int, int]]:
+    """Compute admissible outbound arrival delay floors and reachable return departures ``d_2``.
+
+    Parameters
+    ------------
+    - fg (FlightGraph): outbound round-trip flight graph.
+    - ret_fg (FlightGraph): return-leg flight graph.
+    - view (DualView): frozen capacity duals.
+    - pi_value (float): flight convexity dual.
+    - cfg (SimConfig): simulation configuration.
+    - benefit (float): per-flight master benefit ``M``.
+    - forbidden (AbstractSet[RowKey]): hard-excluded capacity rows.
+    - model (CostModel): objective cost model.
+    - dep_list (list[int]): origin-feasible outbound departure steps.
+    - origin_options (tuple): outbound origin ``(lane_idx, cell, steps)`` options.
+    - min_hops_by_cell (Mapping[Cell, int]): admissible minimum hops per origin cell.
+    - out_env (CompletionEnvelopes): outbound completion-bound helper.
+    - ret_min_air_lb (float): admissible return-leg air delay floor.
+    - cutoff_pre (float | None): reduced-cost pruning floor, or ``None``.
+    - keep_roots (frozenset | None): optional outbound root allowlist.
+    - deadline (float | None): monotonic cutoff, or ``None``.
+
+    Return
+    --------
+    - output (tuple): ``(out_delay_floor, ret_base_by_arr, dep_offset, max_out_step_by_d2,
+      max_out_cruise_by_d2)``.
+    """
+    out_delay_floor: dict[int, float] = {}
+    dest_cost_ok: dict[tuple[int, int], bool] = {}
+    for dep_1 in dep_list:
+        _check_deadline(deadline)
+        ground_s_1 = (dep_1 - fg.base_step) * cfg.dt_s
+        if cutoff_pre is not None and (
+            benefit
+            - model.ground_weight * ground_s_1
+            - ret_min_air_lb
+            - pi_value
+            + view.max_negative_credit
+            < cutoff_pre
+        ):
+            continue
+        for lane_idx, origin_cell, lane_steps in origin_options:
+            if keep_roots is not None and (
+                dep_1,
+                -1 if lane_idx is None else int(lane_idx),
+            ) not in keep_roots:
+                continue
+            start_1 = dep_1 + fg.takeoff_steps[0] + lane_steps
+            if start_1 >= fg.max_step:
+                continue
+            max_hops = min(fg.max_step - start_1, fg.max_air_hops)
+            min_hops = min_hops_by_cell[origin_cell]
+            for hops_1 in range(min_hops, max_hops + 1):
+                arr_1 = start_1 + hops_1
+                if arr_1 > fg.max_step:
+                    break
+                key_dh = (arr_1, hops_1)
+                ok = dest_cost_ok.get(key_dh)
+                if ok is None:
+                    ok = math.isfinite(out_env._destination_cost(arr_1, hops_1))
+                    dest_cost_ok[key_dh] = ok
+                if not ok:
+                    continue
+                d_lb = out_env.delay_lower_bound(dep_1, lane_idx, hops_1, 0)
+                if cutoff_pre is not None and (
+                    benefit - pi_value - d_lb - ret_min_air_lb + view.max_negative_credit
+                    < cutoff_pre
+                ):
+                    break
+                prev = out_delay_floor.get(arr_1)
+                if prev is None or d_lb < prev:
+                    out_delay_floor[arr_1] = d_lb
+
+    if not out_delay_floor:
+        return {}, {}, {}, {}, {}
+
+    max_ground_steps = fg.max_ground_steps
+    ret_base_by_arr = {arr_1: fg.return_base_step(arr_1, 0) for arr_1 in out_delay_floor}
+    bad_pad_steps: set[int] = set()
+    if forbidden:
+        dest_pad_cells = frozenset(
+            endpoint_claim_cells(fg.request.dest, cfg.effective_hover_radius_m, cfg)
+        )
+        bad_pad_steps = {
+            row.step
+            for row in forbidden
+            if row.kind == "cell" and row.level == -1 and row.cell_coord in dest_pad_cells
+        }
+
+    offsets = view.offsets
+    pads_disjoint = _outbound_pads_disjoint(fg, cfg)
+    dep_offset: dict[int, float] = {}
+    max_out_step_by_d2: dict[int, int] = {}
+    max_out_cruise_by_d2: dict[int, int] = {}
+    for arr_1, out_delay_lb in out_delay_floor.items():
+        rb = ret_base_by_arr[arr_1]
+        max_d2 = min(rb + max_ground_steps, ret_fg.latest_departure_step)
+        if cutoff_pre is not None and model.ground_weight > 0.0:
+            slack_s = (
+                benefit
+                - pi_value
+                + view.max_negative_credit
+                - cutoff_pre
+                - out_delay_lb
+                - ret_min_air_lb
+            ) / model.ground_weight
+            if slack_s < -1e-9:
+                continue
+            max_d2 = min(max_d2, rb + max(0, int(math.floor(slack_s / cfg.dt_s + 1e-9))))
+        if max_d2 < rb:
+            continue
+        max_out_step = _max_outbound_step(fg, cfg, arr_1, offsets)
+        max_out_non_pad = _max_outbound_non_pad_step(
+            fg, cfg, arr_1, offsets, pads_disjoint=pads_disjoint
+        )
+        landed_s = fg.outbound_release_s(arr_1, 0) if bad_pad_steps else 0.0
+        lb_contrib = out_delay_lb - model.ground_weight * (rb - ret_fg.base_step) * cfg.dt_s
+        for d2 in range(rb, max_d2 + 1):
+            if bad_pad_steps:
+                dep2_t = d2 * cfg.dt_s
+                if dep2_t > landed_s + 1e-9:
+                    steps_d2 = endpoint_claim_steps(landed_s, dep2_t, cfg, timing_steps=0)
+                    if not bad_pad_steps.isdisjoint(steps_d2):
+                        break
+            prev_off = dep_offset.get(d2)
+            if prev_off is None or lb_contrib < prev_off:
+                dep_offset[d2] = lb_contrib
+            prev_out = max_out_step_by_d2.get(d2)
+            if prev_out is None or max_out_step > prev_out:
+                max_out_step_by_d2[d2] = max_out_step
+            prev_cr = max_out_cruise_by_d2.get(d2)
+            if prev_cr is None or max_out_non_pad > prev_cr:
+                max_out_cruise_by_d2[d2] = max_out_non_pad
+    return out_delay_floor, ret_base_by_arr, dep_offset, max_out_step_by_d2, max_out_cruise_by_d2
+
+
+def _round_trip_stage1_returns(
+    ret_fg: FlightGraph,
+    view: DualView,
+    pi_value: float,
+    cfg: SimConfig,
+    benefit: float,
+    forbidden: AbstractSet[RowKey],
+    model: CostModel,
+    *,
+    dep_offset: Mapping[int, float],
+    max_out_step_by_d2: Mapping[int, int],
+    max_out_cruise_by_d2: Mapping[int, int],
+    ret_origin_opts: tuple[tuple[int | None, Cell, int], ...],
+    ret_env: dp_prepare.CompletionEnvelopes,
+    ret_min_air_lb: float,
+    ret_seed_0: Column | None,
+    ret_seed_delay_certified: bool,
+    ret_seed_air_detour_s: float,
+    ret_seed_terms: Any,
+    ret_seed_max_dep: int,
+    base_cutoff_rc: float | None,
+    boot_roots: int,
+    boot_ranking: str,
+    boot_method: str,
+    boot_max_labels: int,
+    boot_rc_threshold: float,
+    deadline: float | None,
+) -> tuple[dict[int, Column], bool]:
+    """Price the best certified return-leg column for every surviving departure step ``d_2``.
+
+    Parameters
+    ------------
+    - ret_fg (FlightGraph): return-leg flight graph.
+    - view (DualView): frozen capacity duals.
+    - pi_value (float): flight convexity dual.
+    - cfg (SimConfig): simulation configuration.
+    - benefit (float): per-flight master benefit ``M``.
+    - forbidden (AbstractSet[RowKey]): hard-excluded capacity rows.
+    - model (CostModel): objective cost model.
+    - dep_offset (Mapping[int, float]): outbound delay floor contribution per ``d_2``.
+    - max_out_step_by_d2 (Mapping[int, int]): maximum outbound row step reaching ``d_2``.
+    - max_out_cruise_by_d2 (Mapping[int, int]): maximum outbound cruise row step reaching ``d_2``.
+    - ret_origin_opts (tuple): return origin ``(lane_idx, cell, steps)`` options.
+    - ret_env (CompletionEnvelopes): return-leg completion-bound helper.
+    - ret_min_air_lb (float): admissible return-leg air delay floor.
+    - ret_seed_0 (Column | None): nominal return seed column at ``ret_fg.base_step``.
+    - ret_seed_delay_certified (bool): whether ``ret_seed_0`` is globally minimum-delay.
+    - ret_seed_air_detour_s (float): ``ret_seed_0`` air detour in seconds.
+    - ret_seed_terms (Any): precomputed shift terms for ``ret_seed_0``.
+    - ret_seed_max_dep (int): latest valid departure step for ``ret_seed_0``'s spatial path.
+    - base_cutoff_rc (float | None): pruning floor from current round-trip incumbent.
+    - boot_roots (int): bootstrap root count.
+    - boot_ranking (str): bootstrap root ranking mode.
+    - boot_method (str): bootstrap search mode.
+    - boot_max_labels (int): A* bootstrap label limit.
+    - boot_rc_threshold (float): objective-currency gap threshold gating per-``d_2`` bootstrap.
+    - deadline (float | None): monotonic cutoff, or ``None``.
+
+    Return
+    --------
+    - output (tuple[dict[int, Column], bool]): ``(best_ret_by_dep, unproved_overlap)``.
+    """
+    offsets = view.offsets
+    margin = (
+        0.0
+        if base_cutoff_rc is None
+        else max(1e-6, abs(base_cutoff_rc) * 1e-11 + _RECOMPUTE_EPS)
+    )
+    dummy_ret = Column(
+        flight_id=ret_fg.request.flight_id,
+        departure_step=ret_fg.latest_departure_step + 1,
+        level=0,
+        origin_lane_idx=None,
+        dest_lane_idx=None,
+        cell_path=(ret_fg.origin_cell,) * max(2, ret_fg.max_air_hops + 2),
+        delay_s=0.0,
+    )
+    min_ret_lane_steps = min((s for _l, _c, s in ret_origin_opts), default=0)
+    # Every return path departing from customer pad `ret_fg` (origin_terminal is None) shares
+    # the identical origin pad claim and initial cell `(origin_cell, d2 + takeoff_steps[0])`;
+    # path-dependent return rows begin at hop 1 (`d2 + takeoff_steps[0] + 1 + min(0, offsets[0])`).
+    ret_first_path_dep_offset = (
+        ret_fg.takeoff_steps[0] + min_ret_lane_steps + 1 + min(0, offsets[0])
+    )
+    has_positive_duals = any(v > 0.0 for v in view._duals.values())
+    prep_r = dp_prepare.PricingPreparation(
+        ret_fg,
+        cfg,
+        view,
+        benefit=benefit,
+        pi_f=pi_value,
+        model=model,
+        forbidden_rows=forbidden,
+    )
+    prep_r._completion = ret_env
+
+    best_ret_by_dep: dict[int, Column] = {}
+    unproved_overlap = False
+    for d2 in sorted(dep_offset):
+        _check_deadline(deadline)
+        floor_rc_d2 = (
+            None
+            if base_cutoff_rc is None
+            else (base_cutoff_rc + dep_offset[d2] - margin - view.max_negative_credit)
+        )
+        if floor_rc_d2 is not None:
+            ground_r = (d2 - ret_fg.base_step) * cfg.dt_s
+            if (
+                benefit
+                - model.ground_weight * ground_r
+                - pi_value
+                - ret_min_air_lb
+                + view.max_negative_credit
+                < floor_rc_d2 - _RECOMPUTE_EPS
+            ):
+                continue
+
+        min_path_dep_step = d2 + ret_first_path_dep_offset
+        if has_positive_duals and max_out_cruise_by_d2[d2] >= min_path_dep_step:
+            unproved_overlap = True
+
+        shifted_r: Column | None = None
+        rc_r = -math.inf
+        dual_r = math.inf
+        if ret_seed_0 is not None:
+            delta_r = d2 - ret_seed_0.departure_step
+            if delta_r == 0:
+                if ret_seed_0.claims.isdisjoint(forbidden):
+                    shifted_r = ret_seed_0
+                    dual_r = view.claim_cost(shifted_r.claims)
+                    rc_r = model.reduced_cost(
+                        benefit=benefit,
+                        cost=shifted_r.delay_s,
+                        dual_cost=dual_r,
+                        pi_f=pi_value,
+                    )
+            elif (
+                d2 >= ret_seed_0.departure_step
+                and d2 <= ret_seed_max_dep
+                and shifted_claims_are_exact(ret_seed_0, ret_fg, cfg, d2)
+                and not _rows_hit_forbidden(ret_seed_0.claims, forbidden, delta_steps=delta_r)
+            ):
+                assert ret_seed_terms is not None
+                dual_r = view.shifted_claim_cost(ret_seed_terms, delta_r)
+                delay_r = model.evaluate(
+                    ground_s=(d2 - ret_fg.base_step) * cfg.dt_s,
+                    air_detour_s=ret_seed_air_detour_s,
+                )
+                shifted_r = Column(
+                    flight_id=ret_seed_0.flight_id,
+                    departure_step=d2,
+                    level=ret_seed_0.level,
+                    origin_lane_idx=ret_seed_0.origin_lane_idx,
+                    dest_lane_idx=ret_seed_0.dest_lane_idx,
+                    cell_path=ret_seed_0.cell_path,
+                    delay_s=delay_r,
+                    claims=_shift_claims(ret_seed_0.claims, delta_r),
+                )
+                shifted_r = _remember_certified_column(
+                    shifted_r, ret_fg, model, ret_seed_air_detour_s
+                )
+                rc_r = model.reduced_cost(
+                    benefit=benefit,
+                    cost=delay_r,
+                    dual_cost=dual_r,
+                    pi_f=pi_value,
+                )
+
+        if (
+            shifted_r is not None
+            and ret_seed_delay_certified
+            and dual_r == 0.0
+            and view.max_negative_credit == 0.0
+        ):
+            if floor_rc_d2 is None or rc_r >= floor_rc_d2 - _RECOMPUTE_EPS:
+                best_ret_by_dep[d2] = shifted_r
+            continue
+
+        inc_d2: tuple[float, Column] | None = (
+            None if floor_rc_d2 is None else (floor_rc_d2, dummy_ret)
+        )
+        if shifted_r is not None and (
+            inc_d2 is None or rc_r >= inc_d2[0] - _RECOMPUTE_EPS
+        ):
+            inc_d2 = (rc_r, shifted_r)
+
+        ret_ub_d2 = (
+            benefit
+            - pi_value
+            - model.ground_weight * (d2 - ret_fg.base_step) * cfg.dt_s
+            - ret_min_air_lb
+            + view.max_negative_credit
+        )
+        if (
+            boot_roots > 0
+            and boot_method == "astar"
+            and (inc_d2 is None or (ret_ub_d2 - inc_d2[0] > boot_rc_threshold))
+        ):
+            top_r_b, rows_r_b = prep_r.topology_rows
+            if top_r_b.ok and rows_r_b.ok:
+                env_b1 = prep_r.envelopes(inc_d2, deadline)
+                var_b1 = dp_prepare.prepare_variants(
+                    ret_fg,
+                    cfg,
+                    view,
+                    top_r_b,
+                    rows_r_b,
+                    benefit=benefit,
+                    pi_f=pi_value,
+                    cost_cutoff=None if inc_d2 is None else inc_d2[0],
+                    model=model,
+                    forbidden_rows=forbidden,
+                    envelopes=env_b1,
+                    preparation=prep_r,
+                    departure_steps=(d2,),
+                )
+                if var_b1.departure_step.size > 0:
+                    key_b1 = (
+                        _root_bounds(top_r_b, var_b1, env_b1, benefit, pi_value, view)
+                        if boot_ranking == "bound"
+                        else var_b1.score
+                    )
+                    ord_b1 = np.argsort(-key_b1, kind="stable")[: max(1, boot_roots)]
+                    goal_inc = _goal_directed_bootstrap(
+                        ret_fg,
+                        view,
+                        pi_value,
+                        cfg,
+                        benefit,
+                        forbidden,
+                        model,
+                        var_b1,
+                        ord_b1,
+                        top_r_b,
+                        env_b1,
+                        incumbent=inc_d2,
+                        max_labels=boot_max_labels,
+                        deadline=deadline,
+                        preparation=prep_r,
+                    )
+                    if (
+                        goal_inc is not None
+                        and goal_inc[1] != dummy_ret
+                        and (inc_d2 is None or goal_inc[0] > inc_d2[0] + _SCORE_EPS)
+                    ):
+                        inc_d2 = goal_inc
+
+        compiled_d2 = _best_column_compiled(
+            ret_fg,
+            view,
+            pi_value,
+            cfg,
+            benefit,
+            forbidden,
+            incumbent=inc_d2,
+            deadline=deadline,
+            model=model,
+            record_budget=False,
+            preparation=prep_r,
+            _departure_steps=(d2,),
+        )
+        if isinstance(compiled_d2, Declined):
+            _KERNEL_STATS["fell_back"] += 1
+            _KERNEL_STATS[f"declined_{compiled_d2.value}"] += 1
+            if compiled_d2 == Declined.DEADLINE:
+                _check_deadline(deadline)
+            roots_d2 = frozenset(
+                (d2, -1 if lane_idx is None else int(lane_idx))
+                for lane_idx, _c, _s in ret_origin_opts
+            )
+            _rc_d2, col_d2 = _best_column(
+                ret_fg,
+                view,
+                pi_value,
+                cfg,
+                benefit,
+                forbidden,
+                seed=False,
+                incumbent=inc_d2,
+                deadline=deadline,
+                model=model,
+                keep_roots=roots_d2,
+            )
+        else:
+            _rc_d2, col_d2 = compiled_d2
+        if (
+            col_d2 is not None
+            and col_d2 != dummy_ret
+            and col_d2.claims.isdisjoint(forbidden)
+        ):
+            best_ret_by_dep[d2] = col_d2
+        elif (
+            shifted_r is not None
+            and (floor_rc_d2 is None or rc_r >= floor_rc_d2 - _RECOMPUTE_EPS)
+            and shifted_r.claims.isdisjoint(forbidden)
+        ):
+            best_ret_by_dep[d2] = shifted_r
+    return best_ret_by_dep, unproved_overlap
+
+
+def _round_trip_stage2_pad_join(
+    fg: FlightGraph,
+    ret_fg: FlightGraph,
+    view: DualView,
+    cfg: SimConfig,
+    forbidden: AbstractSet[RowKey],
+    model: CostModel,
+    *,
+    out_delay_floor: Mapping[int, float],
+    ret_base_by_arr: Mapping[int, int],
+    best_ret_by_dep: Mapping[int, Column],
+) -> tuple[dict[int, tuple[tuple[int, Column], ...]], dict[int, float]]:
+    """Join reachable ``(arr_1, d_2)`` pairs using 1D pad prefix sums and zero set allocations.
+
+    Parameters
+    ------------
+    - fg (FlightGraph): outbound round-trip flight graph.
+    - ret_fg (FlightGraph): return-leg flight graph.
+    - view (DualView): frozen capacity duals.
+    - cfg (SimConfig): simulation configuration.
+    - forbidden (AbstractSet[RowKey]): hard-excluded capacity rows.
+    - model (CostModel): objective cost model.
+    - out_delay_floor (Mapping[int, float]): surviving outbound arrival steps and delay floors.
+    - ret_base_by_arr (Mapping[int, int]): earliest return departure step per ``arr_1``.
+    - best_ret_by_dep (Mapping[int, Column]): Stage-1 optimal return column per ``d_2``.
+
+    Return
+    --------
+    - output (tuple): ``(valid_partners, arr_offset)`` where ``valid_partners[arr_1]`` holds
+      ``(d_2, ret_col)`` pairs and ``arr_offset[arr_1]`` is the admissible Stage-3 completion
+      offset at ``arr_1``.
+    """
+    offsets = view.offsets
+    max_ground_steps = fg.max_ground_steps
+    pad_cells = tuple(endpoint_claim_cells(fg.request.dest, cfg.effective_hover_radius_m, cfg))
+    pad_cells_set = frozenset(pad_cells)
+
+    min_arr_1 = min(out_delay_floor)
+    max_d2_all = max(best_ret_by_dep)
+    min_dw = endpoint_claim_steps(
+        fg.outbound_release_s(min_arr_1, 0), max(fg.outbound_release_s(min_arr_1, 0) + cfg.dt_s, max_d2_all * cfg.dt_s), cfg, timing_steps=0
+    )
+    pad_min_step = max(0, min_dw.start - 2)
+    pad_max_step = max(min_dw.stop + 2, ret_fg.max_step + abs(offsets[1]) + 4)
+    n_pad_steps = pad_max_step - pad_min_step + 1
+
+    bad_pad_pref = [0] * (n_pad_steps + 1)
+    if forbidden:
+        bad_steps_here = {
+            row.step
+            for row in forbidden
+            if row.kind == "cell"
+            and row.level == -1
+            and row.cell_coord in pad_cells_set
+            and pad_min_step <= row.step <= pad_max_step
+        }
+        running_bad = 0
+        for idx in range(n_pad_steps):
+            if (pad_min_step + idx) in bad_steps_here:
+                running_bad += 1
+            bad_pad_pref[idx + 1] = running_bad
+
+    pad_step_costs = [0.0] * n_pad_steps
+    for q, r in pad_cells:
+        for step, val in view._cell_steps.get(((q, r), -1), ()):
+            if val > 0.0 and pad_min_step <= step <= pad_max_step:
+                pad_step_costs[step - pad_min_step] += val
+    pad_cost_pref = [0.0] * (n_pad_steps + 1)
+    running_cost = 0.0
+    for idx, step_sum in enumerate(pad_step_costs):
+        running_cost += step_sum
+        pad_cost_pref[idx + 1] = running_cost
+
+    ret_pos_summary: dict[
+        int, tuple[tuple[int, ...], tuple[float, ...], tuple[tuple[int, float], ...]]
+    ] = {}
+    for d2, ret_col in best_ret_by_dep.items():
+        non_pad_by_step: dict[int, float] = {}
+        pad_rows_pos: list[tuple[int, float]] = []
+        for row in ret_col.claims:
+            cost = view.row_cost(row)
+            if cost <= 0.0:
+                continue
+            if row.kind == "cell" and row.level == -1 and row.cell_coord in pad_cells_set:
+                pad_rows_pos.append((row.step, cost))
+            else:
+                non_pad_by_step[row.step] = non_pad_by_step.get(row.step, 0.0) + cost
+        if non_pad_by_step:
+            sorted_steps = tuple(sorted(non_pad_by_step))
+            suffix = [0.0] * (len(sorted_steps) + 1)
+            acc = 0.0
+            for idx in range(len(sorted_steps) - 1, -1, -1):
+                acc += non_pad_by_step[sorted_steps[idx]]
+                suffix[idx] = acc
+            ret_pos_summary[d2] = (sorted_steps, tuple(suffix), tuple(pad_rows_pos))
+        else:
+            ret_pos_summary[d2] = ((), (0.0,), tuple(pad_rows_pos))
+
+    pads_disjoint = _outbound_pads_disjoint(fg, cfg)
+    valid_partners: dict[int, tuple[tuple[int, Column], ...]] = {}
+    arr_offset: dict[int, float] = {}
+    for arr_1 in out_delay_floor:
+        rb = ret_base_by_arr[arr_1]
+        max_d2 = min(rb + max_ground_steps, ret_fg.latest_departure_step)
+        max_out_pad_step = _max_outbound_step(fg, cfg, arr_1, offsets)
+        max_out_non_pad_step = _max_outbound_non_pad_step(
+            fg, cfg, arr_1, offsets, pads_disjoint=pads_disjoint
+        )
+        landed_s = fg.outbound_release_s(arr_1, 0)
+        partners_here: list[tuple[int, Column]] = []
+        min_partner_lb = math.inf
+        rb_ground_credit = model.ground_weight * (rb - ret_fg.base_step) * cfg.dt_s
+        for d2 in range(rb, max_d2 + 1):
+            dep2_t = d2 * cfg.dt_s
+            if dep2_t > landed_s + 1e-9:
+                dw_steps = endpoint_claim_steps(landed_s, dep2_t, cfg, timing_steps=0)
+                dw_a, dw_b = dw_steps.start, dw_steps.stop
+                ca = max(0, min(n_pad_steps, dw_a - pad_min_step))
+                cb = max(0, min(n_pad_steps, dw_b - pad_min_step))
+                if bad_pad_pref[cb] - bad_pad_pref[ca] > 0:
+                    break
+            else:
+                dw_a = dw_b = 0
+            ret_col = best_ret_by_dep.get(d2)
+            if ret_col is None:
+                continue
+            partners_here.append((d2, ret_col))
+            ret_delay_adj = max(0.0, ret_col.delay_s - rb_ground_credit)
+            sorted_steps, suffix, pad_rows_pos = ret_pos_summary[d2]
+            non_pad_extra = (
+                suffix[bisect.bisect_right(sorted_steps, max_out_non_pad_step)]
+                if sorted_steps
+                else 0.0
+            )
+            dwell_extra = 0.0
+            if dw_b > dw_a:
+                lo_s = max(dw_a, max_out_pad_step + 1)
+                if lo_s < dw_b:
+                    ia = max(0, min(n_pad_steps, lo_s - pad_min_step))
+                    ib = max(0, min(n_pad_steps, dw_b - pad_min_step))
+                    dwell_extra = max(0.0, pad_cost_pref[ib] - pad_cost_pref[ia])
+            ret_pad_extra = 0.0
+            for r_step, r_cost in pad_rows_pos:
+                if r_step > max_out_pad_step and not (dw_a <= r_step < dw_b):
+                    ret_pad_extra += r_cost
+            extra_pos = max(0.0, non_pad_extra + dwell_extra + ret_pad_extra - _SCORE_EPS)
+            partner_lb = ret_delay_adj + extra_pos
+            if partner_lb < min_partner_lb:
+                min_partner_lb = partner_lb
+        if partners_here:
+            valid_partners[arr_1] = tuple(partners_here)
+            arr_offset[arr_1] = min_partner_lb
+    return valid_partners, arr_offset
+
+
+def _price_round_trip(
+    fg: FlightGraph,
+    view: DualView,
+    pi_value: float,
+    cfg: SimConfig,
+    params: Any,
+    *,
+    forbidden: AbstractSet[RowKey] = _EMPTY_ROWS,
+    require_improving: bool = True,
+    heuristic_only: bool = False,
+    known_column: Column | None = None,
+    deadline: float | None = None,
+    additional_columns: list[Column] | None = None,
+    seed: bool = False,
+    model: CostModel | None = None,
+    _use_seed: bool = True,
+    _benefit_override: float | None = None,
+    _seed_incumbent: tuple[float, Column] | None = None,
+    _keep_roots: frozenset[tuple[int, int]] | None = None,
+    _columns_per_flight: int | None = None,
+    _boot_roots_override: int | None = None,
+) -> tuple[float, Column | None]:
+    """Price a round-trip itinerary by decomposing outbound and return legs at the customer pad.
+
+    Stage 0 bounds reachable outbound arrival steps ``arr_1`` and return departure steps ``d_2``.
+    Stage 1 prices the best return column per ``d_2`` reusing shared ``PricingPreparation``.
+    Stage 2 joins ``(arr_1, d_2)`` pairs via 1D pad prefix sums to build admissible completion
+    offsets ``arr_offset[arr_1]``. Stage 3 prices the outbound DAG against ``arr_offset`` and
+    composes certified round-trip columns lazily at surviving sinks.
+
+    Parameters
+    ------------
+    - fg (FlightGraph): parent round-trip graph (``fg.return_graph`` must not be ``None``).
+    - view (DualView): frozen capacity dual prices.
+    - pi_value (float): flight convexity dual ``pi_f``.
+    - cfg (SimConfig): simulation config matching ``fg``.
+    - params (Any): solver controls supplying ``M``, ``columns_per_flight``, and bootstrap knobs.
+    - forbidden (AbstractSet[RowKey]): saturated capacity rows every returned column must avoid.
+    - require_improving (bool): return ``None`` unless reduced cost exceeds ``_IMPROVING_RC_TOL``.
+    - heuristic_only (bool): stop after the fast 2-leg bootstrap without running exact Stages 1-3.
+    - known_column (Column | None): master's current column for this flight, used as a cutoff.
+    - deadline (float | None): monotonic wall-clock cutoff raising :class:`PricingTimeout`.
+    - additional_columns (list[Column] | None): optional output buffer for extra improving columns.
+    - seed (bool): restrict outbound search to ``fg.base_step``.
+    - model (CostModel | None): objective cost model; resolved from ``(cfg, params)`` when ``None``.
+
+    Return
+    --------
+    - output (tuple[float, Column | None]): ``(best_reduced_cost, best_improving_column)``.
+    """
+    ret_fg = fg.return_graph
+    assert ret_fg is not None
+    _check_deadline(deadline)
+    _LAST_SEARCH.pop("unproved_overlap", None)
+    if len(fg.levels) != 1:
+        raise NotImplementedError(
+            "colgen v1 pricing supports a single flight level; multi-level pricing is planned"
+        )
+    benefit = _benefit(params) if _benefit_override is None else float(_benefit_override)
+    if model is None:
+        model = cost_model(cfg, params)
+    col_limit = (
+        int(_columns_per_flight)
+        if _columns_per_flight is not None
+        else int(getattr(params, "columns_per_flight", 1))
+    )
+    boot_roots = (
+        int(_boot_roots_override)
+        if _boot_roots_override is not None
+        else (int(getattr(params, "bootstrap_roots", 0) or 0) if params is not None else 0)
+    )
+    boot_ranking = (
+        str(getattr(params, "bootstrap_ranking", "bound") or "bound")
+        if params is not None
+        else "bound"
+    )
+    boot_method = (
+        str(getattr(params, "bootstrap_method", "astar") or "astar")
+        if params is not None
+        else "astar"
+    )
+    boot_max_labels = (
+        int(getattr(params, "bootstrap_max_labels", 20000) or 20000)
+        if params is not None
+        else 20000
+    )
+    boot_rc_threshold = _boot_rc_gate_threshold(cfg, model)
+
+    incumbent: tuple[float, Column] | None = _seed_incumbent
+    seed_col: Column | None = None
+    seed_delay_certified = False
+    if _use_seed and not seed:
+        try:
+            seed_col = seed_column(fg, cfg, deadline=deadline, model=model)
+        except ValueError:
+            seed_col = None
+        if seed_col is not None:
+            with fg._search_cache.lock:
+                seed_delay_certified = fg._search_cache.seed_delay_certified
+            if seed_col.claims.isdisjoint(forbidden):
+                seed_dual_cost = view.claim_cost(seed_col.claims)
+                seed_rc = model.reduced_cost(
+                    benefit=benefit, cost=seed_col.delay_s, dual_cost=seed_dual_cost, pi_f=pi_value
+                )
+                if incumbent is None or seed_rc > incumbent[0] + _SCORE_EPS:
+                    incumbent = seed_rc, seed_col
+                if (
+                    seed_delay_certified
+                    and seed_dual_cost == 0.0
+                    and view.max_negative_credit == 0.0
+                    and not heuristic_only
+                ):
+                    _record_rt_early_exit(fg, seed_rc, seed_rc)
+                    if known_column is not None and seed_col == certify_column(
+                        known_column, fg, cfg, model
+                    ):
+                        return seed_rc, None
+                    if require_improving and seed_rc <= _IMPROVING_RC_TOL:
+                        return seed_rc, None
+                    return seed_rc, seed_col
+            incumbent = _shifted_seed_incumbent(
+                seed_col,
+                fg,
+                view,
+                pi_value,
+                cfg,
+                benefit,
+                forbidden,
+                incumbent,
+                deadline=deadline,
+                model=model,
+            )
+
+    if known_column is not None:
+        known_column = certify_column(known_column, fg, cfg, model)
+    if known_column is not None and known_column.claims.isdisjoint(forbidden):
+        known_rc = model.reduced_cost(
+            benefit=benefit,
+            cost=known_column.delay_s,
+            dual_cost=view.claim_cost(known_column.claims),
+            pi_f=pi_value,
+        )
+        if incumbent is None or known_rc > incumbent[0] + _SCORE_EPS:
+            incumbent = (known_rc, known_column)
+
+    origin_options = _origin_options(fg)
+    dest_cells_o = frozenset(_destination_options(fg))
+    min_hops_by_cell = {
+        cell: max(1, _distance_lower_bound(cell, dest_cells_o))
+        for _lane_idx, cell, _lane_steps in origin_options
+    }
+    out_env = dp_prepare.CompletionEnvelopes(
+        fg,
+        cfg,
+        view,
+        benefit=benefit,
+        pi_f=pi_value,
+        model=model,
+        forbidden_rows=forbidden,
+        deadline=deadline,
+        _persistent=True,
+    )
+    out_min_air_lb = min(
+        (
+            out_env.delay_lower_bound(fg.base_step, lane_idx, min_hops_by_cell[cell], 0)
+            for lane_idx, cell, _lane_steps in origin_options
+        ),
+        default=0.0,
+    )
+
+    ret_origin_opts = _origin_options(ret_fg)
+    ret_dest_cells = frozenset(_destination_options(ret_fg))
+    ret_env = dp_prepare.CompletionEnvelopes(
+        ret_fg,
+        cfg,
+        view,
+        benefit=benefit,
+        pi_f=pi_value,
+        model=model,
+        forbidden_rows=forbidden,
+        deadline=deadline,
+        _persistent=True,
+    )
+    ret_min_air_lb = min(
+        (
+            ret_env.delay_lower_bound(
+                ret_fg.base_step,
+                lane_idx,
+                max(1, _distance_lower_bound(cell, ret_dest_cells)),
+                0,
+            )
+            for lane_idx, cell, _lane_steps in ret_origin_opts
+        ),
+        default=0.0,
+    )
+    ret_seed_0: Column | None = None
+    ret_seed_delay_certified = False
+    ret_seed_air_detour_s = 0.0
+    ret_seed_terms = None
+    ret_seed_max_dep = ret_fg.latest_departure_step
+    if _use_seed:
+        ret_seeds = _shortest_seed_columns(ret_fg, cfg, deadline=deadline, model=model)
+        if ret_seeds:
+            ret_seed_0 = certify_column(ret_seeds[0], ret_fg, cfg, model)
+            with ret_fg._search_cache.lock:
+                ret_seed_delay_certified = ret_fg._search_cache.seed_delay_certified
+                ret_seed_air_detour_s = ret_fg._search_cache.certified_columns[id(ret_seed_0)][2]
+            ret_seed_terms = view.shift_terms(ret_seed_0.claims)
+            ret_seed_max_dep = ret_fg.leg_latest_departure(
+                ret_seed_0.level, ret_seed_0.origin_lane_idx, len(ret_seed_0.cell_path) - 1
+            )
+            if ret_seed_delay_certified and ret_seed_0.departure_step == ret_fg.base_step:
+                ret_min_air_lb = max(ret_min_air_lb, max(0.0, ret_seed_0.delay_s - _RECOMPUTE_EPS))
+
+    min_total_delay_lb = out_min_air_lb + ret_min_air_lb
+    if (
+        seed_col is not None
+        and seed_delay_certified
+        and seed_col.departure_step == fg.base_step
+    ):
+        min_total_delay_lb = max(
+            min_total_delay_lb, max(0.0, seed_col.delay_s - _RECOMPUTE_EPS)
+        )
+    optimistic_rc_ub = benefit - pi_value - min_total_delay_lb + view.max_negative_credit
+
+    if (
+        (_use_seed or _boot_roots_override is not None)
+        and not seed
+        and (boot_roots > 0 or heuristic_only)
+        and (
+            heuristic_only
+            or incumbent is None
+            or (optimistic_rc_ub - incumbent[0] > boot_rc_threshold)
+        )
+    ):
+        incumbent = _round_trip_bootstrap(
+            fg,
+            ret_fg,
+            view,
+            pi_value,
+            cfg,
+            benefit,
+            forbidden,
+            model,
+            incumbent=incumbent,
+            ret_min_air_lb=ret_min_air_lb,
+            eff_roots=max(1, boot_roots) if heuristic_only else boot_roots,
+            boot_ranking=boot_ranking,
+            boot_method=boot_method,
+            boot_max_labels=boot_max_labels,
+            deadline=deadline,
+        )
+
+    if heuristic_only:
+        reduced_cost, column = incumbent if incumbent is not None else (-math.inf, None)
+        _record_rt_early_exit(fg, reduced_cost, reduced_cost, heuristic_only=True)
+        if (
+            column is None
+            or column == known_column
+            or (require_improving and reduced_cost <= _IMPROVING_RC_TOL)
+        ):
+            return reduced_cost, None
+        return reduced_cost, column
+
+    entry_rc = float("-inf") if incumbent is None else float(incumbent[0])
+
+    def _finish_early() -> tuple[float, Column | None]:
+        if incumbent is not None:
+            rc, col = incumbent
+            _record_rt_early_exit(fg, entry_rc, rc)
+            if (col == known_column) or (require_improving and rc <= _IMPROVING_RC_TOL):
+                return rc, None
+            return rc, col
+        _record_rt_early_exit(fg, entry_rc, -math.inf)
+        return (-math.inf, None)
+
+    dep_range = (
+        (fg.base_step,)
+        if seed
+        else range(fg.base_step, fg.latest_departure_step + 1)
+    )
+    dep_list = [
+        d
+        for d in dep_range
+        if _endpoint_claims(fg, cfg, origin=True, step=d, timing_steps=0).isdisjoint(forbidden)
+    ]
+    if not dep_list:
+        return _finish_early()
+
+    cutoff_pre = None if incumbent is None else incumbent[0] - _RECOMPUTE_EPS
+    (
+        out_delay_floor,
+        ret_base_by_arr,
+        dep_offset,
+        max_out_step_by_d2,
+        max_out_cruise_by_d2,
+    ) = _round_trip_stage0_arrival_floors(
+        fg,
+        ret_fg,
+        view,
+        pi_value,
+        cfg,
+        benefit,
+        forbidden,
+        model,
+        dep_list=dep_list,
+        origin_options=origin_options,
+        min_hops_by_cell=min_hops_by_cell,
+        out_env=out_env,
+        ret_min_air_lb=ret_min_air_lb,
+        cutoff_pre=cutoff_pre,
+        keep_roots=_keep_roots,
+        deadline=deadline,
+    )
+    if not out_delay_floor or not dep_offset:
+        return _finish_early()
+
+    base_cutoff_rc = (
+        incumbent[0]
+        if incumbent is not None
+        else (0.0 if require_improving else None)
+    )
+    _compiled_started = time.perf_counter()
+    best_ret_by_dep, unproved_overlap = _round_trip_stage1_returns(
+        ret_fg,
+        view,
+        pi_value,
+        cfg,
+        benefit,
+        forbidden,
+        model,
+        dep_offset=dep_offset,
+        max_out_step_by_d2=max_out_step_by_d2,
+        max_out_cruise_by_d2=max_out_cruise_by_d2,
+        ret_origin_opts=ret_origin_opts,
+        ret_env=ret_env,
+        ret_min_air_lb=ret_min_air_lb,
+        ret_seed_0=ret_seed_0,
+        ret_seed_delay_certified=ret_seed_delay_certified,
+        ret_seed_air_detour_s=ret_seed_air_detour_s,
+        ret_seed_terms=ret_seed_terms,
+        ret_seed_max_dep=ret_seed_max_dep,
+        base_cutoff_rc=base_cutoff_rc,
+        boot_roots=boot_roots,
+        boot_ranking=boot_ranking,
+        boot_method=boot_method,
+        boot_max_labels=boot_max_labels,
+        boot_rc_threshold=boot_rc_threshold,
+        deadline=deadline,
+    )
+    if not best_ret_by_dep:
+        return _finish_early()
+
+    ret_detour_m_by_col: dict[Column, float] = {}
+    ret_tie_suffix_by_col: dict[Column, tuple[Any, ...]] = {}
+    ret_active_by_col: dict[Column, frozenset[RowKey]] = {}
+    for ret_col in best_ret_by_dep.values():
+        ret_label = _Label(
+            0.0, ret_col.departure_step, ret_col.origin_lane_idx, ret_col.cell_path, _EMPTY_ROWS
+        )
+        ret_eval = _eval_leg_metrics(ret_fg, cfg, ret_label, ret_col.dest_lane_idx)
+        if ret_eval is None:
+            raise RuntimeError(
+                f"flight {fg.request.flight_id}: certified return column failed metric evaluation"
+            )
+        ret_detour_m_by_col[ret_col] = ret_eval[1]
+        ret_active_by_col[ret_col] = view.active_claims(ret_col.claims)
+        ret_tie_suffix_by_col[ret_col] = (
+            len(ret_col.cell_path) - 1,
+            ret_col.departure_step,
+            -1 if ret_col.origin_lane_idx is None else ret_col.origin_lane_idx,
+            -1 if ret_col.dest_lane_idx is None else ret_col.dest_lane_idx,
+            ret_col.cell_path,
+        )
+
+    valid_partners, arr_offset = _round_trip_stage2_pad_join(
+        fg,
+        ret_fg,
+        view,
+        cfg,
+        forbidden,
+        model,
+        out_delay_floor=out_delay_floor,
+        ret_base_by_arr=ret_base_by_arr,
+        best_ret_by_dep=best_ret_by_dep,
+    )
+    if not valid_partners:
+        return _finish_early()
+
+    # --- Stage 3: outbound DP with lazy 2-leg certification ---
+    stage3_visit_cache: dict[tuple[Cell, int], frozenset[RowKey]] = {}
+    stage3_detour_cache: dict[
+        tuple[int | None, int | None, tuple[Cell, ...]], float | None
+    ] = {}
+    stage3_out_cache: dict[
+        tuple[int, int | None, int | None, tuple[Cell, ...]],
+        tuple[float, float, frozenset[RowKey], frozenset[RowKey]] | None,
+    ] = {}
+    stage3_dwell_cache: dict[tuple[int, int], tuple[frozenset[RowKey], frozenset[RowKey]]] = {}
+    recorded_rt_candidates: list[tuple[float, Column]] = []
+
+    def _get_dwell(arr_1: int, d2: int) -> tuple[frozenset[RowKey], frozenset[RowKey]]:
+        key_dw = (arr_1, d2)
+        cached_dw = stage3_dwell_cache.get(key_dw)
+        if cached_dw is None:
+            dw = _dwell_claims(fg, cfg, arr_1, d2, 0)
+            cached_dw = (dw, view.active_claims(dw))
+            stage3_dwell_cache[key_dw] = cached_dw
+        return cached_dw
+
+    def _certify_rt_column(rt_col: Column, air_detour_s: float) -> Column | None:
+        cert_key = _certificate_key(rt_col)
+        with fg._search_cache.lock:
+            has_cert = cert_key in fg._search_cache.certified_claims
+        if not has_cert:
+            intent = column_to_intent(rt_col, fg.request, cfg)
+            if intent.status is not IntentStatus.ACCEPTED:
+                return None
+        record_claim_certificate(rt_col, fg, cfg, rt_col.claims)
+        return _remember_certified_column(rt_col, fg, model, air_detour_s)
+
+    def _outbound_detour_m(
+        orig_lane_1: int | None,
+        dest_lane_1: int | None,
+        out_path: tuple[Cell, ...],
+    ) -> float | None:
+        m_key = (orig_lane_1, dest_lane_1, out_path)
+        cached_m = stage3_detour_cache.get(m_key)
+        if cached_m is not None or m_key in stage3_detour_cache:
+            return cached_m
+        probe_label = _Label(0.0, fg.base_step, orig_lane_1, out_path, _EMPTY_ROWS)
+        out_eval = _eval_leg_metrics(fg, cfg, probe_label, dest_lane_1)
+        det_m = None if out_eval is None else out_eval[1]
+        stage3_detour_cache[m_key] = det_m
+        return det_m
+
+    def _eval_outbound(
+        dep_1: int,
+        orig_lane_1: int | None,
+        dest_lane_1: int | None,
+        arr_1: int,
+        out_path: tuple[Cell, ...],
+        detour_m: float,
+    ) -> tuple[float, float, frozenset[RowKey], frozenset[RowKey]] | None:
+        key = (dep_1, orig_lane_1, dest_lane_1, out_path)
+        cached = stage3_out_cache.get(key)
+        if cached is not None or key in stage3_out_cache:
+            return cached
+        label = _Label(0.0, dep_1, orig_lane_1, out_path, _EMPTY_ROWS)
+        destination_claims = _endpoint_claims(
+            fg, cfg, origin=False, step=arr_1, timing_steps=label.hops
+        )
+        if not destination_claims.isdisjoint(forbidden):
+            stage3_out_cache[key] = None
+            return None
+        out_claims = _path_claims(fg, cfg, label, dest_lane_1, visit_cache=stage3_visit_cache)
+        lane_steps = 0 if orig_lane_1 is None else fg.origin_lanes[orig_lane_1].steps
+        start_step = dep_1 + fg.takeoff_steps[0] + lane_steps
+        retained = {(cell, start_step + offset) for offset, cell in enumerate(out_path)}
+        for k_v in tuple(stage3_visit_cache):
+            if k_v not in retained:
+                del stage3_visit_cache[k_v]
+        if not out_claims.isdisjoint(forbidden):
+            stage3_out_cache[key] = None
+            return None
+        g1_s = max(0.0, dep_1 * cfg.dt_s - fg.request.t_departure)
+        res = (g1_s, detour_m, out_claims, view.active_claims(out_claims))
+        stage3_out_cache[key] = res
+        return res
+
+    def _compose_sink(
+        cur_incumbent: tuple[float, Column] | None,
+        dep_1: int,
+        orig_lane_1: int | None,
+        dest_lane_1: int | None,
+        arr_1: int,
+        out_path: tuple[Cell, ...],
+        *,
+        record_sink: bool = False,
+    ) -> tuple[float, Column] | None:
+        _check_deadline(deadline)
+        partners = valid_partners.get(arr_1)
+        if not partners:
+            return None
+        dest_pos_lb = out_env._destination_cost(arr_1, len(out_path) - 1)
+        if not math.isfinite(dest_pos_lb):
+            return None
+        detour_m = _outbound_detour_m(orig_lane_1, dest_lane_1, out_path)
+        if detour_m is None:
+            return None
+        if cur_incumbent is not None:
+            g1_fast = max(0.0, dep_1 * cfg.dt_s - fg.request.t_departure)
+            out_delay_fast = model.evaluate(
+                ground_s=g1_fast, air_hold_s=0.0, air_detour_s=detour_m / cfg.nominal_speed_mps
+            )
+            fast_ub = model.reduced_cost(
+                benefit=benefit,
+                cost=out_delay_fast + arr_offset[arr_1],
+                dual_cost=dest_pos_lb - view.max_negative_credit,
+                pi_f=pi_value,
+            )
+            if fast_ub < cur_incumbent[0] - _RECOMPUTE_EPS:
+                return None
+        out_parsed = _eval_outbound(
+            dep_1, orig_lane_1, dest_lane_1, arr_1, out_path, detour_m
+        )
+        if out_parsed is None:
+            return None
+        g1_s, out_detour_m, out_claims, out_active = out_parsed
+        if cur_incumbent is not None:
+            out_delay_s = model.evaluate(
+                ground_s=g1_s, air_hold_s=0.0, air_detour_s=out_detour_m / cfg.nominal_speed_mps
+            )
+            out_dual_cost = view.claim_cost(out_active)
+            opt_rc = model.reduced_cost(
+                benefit=benefit,
+                cost=out_delay_s + arr_offset[arr_1],
+                dual_cost=out_dual_cost - view.max_negative_credit,
+                pi_f=pi_value,
+            )
+            if opt_rc < cur_incumbent[0] - _RECOMPUTE_EPS:
+                return None
+
+        rb = ret_base_by_arr[arr_1]
+        out_tie_prefix = (
+            len(out_path) - 1,
+            dep_1,
+            -1 if orig_lane_1 is None else orig_lane_1,
+            -1 if dest_lane_1 is None else dest_lane_1,
+            out_path,
+        )
+        best_rc = -math.inf
+        best_spec: tuple[int, Column, float, float, frozenset[RowKey]] | None = None
+        best_here_key: tuple[Any, ...] | None = None
+        want_extras = record_sink and additional_columns is not None and col_limit > 1
+        inc_floor = (
+            -math.inf
+            if cur_incumbent is None or want_extras
+            else cur_incumbent[0] - _RECOMPUTE_EPS
+        )
+        for d2, ret_col in partners:
+            dwell, dwell_active = _get_dwell(arr_1, d2)
+            if forbidden and not dwell.isdisjoint(forbidden):
+                continue
+            g2_s = (d2 - rb) * cfg.dt_s
+            ret_detour_m = ret_detour_m_by_col[ret_col]
+            air_detour_s = (out_detour_m + ret_detour_m) / cfg.nominal_speed_mps
+            total_delay_s = model.evaluate(
+                ground_s=g1_s + g2_s, air_hold_s=0.0, air_detour_s=air_detour_s
+            )
+            rc_ceiling = model.reduced_cost(
+                benefit=benefit,
+                cost=total_delay_s,
+                dual_cost=-view.max_negative_credit,
+                pi_f=pi_value,
+            )
+            if rc_ceiling < max(best_rc, inc_floor) - _RECOMPUTE_EPS:
+                continue
+            dual_cost = view.claim_cost(
+                out_active | dwell_active | ret_active_by_col[ret_col]
+            )
+            rc = model.reduced_cost(
+                benefit=benefit, cost=total_delay_s, dual_cost=dual_cost, pi_f=pi_value
+            )
+            key = (*out_tie_prefix, *ret_tie_suffix_by_col[ret_col])
+            if want_extras and rc > _IMPROVING_RC_TOL:
+                extra_col = Column(
+                    flight_id=fg.request.flight_id,
+                    departure_step=dep_1,
+                    level=0,
+                    origin_lane_idx=orig_lane_1,
+                    dest_lane_idx=dest_lane_1,
+                    cell_path=out_path,
+                    delay_s=total_delay_s,
+                    claims=out_claims | dwell | ret_col.claims,
+                    return_departure_step=d2,
+                    return_origin_lane_idx=ret_col.origin_lane_idx,
+                    return_dest_lane_idx=ret_col.dest_lane_idx,
+                    return_cell_path=ret_col.cell_path,
+                )
+                recorded_rt_candidates.append((rc, extra_col))
+            if (
+                best_spec is None
+                or rc > best_rc + _SCORE_EPS
+                or (abs(rc - best_rc) <= _SCORE_EPS and key < best_here_key)
+            ):
+                best_rc = rc
+                best_spec = (d2, ret_col, total_delay_s, air_detour_s, dwell)
+                best_here_key = key
+        if best_spec is None:
+            return None
+        d2_w, ret_col_w, delay_w, air_det_w, dwell_w = best_spec
+        if record_sink and not want_extras:
+            if cur_incumbent is not None and best_rc < cur_incumbent[0] - _RECOMPUTE_EPS:
+                return None
+            claims_w = out_claims | dwell_w | ret_col_w.claims
+            win_col = Column(
+                flight_id=fg.request.flight_id,
+                departure_step=dep_1,
+                level=0,
+                origin_lane_idx=orig_lane_1,
+                dest_lane_idx=dest_lane_1,
+                cell_path=out_path,
+                delay_s=delay_w,
+                claims=claims_w,
+                return_departure_step=d2_w,
+                return_origin_lane_idx=ret_col_w.origin_lane_idx,
+                return_dest_lane_idx=ret_col_w.dest_lane_idx,
+                return_cell_path=ret_col_w.cell_path,
+            )
+            cert_win = _certify_rt_column(win_col, air_det_w)
+            if cert_win is not None:
+                recorded_rt_candidates.append((best_rc, cert_win))
+            return None if cert_win is None else (best_rc, cert_win)
+        if cur_incumbent is None or best_rc > cur_incumbent[0] + _SCORE_EPS:
+            claims_w = out_claims | dwell_w | ret_col_w.claims
+            col_w = Column(
+                flight_id=fg.request.flight_id,
+                departure_step=dep_1,
+                level=0,
+                origin_lane_idx=orig_lane_1,
+                dest_lane_idx=dest_lane_1,
+                cell_path=out_path,
+                delay_s=delay_w,
+                claims=claims_w,
+                return_departure_step=d2_w,
+                return_origin_lane_idx=ret_col_w.origin_lane_idx,
+                return_dest_lane_idx=ret_col_w.dest_lane_idx,
+                return_cell_path=ret_col_w.cell_path,
+            )
+            cert_col_w = _certify_rt_column(col_w, air_det_w)
+            if cert_col_w is not None:
+                return best_rc, cert_col_w
+        return None
+
+    stage3_roots = (
+        frozenset(
+            (fg.base_step, -1 if lane_idx is None else int(lane_idx))
+            for lane_idx, _cell, _steps in origin_options
+        )
+        if seed and _keep_roots is None
+        else _keep_roots
+    )
+
+    if _use_seed and not seed:
+        out_seed_col, _out_ok, _out_det = _cached_outbound_single_leg_seed(
+            fg, cfg, deadline, model
+        )
+        if out_seed_col is not None:
+            out_lane_id = (
+                -1 if out_seed_col.origin_lane_idx is None else int(out_seed_col.origin_lane_idx)
+            )
+            max_out_dep = fg.leg_latest_departure(
+                0, out_seed_col.origin_lane_idx, len(out_seed_col.cell_path) - 1
+            )
+            for dep_1 in dep_list:
+                if dep_1 > max_out_dep:
+                    break
+                if stage3_roots is not None and (dep_1, out_lane_id) not in stage3_roots:
+                    continue
+                if incumbent is not None:
+                    ground_s_1 = (dep_1 - fg.base_step) * cfg.dt_s
+                    if (
+                        benefit
+                        - model.ground_weight * ground_s_1
+                        - pi_value
+                        + view.max_negative_credit
+                        < incumbent[0] - _RECOMPUTE_EPS
+                    ):
+                        break
+                arr_1 = fg.outbound_arrival_step(
+                    dep_1, out_seed_col.origin_lane_idx, len(out_seed_col.cell_path) - 1
+                )
+                if arr_1 not in valid_partners:
+                    continue
+                cand = _compose_sink(
+                    incumbent,
+                    dep_1,
+                    out_seed_col.origin_lane_idx,
+                    out_seed_col.dest_lane_idx,
+                    arr_1,
+                    out_seed_col.cell_path,
+                )
+                if cand is not None:
+                    incumbent = cand
+                    entry_rc = float(incumbent[0])
+
+    kernel = _dp_kernel()
+    if (
+        (_use_seed or _boot_roots_override is not None)
+        and not seed
+        and boot_roots > 0
+        and stage3_roots is None
+        and len(fg.levels) == 1
+        and (incumbent is None or (optimistic_rc_ub - incumbent[0] > boot_rc_threshold))
+    ):
+        top_b3, rows_b3 = dp_prepare.prepared_for(fg, cfg)
+        if top_b3.ok and rows_b3.ok:
+            env_b3 = dp_prepare.CompletionEnvelopes(
+                fg,
+                cfg,
+                view,
+                benefit=benefit,
+                pi_f=pi_value,
+                model=model,
+                forbidden_rows=forbidden,
+                incumbent=incumbent,
+                deadline=deadline,
+                _persistent=True,
+                arrival_cost_offset=arr_offset,
+            )
+            var_b3 = dp_prepare.prepare_variants(
+                fg,
+                cfg,
+                view,
+                top_b3,
+                rows_b3,
+                benefit=benefit,
+                pi_f=pi_value,
+                cost_cutoff=None if incumbent is None else incumbent[0],
+                model=model,
+                forbidden_rows=forbidden,
+                envelopes=env_b3,
+            )
+            if var_b3.departure_step.size > 1:
+                key_b3 = (
+                    _root_bounds(top_b3, var_b3, env_b3, benefit, pi_value, view)
+                    if boot_ranking == "bound"
+                    else var_b3.score
+                )
+                ord_b3 = np.argsort(-key_b3, kind="stable")[:boot_roots]
+                keep_b3 = frozenset(
+                    (int(var_b3.departure_step[i]), int(var_b3.lane_idx[i]))
+                    for i in ord_b3
+                )
+                b3_compiled_done = False
+                if kernel is not None:
+                    duals_b3 = dp_prepare.prepare_duals(view, fg, top_b3, rows_b3)
+                    env_k3 = dp_prepare.CompletionEnvelopes(
+                        fg,
+                        cfg,
+                        view,
+                        benefit=benefit,
+                        pi_f=pi_value,
+                        model=model,
+                        forbidden_rows=forbidden,
+                        incumbent=incumbent,
+                        deadline=deadline,
+                        _persistent=True,
+                        arrival_cost_offset=arr_offset,
+                    )
+                    var_k3 = dp_prepare.prepare_variants(
+                        fg,
+                        cfg,
+                        view,
+                        top_b3,
+                        rows_b3,
+                        benefit=benefit,
+                        pi_f=pi_value,
+                        cost_cutoff=None if incumbent is None else incumbent[0],
+                        model=model,
+                        forbidden_rows=forbidden,
+                        envelopes=env_k3,
+                        keep_roots=keep_b3,
+                    )
+                    pack_b3 = dp_prepare.prepare_forbidden(forbidden, fg, rows_b3, top_b3)
+                    if var_k3.ok and pack_b3.n_unmapped == 0:
+                        cancel_b3 = np.zeros(1, dtype=np.uint8)
+                        watchdog_b3 = None
+                        if deadline is not None:
+                            _check_deadline(deadline)
+                            watchdog_b3 = threading.Timer(
+                                max(0.0, deadline - time.monotonic()),
+                                _cancel_search,
+                                args=(cancel_b3,),
+                            )
+                            watchdog_b3.daemon = True
+                            watchdog_b3.start()
+                        try:
+                            res_b3 = kernel.price_dag(
+                                top_b3,
+                                rows_b3,
+                                duals_b3,
+                                var_k3,
+                                pack_b3,
+                                air_weight=model.air_weight,
+                                dt_s=cfg.dt_s,
+                                benefit=benefit,
+                                pi_f=pi_value,
+                                envelopes=env_k3,
+                                certify=_compose_sink,
+                                cancel=cancel_b3,
+                            )
+                        finally:
+                            if watchdog_b3 is not None:
+                                watchdog_b3.cancel()
+                        if res_b3.status == kernel.STATUS_CANCELLED:
+                            _check_deadline(deadline)
+                        elif res_b3.status == kernel.STATUS_OK:
+                            if res_b3.incumbent is not None:
+                                incumbent = res_b3.incumbent
+                            b3_compiled_done = True
+                if not b3_compiled_done:
+                    _rc_b3, _col_b3 = _best_column(
+                        fg,
+                        view,
+                        pi_value,
+                        cfg,
+                        benefit,
+                        forbidden,
+                        seed=False,
+                        incumbent=incumbent,
+                        deadline=deadline,
+                        model=model,
+                        keep_roots=keep_b3,
+                        _arrival_cost_offset=arr_offset,
+                        _rt_sink_hook=_compose_sink,
+                    )
+                    if _col_b3 is not None and (
+                        incumbent is None or _rc_b3 > incumbent[0] + _SCORE_EPS
+                    ):
+                        incumbent = (_rc_b3, _col_b3)
+
+    best_final: tuple[float, Column] | None = incumbent
+    stage3_compiled_ok = False
+    outcome_status = "fallback"
+    entry_rc = float("-inf") if incumbent is None else float(incumbent[0])
+    if kernel is not None and len(fg.levels) == 1:
+        topology_o, rows_o = dp_prepare.prepared_for(fg, cfg)
+        if topology_o.ok and rows_o.ok:
+            duals_o = dp_prepare.prepare_duals(view, fg, topology_o, rows_o)
+            envelopes_o = dp_prepare.CompletionEnvelopes(
+                fg,
+                cfg,
+                view,
+                benefit=benefit,
+                pi_f=pi_value,
+                model=model,
+                forbidden_rows=forbidden,
+                incumbent=incumbent,
+                deadline=deadline,
+                _persistent=True,
+                arrival_cost_offset=arr_offset,
+            )
+            variants_o = dp_prepare.prepare_variants(
+                fg,
+                cfg,
+                view,
+                topology_o,
+                rows_o,
+                benefit=benefit,
+                pi_f=pi_value,
+                cost_cutoff=None if incumbent is None else incumbent[0],
+                model=model,
+                forbidden_rows=forbidden,
+                envelopes=envelopes_o,
+                keep_roots=stage3_roots,
+            )
+            pack_o = dp_prepare.prepare_forbidden(forbidden, fg, rows_o, topology_o)
+            if variants_o.ok and pack_o.n_unmapped == 0:
+                sizes_o: dict[str, int] = {}
+                with fg._search_cache.lock:
+                    budget_o = fg._search_cache.dag_budget
+                if budget_o is not None:
+                    sizes_o = dict(
+                        label_capacity=budget_o[0],
+                        log2cap=budget_o[1],
+                        candidate_capacity=budget_o[2],
+                    )
+                cancel_o = np.zeros(1, dtype=np.uint8)
+                watchdog_o = None
+                if deadline is not None:
+                    _check_deadline(deadline)
+                    watchdog_o = threading.Timer(
+                        max(0.0, deadline - time.monotonic()), _cancel_search, args=(cancel_o,)
+                    )
+                    watchdog_o.daemon = True
+                    watchdog_o.start()
+                try:
+                    res_o = kernel.price_dag(
+                        topology_o,
+                        rows_o,
+                        duals_o,
+                        variants_o,
+                        pack_o,
+                        air_weight=model.air_weight,
+                        dt_s=cfg.dt_s,
+                        benefit=benefit,
+                        pi_f=pi_value,
+                        envelopes=envelopes_o,
+                        certify=_compose_sink,
+                        cancel=cancel_o,
+                        **sizes_o,
+                    )
+                finally:
+                    if watchdog_o is not None:
+                        watchdog_o.cancel()
+                _warn_budget_growth(kernel, fg, res_o)
+                if res_o.status == kernel.STATUS_CANCELLED:
+                    _check_deadline(deadline)
+                    outcome_status = Declined.DEADLINE.value
+                elif res_o.status != kernel.STATUS_OK:
+                    outcome_status = _status_reason(kernel, res_o.status).value
+                else:
+                    with fg._search_cache.lock:
+                        fg._search_cache.dag_budget = res_o.budget
+                    best_final = res_o.incumbent
+                    cells_o = list(zip(topology_o.cell_q.tolist(), topology_o.cell_r.tolist()))
+                    decoded_paths: dict[int, tuple[Cell, ...]] = {}
+                    want_extra_cols = additional_columns is not None and col_limit > 1
+                    replay_cutoff = (
+                        None
+                        if want_extra_cols or best_final is None
+                        else (best_final[0] - _RECOMPUTE_EPS, best_final[1])
+                    )
+                    for dep_1, orig_lane_1, dest_lane_1, arr_1, label_idx in res_o.candidates:
+                        if arr_1 not in valid_partners:
+                            continue
+                        out_path = decoded_paths.get(label_idx)
+                        if out_path is None:
+                            out_path = tuple(cells_o[idx] for idx in res_o.paths[label_idx])
+                            decoded_paths[label_idx] = out_path
+                        replayed = _compose_sink(
+                            replay_cutoff,
+                            dep_1,
+                            None if orig_lane_1 < 0 else orig_lane_1,
+                            None if dest_lane_1 < 0 else dest_lane_1,
+                            arr_1,
+                            out_path,
+                            record_sink=True,
+                        )
+                        if (
+                            not want_extra_cols
+                            and replayed is not None
+                            and (
+                                best_final is None
+                                or replayed[0] > best_final[0] + _SCORE_EPS
+                                or (
+                                    abs(replayed[0] - best_final[0]) <= _SCORE_EPS
+                                    and _column_sort_key(replayed[1]) < _column_sort_key(best_final[1])
+                                )
+                            )
+                        ):
+                            best_final = replayed
+                            replay_cutoff = (best_final[0] - _RECOMPUTE_EPS, best_final[1])
+                    stage3_compiled_ok = True
+
+    compiled_s = time.perf_counter() - _compiled_started
+    fallback_s = 0.0
+    if not stage3_compiled_ok:
+        _KERNEL_STATS["fell_back"] += 1
+        _KERNEL_STATS[f"declined_{outcome_status}"] += 1
+        _fb_started = time.perf_counter()
+        try:
+            _rc_fb, _col_fb = _best_column(
+                fg,
+                view,
+                pi_value,
+                cfg,
+                benefit,
+                forbidden,
+                seed=seed,
+                incumbent=incumbent,
+                deadline=deadline,
+                model=model,
+                keep_roots=stage3_roots,
+                additional_columns=additional_columns,
+                column_limit=col_limit,
+                _arrival_cost_offset=arr_offset,
+                _rt_sink_hook=_compose_sink,
+            )
+            if _col_fb is not None and (
+                best_final is None or _rc_fb > best_final[0] + _SCORE_EPS
+            ):
+                best_final = (_rc_fb, _col_fb)
+        finally:
+            fallback_s = time.perf_counter() - _fb_started
+
+    if recorded_rt_candidates:
+        recorded_rt_candidates.sort(key=lambda item: (-item[0], _column_sort_key(item[1])))
+        for rc, col in recorded_rt_candidates:
+            if best_final is None:
+                best_final = (rc, col)
+                continue
+            b_rc, b_col = best_final
+            if rc > b_rc + _SCORE_EPS or (
+                abs(rc - b_rc) <= _SCORE_EPS and _column_sort_key(col) < _column_sort_key(b_col)
+            ):
+                best_final = (rc, col)
+            elif rc < b_rc - _RECOMPUTE_EPS:
+                break
+        if additional_columns is not None and col_limit > 1:
+            seen = set() if best_final is None else {_column_sort_key(best_final[1])}
+            for rc, col in recorded_rt_candidates:
+                if rc <= _IMPROVING_RC_TOL:
+                    break
+                key = _column_sort_key(col)
+                if key in seen:
+                    continue
+                seen.add(key)
+                ret_col_p = best_ret_by_dep[col.return_departure_step]
+                arr_1 = fg.outbound_arrival_step(
+                    col.departure_step, col.origin_lane_idx, len(col.cell_path) - 1
+                )
+                det_extra = _outbound_detour_m(
+                    col.origin_lane_idx, col.dest_lane_idx, col.cell_path
+                )
+                if det_extra is None:
+                    continue
+                out_p = _eval_outbound(
+                    col.departure_step,
+                    col.origin_lane_idx,
+                    col.dest_lane_idx,
+                    arr_1,
+                    col.cell_path,
+                    det_extra,
+                )
+                if out_p is None:
+                    continue
+                air_det_s = (out_p[1] + ret_detour_m_by_col[ret_col_p]) / cfg.nominal_speed_mps
+                cert_extra = _certify_rt_column(col, air_det_s)
+                if cert_extra is None:
+                    continue
+                additional_columns.append(cert_extra)
+                if len(additional_columns) >= col_limit - 1:
+                    break
+
+    if best_final is not None:
+        rc_b, col_b = best_final
+        if not is_certified_column(col_b, fg, model):
+            col_b = certify_column(col_b, fg, cfg, model)
+        else:
+            record_claim_certificate(col_b, fg, cfg, col_b.claims)
+        best_final = (rc_b, col_b)
+
+    reduced_cost, column = best_final if best_final is not None else (-math.inf, None)
+    _KERNEL_STATS["priced"] += 1
+    _LAST_SEARCH.update(
+        flight_id=int(fg.request.flight_id),
+        entry_rc=entry_rc,
+        final_rc=float(reduced_cost),
+        compiled_s=compiled_s,
+        fallback_s=fallback_s,
+        declined=not stage3_compiled_ok,
+        declined_reason=None if stage3_compiled_ok else outcome_status,
+        unproved_overlap=unproved_overlap,
+    )
+    if additional_columns is not None:
+        additional_columns[:] = [
+            c for c in additional_columns if c != column and c != known_column
+        ]
+    if column is None or (require_improving and reduced_cost <= _IMPROVING_RC_TOL):
+        return reduced_cost, None
+    if known_column is not None and column == known_column:
+        return reduced_cost, None
+    return reduced_cost, column
+
+
 def price_flight(
     fg: FlightGraph,
     duals: Mapping[RowKey | tuple[Any, ...], float] | DualView,
@@ -4343,6 +7057,21 @@ def price_flight(
         raise ValueError(f"flight-row dual must be finite, got {pi_f!r}")
     view = duals if isinstance(duals, DualView) else DualView(duals, cfg)
     forbidden = forbidden_rows
+    if fg.return_graph is not None:
+        return _price_round_trip(
+            fg,
+            view,
+            pi_value,
+            cfg,
+            params,
+            forbidden=forbidden,
+            require_improving=require_improving,
+            heuristic_only=heuristic_only,
+            known_column=known_column,
+            deadline=deadline,
+            additional_columns=additional_columns,
+        )
+    _LAST_SEARCH.pop("unproved_overlap", None)
     benefit = _benefit(params)
     # Resolved once per call and threaded down; every objective expression below
     # derives from it.  See colgen.objective.
@@ -4567,20 +7296,23 @@ def seed_column(
     fg: FlightGraph,
     cfg: SimConfig,
     *,
+    forbidden_rows: AbstractSet[RowKey] = _EMPTY_ROWS,
     deadline: float | None = None,
     model: CostModel = DELAY_MODEL,
 ) -> Column:
     """Return a deterministic, dual-free shortest-delay feasible seed.
 
-    Only the nominal departure is considered.  With zero row prices the DAG minimizes ground
-    hold, lateral hops, and endpoint fold/snap legs; shortest paths never exercise the
-    short-revisit restriction, so this is the plan's unconstrained shortest-path seed while
-    retaining the canonical wall and detour gates.
+    Only the nominal departure is considered when unblocked; when ``forbidden_rows`` blocks the
+    shortest nominal path or origin, the search widens to a wall-free detour or later departure.
+    With zero row prices the DAG minimizes ground hold, lateral hops, and endpoint fold/snap legs;
+    shortest paths never exercise the short-revisit restriction, so this is the plan's
+    unconstrained shortest-path seed while retaining the canonical wall and detour gates.
 
     Parameters
     ------------
     - fg (FlightGraph): the flight's space-time graph; must have been built with ``cfg``.
     - cfg (SimConfig): the config used to build ``fg``; a mismatch raises ``ValueError``.
+    - forbidden_rows (AbstractSet[RowKey]): rows the seed may not claim; empty by default.
     - deadline (float | None): monotonic wall-clock cutoff; reaching it raises
       :class:`PricingTimeout`.
     - model (CostModel): objective the seed's delay is scored under (the cache is keyed on it).
@@ -4598,58 +7330,90 @@ def seed_column(
         if not math.isfinite(deadline):
             raise ValueError("seed deadline must be finite")
     _check_deadline(deadline)
+    forbidden_key = frozenset(forbidden_rows)
     with fg._search_cache.lock:
-        # Keyed on the model for the same reason as `_shortest_seed_columns`: a seed's
-        # cost is the objective's verdict, so a cache hit under a different weighting
-        # would answer the wrong question without saying so.
-        if (
-            fg._search_cache.seed_search_complete
-            and fg._search_cache.seed_model == model
-        ):
-            cached = fg._search_cache.seed_columns or ()
-            if cached:
-                return cached[0]
-            raise ValueError(f"flight {fg.request.flight_id} has no feasible seed column")
+        if not forbidden_key:
+            if (
+                fg._search_cache.seed_search_complete
+                and fg._search_cache.seed_model == model
+            ):
+                cached = fg._search_cache.seed_columns or ()
+                if cached:
+                    return cached[0]
+                raise ValueError(f"flight {fg.request.flight_id} has no feasible seed column")
+        else:
+            hit = fg._search_cache.seed_by_forbidden.get((model, forbidden_key))
+            if hit is not None:
+                fg._search_cache.seed_by_forbidden.move_to_end((model, forbidden_key))
+                if hit[0]:
+                    return hit[0][0]
+                raise ValueError(f"flight {fg.request.flight_id} has no feasible seed column")
 
-    direct = _shortest_seed(fg, cfg, deadline=deadline, model=model)
+    direct = _shortest_seed(
+        fg, cfg, forbidden_rows=forbidden_key, deadline=deadline, model=model
+    )
     if direct is not None:
-        with fg._search_cache.lock:
-            fg._search_cache.seed_search_complete = True
+        if not forbidden_key:
+            with fg._search_cache.lock:
+                fg._search_cache.seed_search_complete = True
         return direct
 
-    # Rare path-position-dependent terminal-wall tagging can invalidate the
-    # one deterministic BFS geodesic while leaving another corridor walk
-    # usable.  Fall back to the bounded zero-dual DAG before declaring the
-    # graph unseedable.
     view = DualView({}, cfg)
-    _score, column = _best_column(
-        fg,
-        view,
-        0.0,
-        cfg,
-        benefit=0.0,
-        forbidden_rows=_EMPTY_ROWS,
-        seed=True,
-        incumbent=None,
-        deadline=deadline,
-        model=model,
-    )
+    column: Column | None = None
+    if fg.return_graph is None:
+        _score, column = _best_column(
+            fg,
+            view,
+            0.0,
+            cfg,
+            benefit=0.0,
+            forbidden_rows=forbidden_key,
+            seed=True,
+            incumbent=None,
+            deadline=deadline,
+            model=model,
+        )
+    elif not forbidden_key:
+        _score, column = _price_round_trip(
+            fg,
+            view,
+            0.0,
+            cfg,
+            None,
+            forbidden=forbidden_key,
+            require_improving=False,
+            deadline=deadline,
+            seed=True,
+            model=model,
+            _use_seed=False,
+            _benefit_override=0.0,
+        )
+    if column is None and forbidden_key:
+        # Guard `_use_seed=False` so a nominal-blocked flight searches later departures without
+        # calling back into `seed_column`.
+        column = find_feasible_column(
+            fg, cfg, forbidden_rows=forbidden_key, deadline=deadline, model=model, _use_seed=False
+        )
     if column is None:
         with fg._search_cache.lock:
-            fg._search_cache.seed_columns = ()
-            fg._search_cache.seed_model = model
-            fg._search_cache.seed_delay_certified = False
-            fg._search_cache.seed_search_complete = True
+            _store_cached_seed(
+                fg._search_cache,
+                model,
+                forbidden_key,
+                (),
+                False,
+                search_complete=True,
+            )
         raise ValueError(f"flight {fg.request.flight_id} has no feasible seed column")
     with fg._search_cache.lock:
-        fg._search_cache.seed_columns = (column,)
-        fg._search_cache.seed_model = model
-        # The fallback is a bounded feasibility search.  It is a valid seed,
-        # but path-dependent wall tagging may mean it is not a globally
-        # minimum-delay column, so exact pricing must not take the zero-dual
-        # locality shortcut from it.
-        fg._search_cache.seed_delay_certified = False
-        fg._search_cache.seed_search_complete = True
+        _store_cached_seed(
+            fg._search_cache,
+            model,
+            forbidden_key,
+            (column,),
+            False,
+            search_complete=True,
+        )
     return column
 
 

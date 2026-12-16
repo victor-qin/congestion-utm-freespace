@@ -273,15 +273,6 @@ def run_batch(
     - output (tuple[list[OperationalIntent], dict]): the filed intents (one per event, in
       order) and the solver ``stats`` dict, which alone records whether the solve converged.
     """
-    # Colgen prices one origin→dest path per flight, so an itinerary would be solved as its outbound
-    # leg alone and the return would vanish — indistinguishable in the output from a one-way delivery.
-    bad = [ev.request.flight_id for ev in scenario.events if ev.request.return_to_origin]
-    if bad:
-        raise NotImplementedError(
-            f"colgen cannot plan round-trip itineraries ({len(bad)} of {len(scenario.events)} "
-            f"requests, e.g. flight {bad[0]}): it prices one path per flight, so the return leg "
-            "would be dropped without a trace. Use a per-flight planner, or return_flights=False.")
-
     if cfg.n_levels != 1:
         # Also guarded inside `build_flight_graph`, but that fires per flight from four frames
         # down. Selecting a planner is a whole-run decision, so refuse it here where the message
@@ -313,8 +304,20 @@ def run_batch(
             "without permanent walls, transient foreign terminal geometry is not represented "
             "by the batch capacity rows"
         )
+    for request in requests:
+        dest_term = as_terminal(request.dest_terminal)
+        if request.return_to_origin and dest_term is not None:
+            raise NotImplementedError(
+                f"flight {request.flight_id}: colgen round-trip itineraries require a non-terminal "
+                "customer destination (dest_terminal is None); an untagged ground dwell inside "
+                f"terminal {dest_term.id!r} conflicts with permanent terminal airspace"
+            )
 
     batch_params = params if params is not None else ColGenParams()
+    if batch_params.pricing_device == "gpu" and any(request.return_to_origin for request in requests):
+        raise NotImplementedError(
+            "GPU colgen pricing does not yet support round-trip itineraries; use pricing_device='cpu'"
+        )
     # BEFORE the solve, because both existing colgen banners fire after it returns and the
     # thing most likely to end a run badly is decided here.  The only pre-solve line that
     # mentions parallelism is `sim.run`'s "mode=sequential", which describes the A*

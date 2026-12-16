@@ -41,7 +41,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, AbstractSet, Any, Callable
+from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Iterable, Mapping
 
 import numpy as np
 
@@ -1265,6 +1265,8 @@ class CompletionEnvelopes:
     """
 
     __slots__ = (
+        "_arrival_cost_offset",
+        "_min_arrival_offset",
         "_cfg",
         "_deadline",
         "_delay_values",
@@ -1305,6 +1307,7 @@ class CompletionEnvelopes:
         deadline: float | None = None,
         _shared: CompletionEnvelopes | None = None,
         _persistent: bool = False,
+        arrival_cost_offset: Mapping[int, float] | None = None,
     ) -> None:
         """Capture the per-flight state ``completion_envelope``/``can_compete`` close over.
 
@@ -1347,6 +1350,16 @@ class CompletionEnvelopes:
         self._deadline = deadline
         self._incumbent = incumbent
         self._initial_incumbent = incumbent
+        self._arrival_cost_offset = (
+            _shared._arrival_cost_offset
+            if _shared is not None and arrival_cost_offset is None
+            else arrival_cost_offset
+        )
+        self._min_arrival_offset = (
+            min(self._arrival_cost_offset.values())
+            if self._arrival_cost_offset
+            else 0.0
+        )
         self._offsets = view.offsets
         self._envelopes: dict[tuple[int, int | None], tuple[tuple[float, ...], ...]] = {}
         self._delay_envelopes: dict[tuple[int, int | None], tuple[Any, int]] = {}
@@ -1470,6 +1483,12 @@ class CompletionEnvelopes:
             -1 if column.origin_lane_idx is None else column.origin_lane_idx,
             -1 if column.dest_lane_idx is None else column.dest_lane_idx,
         )
+
+    def arrival_offset(self, arrival_step: int) -> float:
+        """Return the configured cost offset for ``arrival_step`` (0.0 when unset)."""
+        if self._arrival_cost_offset is None:
+            return 0.0
+        return float(self._arrival_cost_offset.get(arrival_step, math.inf))
 
     # -- the bound ---------------------------------------------------------------------
 
@@ -1617,6 +1636,8 @@ class CompletionEnvelopes:
         benefit_minus_pi = self.benefit - self._pi_f
         negative_credit = self._view.max_negative_credit
         cutoff = None if incumbent is None else incumbent[0] - _RECOMPUTE_EPS
+        has_arr_offsets = self._arrival_cost_offset is not None
+        min_arr_offset = self._min_arrival_offset
         for total_hops in range(1, max_total_hops + 1):
             _check_deadline(deadline)
             if total_hops > len(values):
@@ -1639,7 +1660,8 @@ class CompletionEnvelopes:
                     values.append(evaluate(ground_s=ground_s,
                                            air_detour_s=air_values[total_hops - 1]))
             delay_lb = values[total_hops - 1]
-            if cutoff is not None and benefit_minus_pi - delay_lb + negative_credit < cutoff:
+            bound_delay = delay_lb + min_arr_offset if has_arr_offsets else delay_lb
+            if cutoff is not None and benefit_minus_pi - bound_delay + negative_credit < cutoff:
                 break
             delay_lbs.append(delay_lb)
 
@@ -1681,13 +1703,16 @@ class CompletionEnvelopes:
         delay_lbs, corridor_start = self._delay_envelope(departure_step, lane_idx)
         delays = [math.inf]
         destination_positive_costs = [math.inf]
+        has_arrival_offsets = self._arrival_cost_offset is not None
         for total_hops in range(1, len(delay_lbs)):
-            destination_cost = self._destination_cost(corridor_start + total_hops, total_hops)
-            if not math.isfinite(destination_cost):
+            arrival_step = corridor_start + total_hops
+            destination_cost = self._destination_cost(arrival_step, total_hops)
+            arr_offset = self.arrival_offset(arrival_step) if has_arrival_offsets else 0.0
+            if not math.isfinite(destination_cost) or not math.isfinite(arr_offset):
                 delays.append(math.inf)
                 destination_positive_costs.append(math.inf)
                 continue
-            delays.append(delay_lbs[total_hops])
+            delays.append(delay_lbs[total_hops] + arr_offset if has_arrival_offsets else delay_lbs[total_hops])
             destination_positive_costs.append(destination_cost)
 
         result = tuple(delays), tuple(destination_positive_costs)
@@ -1777,20 +1802,24 @@ class CompletionEnvelopes:
         paid_positive_lb = max(
             0.0, paid_duals - (0.0 if paid_duals_exact else _RECOMPUTE_EPS)
         )
+        has_arrival_offsets = self._arrival_cost_offset is not None
         for total_hops in range(first_hops, len(delay_lbs)):
+            arrival_step = corridor_start + total_hops
             destination_positive = self._destination_cost(
-                corridor_start + total_hops, total_hops
+                arrival_step, total_hops
             )
-            if not math.isfinite(destination_positive):
+            arr_offset = self.arrival_offset(arrival_step) if has_arrival_offsets else 0.0
+            if not math.isfinite(destination_positive) or not math.isfinite(arr_offset):
                 # The eager form stored `(inf, inf)` at this hop.  Either way the bound is
                 # -inf -- `finite - inf` then `+ credit` -- and all three arms below reject
                 # it, so skipping is the same verdict reached without the arithmetic.
                 continue
             union_positive_lb = max(paid_positive_lb, destination_positive)
+            total_delay_lb = delay_lbs[total_hops] + arr_offset if has_arrival_offsets else delay_lbs[total_hops]
             hop_rc_bound = (
                 self.benefit
                 - self._pi_f
-                - delay_lbs[total_hops]
+                - total_delay_lb
                 - union_positive_lb
                 + self._view.max_negative_credit
             )
@@ -1974,6 +2003,7 @@ def prepare_variants(
     keep_roots: frozenset[tuple[int, int]] | None = None,
     preparation: PricingPreparation | None = None,
     screen_departure: Callable[[int], bool] | None = None,
+    departure_steps: Iterable[int] | None = None,
 ) -> PreparedVariants:
     """Price every root option once, exactly as ``_best_column``'s initialization does.
 
@@ -2055,7 +2085,7 @@ def prepare_variants(
             distance_cache[cell] = cached
         return cached
 
-    paid_ids: dict[frozenset, int] = {}
+    paid_ids: dict[Any, int] = {}
     paid_rows_by_class: list[frozenset] = []
 
     dep: list[int] = []
@@ -2069,7 +2099,12 @@ def prepare_variants(
     classes: list[int] = []
     considered = prefiltered = 0
 
-    for departure_step in range(fg.base_step, fg.latest_departure_step + 1):
+    step_iter = (
+        range(fg.base_step, fg.latest_departure_step + 1)
+        if departure_steps is None
+        else departure_steps
+    )
+    for departure_step in step_iter:
         considered += 1
         if screen_departure is not None and not screen_departure(departure_step):
             prefiltered += 1

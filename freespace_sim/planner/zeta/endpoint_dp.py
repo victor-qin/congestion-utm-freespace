@@ -2097,6 +2097,7 @@ def _verified_footprint_template(
     cfg: object,
     level_z: float,
     offsets_tuple: tuple[Cell, ...],
+    ground_pad_rows: bool = False,
 ) -> tuple[frozenset[int], np.ndarray, bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Precompute and verify translation-invariant relative cell footprints per (offset, nsub, subpart).
@@ -2106,13 +2107,14 @@ def _verified_footprint_template(
     - cfg (SimConfig): simulator pitch, corridor dimensions, speed, and flight levels.
     - level_z (float): corridor cruise altitude in metres.
     - offsets_tuple (tuple[Cell, ...]): directed axial connection offsets for this flight graph.
+    - ground_pad_rows (bool): when True, include ``level = -1`` if cruise overlaps ground band.
 
     Return
     --------
     - output (tuple): active_levels, uint8 template_safe[n_offsets, 3], all_templates_safe flag,
       and packed int32 template arrays (tmpl_j, tmpl_nsub, tmpl_part, tmpl_rq, tmpl_rr).
     """
-    key: tuple[object, ...] = (
+    base_key: tuple[object, ...] = (
         float(cfg.nominal_speed_mps),  # type: ignore[attr-defined]
         float(cfg.dt_s),  # type: ignore[attr-defined]
         float(cfg.corridor_segment_len_m),  # type: ignore[attr-defined]
@@ -2121,6 +2123,11 @@ def _verified_footprint_template(
         tuple(float(h) for h in cfg.flight_levels_m),  # type: ignore[attr-defined]
         float(level_z),
         offsets_tuple,
+    )
+    key = (
+        (*base_key, float(cfg.ground_level_m), float(cfg.ground_box_height_m))  # type: ignore[attr-defined]
+        if ground_pad_rows
+        else base_key
     )
     cached = _FOOTPRINT_TEMPLATE_CACHE.get(key)
     if cached is not None:
@@ -2154,6 +2161,12 @@ def _verified_footprint_template(
                 dur = max(math.sqrt(hx * hx + hy * hy) / speed, 1e-3)
                 shape = corridor_segment_volume(sa, 0.0, sb, dur, cfg).shape  # type: ignore[arg-type]
                 xmin, ymin, zmin, xmax, ymax, zmax = shape.flat_aabb()
+                if (
+                    ground_pad_rows
+                    and zmin <= cfg.ground_level_m + cfg.ground_box_height_m + 1e-8  # type: ignore[attr-defined]
+                    and zmax >= cfg.ground_level_m - 1e-8  # type: ignore[attr-defined]
+                ):
+                    active_levels_set.add(-1)
                 for level, height in enumerate(cfg.flight_levels_m):  # type: ignore[attr-defined]
                     if (
                         height + cfg.corridor_height_m / 2.0 >= zmin - 1e-8  # type: ignore[attr-defined]
@@ -2259,9 +2272,9 @@ def _endpoint_spec(graph: ZetaGraph, origin: bool) -> _EndpointSpec:
         z_hi=cfg.airspace_ceiling_m,
     )
     spatial = (
-        get_footprint(shape, cfg)
+        get_footprint(shape, cfg, ground_pad_rows=graph.fg.ground_pad_rows)
         if graph.options.leg_cache
-        else volume_spatial_cells(shape, cfg)
+        else volume_spatial_cells(shape, cfg, ground_pad_rows=graph.fg.ground_pad_rows)
     )
     return _EndpointSpec(None, spatial, hover_s, dwell_s)
 
@@ -2320,6 +2333,20 @@ def _has_base_wall_methods(graph: ZetaGraph) -> bool:
     )
 
 
+def _has_custom_endpoint_rows(graph: ZetaGraph) -> bool:
+    """Return whether ``graph`` overrides base ``endpoint`` or ``rows`` claim construction."""
+    from .search import ZetaGraph as _ZetaGraph
+
+    cls = type(graph)
+    gdict = graph.__dict__
+    return (
+        cls.endpoint is not _ZetaGraph.endpoint
+        or cls.rows is not _ZetaGraph.rows
+        or "endpoint" in gdict
+        or "rows" in gdict
+    )
+
+
 def _dp_options_key(graph: ZetaGraph) -> tuple[object, ...]:
     """
     Build a cache key covering every ZetaOptions and validator knob affecting DP topology.
@@ -2344,6 +2371,7 @@ def _dp_options_key(graph: ZetaGraph) -> tuple[object, ...]:
         opt.leg_cache,
         float(graph.cfg.dt_s),
         float(graph.cfg.time_buffer_s),
+        bool(graph.fg.ground_pad_rows),
         _has_base_topology_methods(graph),
         _has_base_wall_methods(graph),
         id(gdict["point"]) if "point" in gdict else None,
@@ -3010,7 +3038,9 @@ def _static_edge_footprints(
     for part in parts:
         _require(isinstance(part.shape, BoxSpec), "unexpected_corridor_shape")
         footprints.append(
-            get_footprint(part.shape, cfg) if use_leg_cache else volume_spatial_cells(part.shape, cfg)
+            get_footprint(part.shape, cfg, ground_pad_rows=graph.fg.ground_pad_rows)
+            if use_leg_cache
+            else volume_spatial_cells(part.shape, cfg, ground_pad_rows=graph.fg.ground_pad_rows)
         )
     step_ticks = round(math.fsum(ds))
     fp_tuple = tuple(footprints)
@@ -3473,7 +3503,11 @@ def _endpoint_row_union(graph: ZetaGraph, route: Route) -> set[RowKey]:
         n_first = sum(len(parts) for parts in first_parts if parts is not None)
         n_last = sum(len(parts) for parts in last_parts if parts is not None)
         endpoint_volumes = (*intent.volumes[: 1 + n_first], *intent.volumes[-(n_last + 1) :])
-    return set().union(*(graph.rows(vol) for vol in endpoint_volumes))
+    rows = set().union(*(graph.rows(vol) for vol in endpoint_volumes))
+    if _has_custom_endpoint_rows(graph):
+        rows.update(graph.rows(graph.endpoint(True, route.departure_step * float(graph.cfg.dt_s))))
+        rows.update(graph.rows(graph.endpoint(False, float(intent.volumes[-1].t_start))))
+    return rows
 
 
 def _certificates_with_handoff(
@@ -3593,7 +3627,23 @@ def _certificates_with_handoff(
         for row, price in prices.items()
         if price > 0.0
     }
-    _require(sum(units.values()) * quantum + 20_000.0 < (2**52) * quantum, "unit_sum_overflow")
+    def _max_single_path_dual_sum(val_map: Mapping[RowKey, int | float]) -> float:
+        """Upper-bound any single path's positive dual sum (at most one ``__zeta_rt_rb__`` row)."""
+        other = 0.0
+        max_rt_rb = 0.0
+        for r, v in val_map.items():
+            fv = float(v)
+            if r[0] == "term" and r[1] == "__zeta_rt_rb__":
+                if fv > max_rt_rb:
+                    max_rt_rb = fv
+            else:
+                other += fv
+        return other + max_rt_rb
+
+    _require(
+        _max_single_path_dual_sum(units) * quantum + 20_000.0 < (2**52) * quantum,
+        "unit_sum_overflow",
+    )
 
     # Index active positive rows into dense int32 IDs once per DP check for CSR evaluation.
     pos_rows: list[RowKey] = []
@@ -3767,7 +3817,8 @@ def _certificates_with_handoff(
     max_ground_cost = ground_step_cost * max(0, last_departure - fg.base_step)
     finite_margin = margin if math.isfinite(margin) else 0.0
     _require(
-        math.fsum(prices.values()) + finite_margin + max_ground_cost + graph.max_length < arithmetic_scale / 2.0,
+        _max_single_path_dual_sum(prices) + finite_margin + max_ground_cost + graph.max_length
+        < arithmetic_scale / 2.0,
         "total_scale_overflow",
     )
 
@@ -3934,91 +3985,131 @@ def _certificates_with_handoff(
         claim_blocked_cache[key] = blocked_arr
         return csr_entry
 
+    custom_endpoint_rows = _has_custom_endpoint_rows(graph)
+    pos_row_to_id: dict[RowKey, int] = (
+        {row: rid for rid, row in enumerate(pos_rows)} if custom_endpoint_rows else {}
+    )
     sink_spec = dp_static.sink_endpoint
     sink_blocked: np.ndarray | None = None
-    if sink_spec.term_id is not None:
-        sink_term_forb_arr = forb_term_arrays.get(sink_spec.term_id)
-        sink_term_arr = priced_term_arrays.get(sink_spec.term_id)
-        sink_has_forb = sink_term_forb_arr is not None
-        sink_has_prices = sink_term_arr is not None
-    else:
-        sink_term_forb_arr = None
-        sink_term_arr = None
-        sink_has_forb = has_forb_spaces and _any_priced_space_kernel(
-            dp_static.sink_space_ids, forb_space_offsets,
-        )
-        sink_has_prices = n_priced_sids > 0 and _any_priced_space_kernel(
-            dp_static.sink_space_ids, space_row_offsets,
-        )
-    if not sink_has_prices and not sink_has_forb:
-        sink_offsets = _EMPTY_I32
-        sink_rids = _EMPTY_I32
+    if custom_endpoint_rows:
+        s_offs = [0]
+        s_rids_flat: list[int] = []
         sink_units = np.zeros(ticks, dtype=np.int64)
-        has_sink = False
-    else:
-        cached_sp = dp_static.sink_period_cache
-        cached_n = 0 if cached_sp is None else int(cached_sp[0].shape[0])
-        if cached_n >= ticks:
+        s_blk = np.zeros(ticks, dtype=np.uint8)
+        any_s_blk = False
+        for clock in range(base_tick, horizon + 1):
             _check_deadline(deadline)
-            assert cached_sp is not None
-            sink_p_starts = cached_sp[0][:ticks]
-            sink_p_stops = cached_sp[1][:ticks]
+            t_idx = clock - base_tick
+            s_rows = graph.rows(graph.endpoint(False, float(clock)))
+            if forbidden_rows and not s_rows.isdisjoint(forbidden_rows):
+                s_blk[t_idx] = 1
+                any_s_blk = True
+                sink_units[t_idx] = INF
+            elif pos_row_to_id:
+                t_rids = sorted(pos_row_to_id[r] for r in s_rows if r in pos_row_to_id)
+                if t_rids:
+                    u_sum = 0
+                    for rid_v in t_rids:
+                        sink_mask[rid_v] = 1
+                        suffix_mask[rid_v] = 1
+                        u_sum += pos_units_list[rid_v]
+                    sink_units[t_idx] = u_sum
+                    s_rids_flat.extend(t_rids)
+            s_offs.append(len(s_rids_flat))
+        if any_s_blk:
+            sink_blocked = s_blk
+        if s_rids_flat:
+            sink_offsets = np.asarray(s_offs, dtype=np.int32)
+            sink_rids = np.asarray(s_rids_flat, dtype=np.int32)
+            has_sink = True
         else:
-            sink_p_starts = np.empty(ticks, dtype=np.int32)
-            sink_p_stops = np.empty(ticks, dtype=np.int32)
-            if cached_n > 0 and cached_sp is not None:
-                sink_p_starts[:cached_n] = cached_sp[0]
-                sink_p_stops[:cached_n] = cached_sp[1]
-            sink_dur = sink_spec.hover_s + sink_spec.dwell_s
-            for clock in range(base_tick + cached_n, horizon + 1):
-                _check_deadline(deadline)
-                t_idx = clock - base_tick
-                t0 = float(clock)
-                periods = terminal_claim_steps(t0, t0 + sink_dur, cfg)
-                sink_p_starts[t_idx] = periods.start
-                sink_p_stops[t_idx] = periods.stop
-            dp_static.sink_period_cache = (sink_p_starts, sink_p_stops)
-        if sink_has_forb:
-            blk_buf, any_blk = _scan_endpoint_blocked_windows_kernel(
-                sink_p_starts,
-                sink_p_stops,
-                dp_static.sink_space_ids,
-                forb_space_offsets,
-                forb_space_steps,
-                sink_term_forb_arr is not None,
-                sink_term_forb_arr if sink_term_forb_arr is not None else _EMPTY_I32,
-            )
-            if any_blk:
-                sink_blocked = blk_buf
-        if not sink_has_prices:
             sink_offsets = _EMPTY_I32
             sink_rids = _EMPTY_I32
-            sink_units = (
-                np.where(sink_blocked != 0, INF, 0)
-                if sink_blocked is not None
-                else np.zeros(ticks, dtype=np.int64)
+            has_sink = False
+    else:
+        if sink_spec.term_id is not None:
+            sink_term_forb_arr = forb_term_arrays.get(sink_spec.term_id)
+            sink_term_arr = priced_term_arrays.get(sink_spec.term_id)
+            sink_has_forb = sink_term_forb_arr is not None
+            sink_has_prices = sink_term_arr is not None
+        else:
+            sink_term_forb_arr = None
+            sink_term_arr = None
+            sink_has_forb = has_forb_spaces and _any_priced_space_kernel(
+                dp_static.sink_space_ids, forb_space_offsets,
             )
+            sink_has_prices = n_priced_sids > 0 and _any_priced_space_kernel(
+                dp_static.sink_space_ids, space_row_offsets,
+            )
+        if not sink_has_prices and not sink_has_forb:
+            sink_offsets = _EMPTY_I32
+            sink_rids = _EMPTY_I32
+            sink_units = np.zeros(ticks, dtype=np.int64)
             has_sink = False
         else:
-            masked_sink_stops = (
-                sink_p_stops
-                if sink_blocked is None
-                else np.where(sink_blocked != 0, sink_p_starts, sink_p_stops)
-            )
-            if sink_term_arr is not None:
-                sink_offsets, sink_rids, sink_units = _build_endpoint_term_csr_kernel(
-                    sink_p_starts, masked_sink_stops, sink_term_arr[0], sink_term_arr[1],
-                    pos_units, sink_mask, suffix_mask,
-                )
+            cached_sp = dp_static.sink_period_cache
+            cached_n = 0 if cached_sp is None else int(cached_sp[0].shape[0])
+            if cached_n >= ticks:
+                _check_deadline(deadline)
+                assert cached_sp is not None
+                sink_p_starts = cached_sp[0][:ticks]
+                sink_p_stops = cached_sp[1][:ticks]
             else:
-                sink_offsets, sink_rids, sink_units, stamp_cursor = _build_endpoint_space_csr_kernel(
-                    sink_p_starts, masked_sink_stops, dp_static.sink_space_ids,
-                    space_row_offsets, space_row_steps, space_row_rids,
-                    pos_units, sink_mask, suffix_mask, seen_stamp, stamp_cursor,
+                sink_p_starts = np.empty(ticks, dtype=np.int32)
+                sink_p_stops = np.empty(ticks, dtype=np.int32)
+                if cached_n > 0 and cached_sp is not None:
+                    sink_p_starts[:cached_n] = cached_sp[0]
+                    sink_p_stops[:cached_n] = cached_sp[1]
+                sink_dur = sink_spec.hover_s + sink_spec.dwell_s
+                for clock in range(base_tick + cached_n, horizon + 1):
+                    _check_deadline(deadline)
+                    t_idx = clock - base_tick
+                    t0 = float(clock)
+                    periods = terminal_claim_steps(t0, t0 + sink_dur, cfg)
+                    sink_p_starts[t_idx] = periods.start
+                    sink_p_stops[t_idx] = periods.stop
+                dp_static.sink_period_cache = (sink_p_starts, sink_p_stops)
+            if sink_has_forb:
+                blk_buf, any_blk = _scan_endpoint_blocked_windows_kernel(
+                    sink_p_starts,
+                    sink_p_stops,
+                    dp_static.sink_space_ids,
+                    forb_space_offsets,
+                    forb_space_steps,
+                    sink_term_forb_arr is not None,
+                    sink_term_forb_arr if sink_term_forb_arr is not None else _EMPTY_I32,
                 )
-            if sink_blocked is not None:
-                sink_units[sink_blocked != 0] = INF
-            has_sink = bool(sink_rids.shape[0])
+                if any_blk:
+                    sink_blocked = blk_buf
+            if not sink_has_prices:
+                sink_offsets = _EMPTY_I32
+                sink_rids = _EMPTY_I32
+                sink_units = (
+                    np.where(sink_blocked != 0, INF, 0)
+                    if sink_blocked is not None
+                    else np.zeros(ticks, dtype=np.int64)
+                )
+                has_sink = False
+            else:
+                masked_sink_stops = (
+                    sink_p_stops
+                    if sink_blocked is None
+                    else np.where(sink_blocked != 0, sink_p_starts, sink_p_stops)
+                )
+                if sink_term_arr is not None:
+                    sink_offsets, sink_rids, sink_units = _build_endpoint_term_csr_kernel(
+                        sink_p_starts, masked_sink_stops, sink_term_arr[0], sink_term_arr[1],
+                        pos_units, sink_mask, suffix_mask,
+                    )
+                else:
+                    sink_offsets, sink_rids, sink_units, stamp_cursor = _build_endpoint_space_csr_kernel(
+                        sink_p_starts, masked_sink_stops, dp_static.sink_space_ids,
+                        space_row_offsets, space_row_steps, space_row_rids,
+                        pos_units, sink_mask, suffix_mask, seen_stamp, stamp_cursor,
+                    )
+                if sink_blocked is not None:
+                    sink_units[sink_blocked != 0] = INF
+                has_sink = bool(sink_rids.shape[0])
 
     offsets_tuple = graph._offsets
     n_offsets_cnt = len(offsets_tuple)
@@ -4039,7 +4130,9 @@ def _certificates_with_handoff(
                 tmpl_part,
                 tmpl_rq,
                 tmpl_rr,
-            ) = _verified_footprint_template(cfg, level_z, offsets_tuple)
+            ) = _verified_footprint_template(
+                cfg, level_z, offsets_tuple, ground_pad_rows=fg.ground_pad_rows,
+            )
             min_dp_step = (base_tick - 4) // 4
             max_dp_step = (horizon + 11) // 4
             in_hor_forb = [
@@ -4270,72 +4363,99 @@ def _certificates_with_handoff(
     ground_weight_frac = Fraction(model.ground_weight)
 
     orig_spec = dp_static.origin_endpoint
-    if orig_spec.term_id is not None:
-        orig_term_forb_arr = forb_term_arrays.get(orig_spec.term_id)
-        orig_term_arr = priced_term_arrays.get(orig_spec.term_id)
-        orig_has_forb = orig_term_forb_arr is not None
-        orig_has_prices = orig_term_arr is not None
-    else:
-        orig_term_forb_arr = None
-        orig_term_arr = None
-        orig_has_forb = has_forb_spaces and _any_priced_space_kernel(
-            dp_static.origin_space_ids, forb_space_offsets,
-        )
-        orig_has_prices = n_priced_sids > 0 and _any_priced_space_kernel(
-            dp_static.origin_space_ids, space_row_offsets,
-        )
-    orig_hover_s = orig_spec.hover_s
-    orig_dwell_s = orig_spec.dwell_s
     orig_offsets = _EMPTY_I32
     orig_rids = _EMPTY_I32
     orig_dep_blocked: np.ndarray | None = None
-    if orig_has_prices or orig_has_forb:
+    if custom_endpoint_rows:
         n_deps = max(0, last_departure - fg.base_step + 1)
-        cached_op = dp_static.orig_period_cache
-        cached_nd = 0 if cached_op is None else int(cached_op[0].shape[0])
-        if cached_nd >= n_deps:
+        o_offs = [0]
+        o_rids_flat: list[int] = []
+        o_blk = np.zeros(n_deps, dtype=np.uint8)
+        any_o_blk = False
+        for d_idx in range(n_deps):
             _check_deadline(deadline)
-            assert cached_op is not None
-            orig_p_starts = cached_op[0][:n_deps]
-            orig_p_stops = cached_op[1][:n_deps]
+            dep_step = fg.base_step + d_idx
+            o_rows = graph.rows(graph.endpoint(True, dep_step * float(cfg.dt_s)))
+            if forbidden_rows and not o_rows.isdisjoint(forbidden_rows):
+                o_blk[d_idx] = 1
+                any_o_blk = True
+            elif pos_row_to_id:
+                d_rids = sorted(pos_row_to_id[r] for r in o_rows if r in pos_row_to_id)
+                if d_rids:
+                    o_rids_flat.extend(d_rids)
+            o_offs.append(len(o_rids_flat))
+        if any_o_blk:
+            orig_dep_blocked = o_blk
+        if o_rids_flat:
+            orig_offsets = np.asarray(o_offs, dtype=np.int32)
+            orig_rids = np.asarray(o_rids_flat, dtype=np.int32)
+            orig_has_prices = True
         else:
-            orig_p_starts = np.empty(n_deps, dtype=np.int32)
-            orig_p_stops = np.empty(n_deps, dtype=np.int32)
-            if cached_nd > 0 and cached_op is not None:
-                orig_p_starts[:cached_nd] = cached_op[0]
-                orig_p_stops[:cached_nd] = cached_op[1]
-            orig_dur = orig_hover_s + orig_dwell_s
-            for d_idx in range(cached_nd, n_deps):
-                _check_deadline(deadline)
-                t0_orig = (fg.base_step + d_idx) * 4.0
-                periods = terminal_claim_steps(t0_orig, t0_orig + orig_dur, cfg)
-                orig_p_starts[d_idx] = periods.start
-                orig_p_stops[d_idx] = periods.stop
-            dp_static.orig_period_cache = (orig_p_starts, orig_p_stops)
-        if orig_has_forb:
-            dep_blk, any_dep_blk = _scan_endpoint_blocked_windows_kernel(
-                orig_p_starts,
-                orig_p_stops,
-                dp_static.origin_space_ids,
-                forb_space_offsets,
-                forb_space_steps,
-                orig_term_forb_arr is not None,
-                orig_term_forb_arr if orig_term_forb_arr is not None else _EMPTY_I32,
+            orig_has_prices = False
+    else:
+        if orig_spec.term_id is not None:
+            orig_term_forb_arr = forb_term_arrays.get(orig_spec.term_id)
+            orig_term_arr = priced_term_arrays.get(orig_spec.term_id)
+            orig_has_forb = orig_term_forb_arr is not None
+            orig_has_prices = orig_term_arr is not None
+        else:
+            orig_term_forb_arr = None
+            orig_term_arr = None
+            orig_has_forb = has_forb_spaces and _any_priced_space_kernel(
+                dp_static.origin_space_ids, forb_space_offsets,
             )
-            if any_dep_blk:
-                orig_dep_blocked = dep_blk
-        if orig_has_prices:
-            if orig_term_arr is not None:
-                orig_offsets, orig_rids, _ = _build_endpoint_term_csr_kernel(
-                    orig_p_starts, orig_p_stops, orig_term_arr[0], orig_term_arr[1],
-                    pos_units, _EMPTY_U8, _EMPTY_U8,
-                )
+            orig_has_prices = n_priced_sids > 0 and _any_priced_space_kernel(
+                dp_static.origin_space_ids, space_row_offsets,
+            )
+        orig_hover_s = orig_spec.hover_s
+        orig_dwell_s = orig_spec.dwell_s
+        if orig_has_prices or orig_has_forb:
+            n_deps = max(0, last_departure - fg.base_step + 1)
+            cached_op = dp_static.orig_period_cache
+            cached_nd = 0 if cached_op is None else int(cached_op[0].shape[0])
+            if cached_nd >= n_deps:
+                _check_deadline(deadline)
+                assert cached_op is not None
+                orig_p_starts = cached_op[0][:n_deps]
+                orig_p_stops = cached_op[1][:n_deps]
             else:
-                orig_offsets, orig_rids, _, stamp_cursor = _build_endpoint_space_csr_kernel(
-                    orig_p_starts, orig_p_stops, dp_static.origin_space_ids,
-                    space_row_offsets, space_row_steps, space_row_rids,
-                    pos_units, _EMPTY_U8, _EMPTY_U8, seen_stamp, stamp_cursor,
+                orig_p_starts = np.empty(n_deps, dtype=np.int32)
+                orig_p_stops = np.empty(n_deps, dtype=np.int32)
+                if cached_nd > 0 and cached_op is not None:
+                    orig_p_starts[:cached_nd] = cached_op[0]
+                    orig_p_stops[:cached_nd] = cached_op[1]
+                orig_dur = orig_hover_s + orig_dwell_s
+                for d_idx in range(cached_nd, n_deps):
+                    _check_deadline(deadline)
+                    t0_orig = (fg.base_step + d_idx) * 4.0
+                    periods = terminal_claim_steps(t0_orig, t0_orig + orig_dur, cfg)
+                    orig_p_starts[d_idx] = periods.start
+                    orig_p_stops[d_idx] = periods.stop
+                dp_static.orig_period_cache = (orig_p_starts, orig_p_stops)
+            if orig_has_forb:
+                dep_blk, any_dep_blk = _scan_endpoint_blocked_windows_kernel(
+                    orig_p_starts,
+                    orig_p_stops,
+                    dp_static.origin_space_ids,
+                    forb_space_offsets,
+                    forb_space_steps,
+                    orig_term_forb_arr is not None,
+                    orig_term_forb_arr if orig_term_forb_arr is not None else _EMPTY_I32,
                 )
+                if any_dep_blk:
+                    orig_dep_blocked = dep_blk
+            if orig_has_prices:
+                if orig_term_arr is not None:
+                    orig_offsets, orig_rids, _ = _build_endpoint_term_csr_kernel(
+                        orig_p_starts, orig_p_stops, orig_term_arr[0], orig_term_arr[1],
+                        pos_units, _EMPTY_U8, _EMPTY_U8,
+                    )
+                else:
+                    orig_offsets, orig_rids, _, stamp_cursor = _build_endpoint_space_csr_kernel(
+                        orig_p_starts, orig_p_stops, dp_static.origin_space_ids,
+                        space_row_offsets, space_row_steps, space_row_rids,
+                        pos_units, _EMPTY_U8, _EMPTY_U8, seen_stamp, stamp_cursor,
+                    )
 
     seq_blk_buf = np.empty(ticks, dtype=np.uint8) if (sink_blocked is not None or has_forb_spaces) else _EMPTY_U8
 

@@ -76,7 +76,12 @@ def _geometry(
                 edges.append(_Edge(
                     identifiers[target], tuple(part.duration for part in parts),
                     tuple(part.length for part in parts),
-                    tuple(volume_spatial_cells(part.shape, graph.cfg) for part in parts),
+                    tuple(
+                        volume_spatial_cells(
+                            part.shape, graph.cfg, ground_pad_rows=graph.fg.ground_pad_rows,
+                        )
+                        for part in parts
+                    ),
                 ))
         outgoing.append(tuple(edges))
     result = cells, tuple(outgoing)

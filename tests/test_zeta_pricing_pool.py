@@ -380,7 +380,14 @@ def test_zeta_rebalanced_owners_and_column_deltas_keep_serial_results(cache_byte
     rows = sorted({row for columns in seeds.values() for column in columns for row in column.claims})
     prices = {row: (0.5, 3.0, -0.25)[index % 3] for index, row in enumerate(rows)}
     flight_duals = {3: 7.25, 9: 19.5, 12: 11.0}
-    timers = {"wall_s", "bound_build_s", "topology_setup_s", "incumbent_setup_s"}
+    timers = {
+        "wall_s",
+        "bound_build_s",
+        "topology_setup_s",
+        "incumbent_setup_s",
+        "queued_destination_check_s",
+        "endpoint_dp_s",
+    }
 
     def untimed(results):
         """Zero elapsed-time and cache-traffic fields, which legitimately differ by process."""
@@ -1428,3 +1435,159 @@ def test_zeta_multi_host_pool_rebalances_skews_clocks_and_detects_remote_death(m
     for pid in kill_pids:
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+@pytest.mark.parametrize("work_stealing", [False, True], ids=["static-pool", "work-stealing"])
+def test_zeta_round_trip_pool_matches_serial_with_stealing_and_walls(work_stealing: bool) -> None:
+    """Round-trip ZetaPricingPool seeding, shifting, and 2-leg pricing match serial bit-for-bit."""
+    pytest.importorskip("numba")
+    pytest.importorskip("Cython")
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool, build_seed_columns
+
+    cfg = _cfg(max_ground_delay_s=24.0, max_detour_factor=2.5, turnaround_s=16.0)
+    params = _params(
+        n_pricing_workers=2,
+        max_air_overrun_hops=2,
+        seed_ladder_steps=4,
+        seed_ladder_stride=1,
+    )
+    catalog = StaticTerminalCatalog((), cfg)
+    row_index = RowIndex()
+    opts = ZetaOptions(
+        connection_mode="hex12",
+        forward_cruise=True,
+        traversal="best_first",
+        lattice_distance_bound=True,
+        hub_distance=True,
+        lazy_successors=True,
+        expire_history=True,
+        history_dominance=True,
+        strong_history_dominance=True,
+        merge_equivalent_histories=True,
+        merge_shorter_histories=True,
+        backend="compiled",
+        compiled_loop=True,
+        compiled_history=True,
+        route_coverage_cache=True,
+        compiled_route_coverage=True,
+        native_state_index=True,
+        leg_cache=True,
+        persistent_timing_cache=True,
+        arrival_snap_s=1.0,
+        speed_fraction=0.05,
+        early_return=True,
+        queue_destination_check=True,
+    )
+    reqs = [
+        replace(_request(1, (0, 0), (3, 0), cfg), return_to_origin=True, turnaround_s=16.0),
+        replace(_request(2, (0, 0), (0, 3), cfg), return_to_origin=True, turnaround_s=16.0),
+        replace(_request(3, (1, -1), (4, -1), cfg), return_to_origin=True, turnaround_s=16.0),
+    ]
+    graphs = {
+        r.flight_id: ZetaGraph(
+            build_flight_graph(r, cfg, catalog, params, _ground_pad_rows=True),
+            cfg,
+            row_index,
+            opts,
+        )
+        for r in reqs
+    }
+    serial_graphs = {
+        r.flight_id: ZetaGraph(
+            build_flight_graph(r, cfg, catalog, params, _ground_pad_rows=True),
+            cfg,
+            row_index,
+            opts,
+        )
+        for r in reqs
+    }
+
+    expected_seeds = tuple(
+        (fid, build_seed_columns(serial_graphs[fid], params)) for fid in sorted(graphs)
+    )
+    for _fid, s_res in expected_seeds:
+        assert s_res.complete and len(s_res.columns) >= 5
+        assert all(c.is_round_trip and c.return_departure_step is not None for c in s_res.columns)
+        assert all(any(r.kind == "cell" and r.level == -1 for r in c.claims) for c in s_res.columns)
+
+    pad_wall = next(
+        r for r in expected_seeds[0][1].columns[0].claims if r.kind == "cell" and r.level == -1
+    )
+    timers = {
+        "wall_s",
+        "bound_build_s",
+        "topology_setup_s",
+        "incumbent_setup_s",
+        "queued_destination_check_s",
+        "endpoint_dp_s",
+    }
+
+    def untimed(results):
+        return tuple(
+            (
+                fid,
+                replace(
+                    res,
+                    **{
+                        f.name: 0
+                        for f in fields(res)
+                        if f.name in timers
+                        or f.name.startswith(
+                            (
+                                "shared_leg_cache_",
+                                "shared_footprint_cache_",
+                                "persistent_timing_cache_",
+                                "route_coverage_",
+                            )
+                        )
+                    },
+                ),
+            )
+            for fid, res in results
+        )
+
+    with ZetaPricingPool(graphs, params, work_stealing=work_stealing) as pool:
+        seeded = pool.run_seed_sweep({})
+        assert seeded.complete and seeded.failure is None
+        assert seeded.results == expected_seeds
+
+        blocked_seeds = pool.run_seed_sweep({}, frozenset({pad_wall}))
+        assert blocked_seeds.complete and blocked_seeds.failure is None
+        assert blocked_seeds.results == tuple(
+            (fid, build_seed_columns(serial_graphs[fid], params, (), frozenset({pad_wall})))
+            for fid in sorted(graphs)
+        )
+        assert all(
+            pad_wall not in col.claims
+            for _fid, res in blocked_seeds.results
+            for col in res.columns
+        )
+
+        known = {fid: list(res.columns[:2]) for fid, res in seeded.results}
+        all_rows = sorted({r for cols in known.values() for c in cols for r in c.claims})
+        duals = {r: (4.5 if r.level == -1 else (1.25, -0.2, 2.5)[idx % 3]) for idx, r in enumerate(all_rows)}
+        fduals = {1: 12.0, 2: 8.5, 3: 5.0}
+
+        for round_duals, forb in ((duals, frozenset()), (duals, frozenset({pad_wall}))):
+            expected = tuple(
+                (
+                    fid,
+                    price_zeta(
+                        serial_graphs[fid],
+                        round_duals,
+                        fduals[fid],
+                        params,
+                        known_columns=known[fid],
+                        forbidden_rows=forb,
+                    ),
+                )
+                for fid in sorted(graphs)
+            )
+            sweep = pool.run_sweep(round_duals, fduals, known, forb)
+            assert sweep.complete and sweep.failure is None
+            assert untimed(sweep.results) == untimed(expected)
+            for fid, res in sweep.results:
+                if res.column is not None:
+                    assert res.column.is_round_trip
+                    assert res.column.claims.isdisjoint(forb)
+                    known[fid].append(res.column)

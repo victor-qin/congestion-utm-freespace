@@ -677,6 +677,31 @@ def test_anyangle_spatial_claims_include_customer_cylinder_level_and_tile_contac
     rows = volume_claims(tagged_box, cfg, row_index=RowIndex())
     assert rows and all(row.kind == "cell" for row in rows)
 
+    # Option B ground-pad rows (level = -1): omitted when ground_pad_rows=False; emitted on
+    # low parked-pad dwells and untagged customer hover columns when ground_pad_rows=True,
+    # while leaving 100 m cruise boxes and protected terminal cylinders free of level = -1 cells.
+    from freespace_sim.volumes import ground_dwell_reservation
+
+    dwell_vol = ground_dwell_reservation(vec(0.0, 0.0, 0.0), 40.0, 16.0, cfg)
+    assert volume_spatial_cells(dwell_vol.shape, cfg, ground_pad_rows=False) == frozenset()
+    dwell_m1 = volume_spatial_cells(dwell_vol.shape, cfg, ground_pad_rows=True)
+    assert dwell_m1 and {lvl for _, _, lvl in dwell_m1} == {-1}
+    hover_m1 = volume_spatial_cells(shape, cfg, ground_pad_rows=True)
+    assert {lvl for _, _, lvl in hover_m1} == {-1, 0, 1}
+    cruise_box = corridor_segment_volume((0.0, 0.0, 100.0), 0.0, (120.0, 0.0, 100.0), 4.0, cfg)
+    assert {lvl for _, _, lvl in volume_spatial_cells(cruise_box.shape, cfg, ground_pad_rows=True)} == {0}
+    dwell_claims = reservation_claims([dwell_vol], cfg, row_index=RowIndex(), ground_pad_rows=True)
+    assert dwell_claims and all(r.kind == "cell" and r.level == -1 for r in dwell_claims)
+    hub_term = Terminal("pad-hub", 2, radius=90.0)
+    hub_ri = RowIndex()
+    hub_ri.register_terminal(hub_term)
+    hub_cyl = hover_reservation(vec(0.0, 0.0, 0.0), 0.0, cfg, terminal_id=hub_term.id, radius=90.0)
+    hub_claims = volume_claims(
+        hub_cyl, cfg, row_index=hub_ri, protected_terminal_ids=frozenset({hub_term.id}),
+        ground_pad_rows=True,
+    )
+    assert hub_claims and all(r.kind == "term" for r in hub_claims)
+
     pitch = float(cfg.corridor_segment_len_m)
     # Grazing cylinder radii, multi-level spans, and out-of-band z-ranges.
     for reach in (

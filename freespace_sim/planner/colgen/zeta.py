@@ -1,18 +1,20 @@
 """Column-generation adapter to the shared Zeta route search."""
 from __future__ import annotations
-from collections.abc import Mapping, Sequence, Set as AbstractSet
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, fields, replace
 from functools import partial
 import math
 import time
+from ...config import SimConfig
 from ...types import OperationalIntent
 from ...volumes import column_dwell_s
 from ..zeta.model import Route, SearchSettings
 from ..zeta.search import ZetaGraph as RouteGraph, ZetaOptions as ZetaOptions, search
-from .network import RowKey
+from .network import FlightGraph, RowIndex, RowKey
 from .objective import CostModel, cost_model
 from .params import ColGenParams
 from .translate import Column
+from .zeta_round_trip import RoundTripZetaState, price_round_trip_zeta
 
 Cell = tuple[int, int]
 Point = tuple[float, float, float]
@@ -121,16 +123,92 @@ class ZetaGraph(RouteGraph):
     - options (ZetaOptions): unchanged search domain and optimization switches.
     """
 
+    def __init__(
+        self,
+        fg: FlightGraph,
+        cfg: SimConfig,
+        row_index: RowIndex,
+        options: ZetaOptions = ZetaOptions(),
+        *,
+        endpoint_validator: Callable[[OperationalIntent], bool] | None = None,
+    ) -> None:
+        """Initialize single-leg or 2-leg round-trip Zeta route domains."""
+        req = fg.request
+        if req.parked_since_s is not None or req.pad_hold_after_s > 0.0:
+            raise NotImplementedError(
+                f"flight {req.flight_id}: Zeta column generation does not support "
+                "single-leg parked_since_s or pad_hold_after_s holds"
+            )
+        if fg.return_graph is None and not req.return_to_origin:
+            self._round_trip: RoundTripZetaState | None = None
+            super().__init__(
+                fg, cfg, row_index, options, endpoint_validator=endpoint_validator,
+            )
+            return
+        rt = RoundTripZetaState(
+            fg, cfg, row_index, options, endpoint_validator=endpoint_validator,
+        )
+        self.__dict__.update(rt.out_graph.__dict__)
+        self._round_trip = rt
+        self.fg = fg
+        self.endpoint_validator = endpoint_validator
+        self._rt_topology_built = False
+
+    def prepare(self, deadline: float | None = None) -> bool:
+        """Materialize corridor and reverse-Dijkstra goal tables on every active leg."""
+        if self._round_trip is not None:
+            return self._round_trip.prepare(deadline)
+        return super().prepare(deadline)
+
+    def cache_certified_column(self, column: Column, model: CostModel) -> None:
+        """Store a worker-certified column in the active canonicalization cache."""
+        if self._round_trip is not None:
+            self._round_trip.cache_certified_column(column, model)
+            return
+        if not column.is_round_trip:
+            self._canonical[
+                (
+                    column.flight_id,
+                    column.departure_step,
+                    column.level,
+                    column.origin_lane_idx,
+                    column.dest_lane_idx,
+                    column.cell_path,
+                    model,
+                )
+            ] = _route(column)
+
+    def shift_seed_column(
+        self, base_col: Column, delta_steps: int, model: CostModel,
+    ) -> Column | None:
+        """Shift a seed column forward by ``delta_steps`` and recanonicalize."""
+        if self._round_trip is not None:
+            return self._round_trip.shift_seed_column(base_col, delta_steps, model)
+        return self.canonical_column(
+            replace(base_col, departure_step=base_col.departure_step + delta_steps),
+            model,
+        )
+
     def intent(self, column: Column | Route) -> OperationalIntent:
         """Keep CG reporting labels while using the shared reservation builder."""
+        if self._round_trip is not None:
+            if not isinstance(column, Column):
+                raise TypeError("round-trip ZetaGraph.intent requires a composite Column")
+            return self._round_trip.intent(column)
         return replace(super().intent(column), planner="colgen")
 
     def canonical_column(self, column: Column, model: CostModel) -> Column | None:
         """Validate master coefficients through the shared route authority."""
+        if self._round_trip is not None:
+            return self._round_trip.canonical_column(column, model)
+        if column.is_round_trip:
+            return None
         return _column(self.canonical_route(_route(column), model))
 
     def seed_columns(self, params: ColGenParams, deadline: float | None = None) -> tuple[Column, ...]:
         """Adapt shared nominal routes to master columns."""
+        if self._round_trip is not None:
+            return self._round_trip.seed_columns(params, deadline)
         return tuple(_column(route) for route in super().seed_routes(cost_model(self.cfg, params), deadline))
 
 def _improves(cost: float, dual_cost: float, *, model: CostModel, params: ColGenParams, pi_f: float) -> bool:
@@ -197,6 +275,7 @@ def can_shift_column_steps(
     if (
         min_delta_steps > max_delta_steps
         or (min_delta_steps == 0 and max_delta_steps == 0)
+        or base_col.is_round_trip
         or graph.endpoint_validator is not None
         or not base_intent.accepted
         or base_intent.volumes is None
@@ -424,7 +503,11 @@ def synthesize_shifted_columns(
             if deadline is not None and time.perf_counter() >= deadline:
                 break
             dep = anchor_col.departure_step + delta
-            col = graph.canonical_column(replace(anchor_col, departure_step=dep), model)
+            if anchor_col.is_round_trip:
+                # Round trips keep their customer-pad slack and re-derive the return step.
+                col = graph.shift_seed_column(anchor_col, delta, model)
+            else:
+                col = graph.canonical_column(replace(anchor_col, departure_step=dep), model)
             if col is None or not col.claims.isdisjoint(forbidden_rows):
                 continue
             if improving_only and duals is not None:
@@ -464,6 +547,47 @@ def price_zeta(
     started = time.perf_counter()
     if not math.isfinite(pi_f):
         raise ValueError("flight dual must be finite")
+    rt = getattr(graph, "_round_trip", None)
+    if rt is not None:
+        rt_result = price_round_trip_zeta(
+            graph,
+            rt,
+            duals,
+            pi_f,
+            params,
+            known_columns=known_columns,
+            forbidden_rows=forbidden_rows,
+            deadline=deadline,
+        )
+        rt_col = rt_result.column
+        if (
+            params.zeta_detour_ladder_steps <= 0
+            or rt_col is None
+            or rt_result.reduced_cost <= params.epsilon
+        ):
+            return rt_result
+        rt_model = cost_model(graph.cfg, params)
+        known_set = set(known_columns)
+        rt_shifts = tuple(
+            col
+            for col in synthesize_shifted_columns(
+                graph,
+                rt_col,
+                rt_model,
+                params.zeta_detour_ladder_steps,
+                forbidden_rows,
+                duals=duals,
+                pi_f=pi_f,
+                benefit=params.M,
+                epsilon=params.epsilon,
+                improving_only=params.zeta_detour_ladder_improving_only,
+                deadline=deadline,
+            )
+            if col != rt_col and col not in known_set
+        )
+        return replace(
+            rt_result, shifted_columns=rt_shifts, wall_s=time.perf_counter() - started,
+        )
     model = cost_model(graph.cfg, params)
     max_routes = (
         params.columns_per_flight

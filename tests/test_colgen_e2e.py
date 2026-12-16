@@ -1540,17 +1540,30 @@ def test_colgen_fixed_claims_walls_respected_and_no_claims_unchanged(monkeypatch
 
     row_index = RowIndex()
     row_index.register_terminal(hub)
-    mid_cell_row = next(
-        row for row in seed1.claims if row.kind == "cell" and row.level == 0 and row.cell_coord not in {fg1.dest_cell}
+    mid_cell_row = min(
+        (
+            row
+            for row in seed1.claims
+            if row.kind == "cell" and row.level == 0 and row.cell_coord not in {fg1.dest_cell}
+        ),
+        key=lambda r: (r.step, r.cell_coord),
     )
     # Wall-filtered seed_column finds a wall-free route without evicting the unblocked nominal seed cache (M4).
     wall_free_seed1 = seed_column(fg1, cfg, forbidden_rows={mid_cell_row})
     assert mid_cell_row not in wall_free_seed1.claims
     assert fg1._search_cache.seed_columns == (seed1,)
     assert fg1._search_cache.seed_delay_certified is True
-    partial_term_row = next(row for row in seed1.claims if row.kind == "term")
-    dwell_wall_row = next(
-        row for row in seed2.claims if row.kind == "cell" and row.level == -1 and row.cell_coord == fg2.dest_cell
+    partial_term_row = min(
+        (row for row in seed1.claims if row.kind == "term"),
+        key=lambda r: r.step,
+    )
+    dwell_wall_row = min(
+        (
+            row
+            for row in seed2.claims
+            if row.kind == "cell" and row.level == -1 and row.cell_coord == fg2.dest_cell
+        ),
+        key=lambda r: r.step,
     )
     fixed_rows = (frozenset({mid_cell_row}), frozenset({partial_term_row}), frozenset({dwell_wall_row}))
     forbidden_expected = {mid_cell_row, dwell_wall_row}
@@ -1775,3 +1788,264 @@ def test_colgen_round_trip_scenarios_plan_verify_and_compare_to_astar(scenario_n
     cg_cost = sum(intent.cost for intent in colgen.accepted)
     as_cost = sum(intent.cost for intent in astar.accepted)
     assert cg_cost > 0.0 and as_cost > 0.0
+
+
+def test_zeta_colgen_round_trip_modes_overflight_walls_and_guards():
+    """Zeta* CG solves round trips across forward12/hex12, respects walls, allows 100 m overflight, and enforces H1/H2."""
+    from freespace_sim.planner.colgen.network import RowKey
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+
+    hub = Terminal("zeta_rt_hub", capacity=2, radius=180.0)
+    cfg = SimConfig(
+        planner="colgen",
+        dt_s=4.0,
+        nominal_speed_mps=30.0,
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+        turnaround_s=16.0,
+        max_ground_delay_s=100.0,
+        max_detour_factor=2.5,
+    )
+    statics = [((0.0, 0.0, 0.0), hub)]
+    pad = (960.0, 0.0, 0.0)
+    reqs = [
+        FlightRequest(1, (0.0, 0.0, 0.0), pad, 0.0, origin_terminal=hub, return_to_origin=True),
+        FlightRequest(2, (0.0, 0.0, 0.0), pad, 0.0, origin_terminal=hub, return_to_origin=True),
+        # 100 m cruise overflight directly across the parked customer pad at (960, 0) (Option B).
+        FlightRequest(3, (960.0, -360.0, 0.0), (960.0, 360.0, 0.0), 48.0, return_to_origin=False),
+    ]
+    common = dict(
+        connection_mode="hex12",
+        lattice_distance_bound=True,
+        hub_distance=True,
+        expire_history=True,
+        history_dominance=True,
+        strong_history_dominance=True,
+        history_group_skips=True,
+        merge_equivalent_histories=True,
+        merge_shorter_histories=True,
+        backend="compiled",
+        compiled_loop=True,
+        compiled_history=True,
+        route_coverage_cache=True,
+        compiled_route_coverage=True,
+        native_state_index=True,
+        leg_cache=True,
+        persistent_timing_cache=True,
+        arrival_snap_s=1.0,
+        speed_fraction=0.05,
+        early_return=True,
+    )
+    f12_opts = ZetaOptions(
+        **common,
+        forward_cruise=True,
+        traversal="best_first",
+        lazy_successors=True,
+        queue_destination_check=True,
+        endpoint_dp_check=True,
+    )
+    hex12_opts = ZetaOptions(
+        **common,
+        forward_cruise=False,
+        traversal="best_first",
+        lazy_successors=True,
+        queue_destination_check=True,
+        endpoint_dp_check=True,
+    )
+    params = ColGenParams(solver="highs", n_pricing_workers=0, max_iterations=50, time_limit_s=60.0)
+
+    for opts in (f12_opts, hex12_opts):
+        res = solve_zeta(reqs, cfg, statics, params, options=opts)
+        assert res.stats["served"] == 3
+        assert res.stats["termination_reason"] in ("converged", "lp_gap")
+        assert verify.find_interflight_conflict(list(res.intents.values()), cfg, statics) is None
+        assert res.intents[3].ground_delay_s == 0.0
+        assert max(res.intents[1].ground_delay_s, res.intents[2].ground_delay_s) > 0.0
+        for fid in (1, 2):
+            assert res.columns[fid].is_round_trip
+            assert res.intents[fid].leg_starts
+            assert any(r.kind == "cell" and r.level == -1 for r in res.columns[fid].claims)
+
+    # Compact forward_dp check + fixed_claims walls (level=-1 pad dwell, level=0 cruise, partial vs full term).
+    dp_opts = ZetaOptions(
+        **common,
+        forward_cruise=True,
+        traversal="forward_dp",
+        lazy_successors=False,
+        queue_destination_check=False,
+        endpoint_dp_check=False,
+    )
+    compact_cfg = replace(cfg, max_ground_delay_s=24.0)
+    compact_reqs = [
+        FlightRequest(1, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, origin_terminal=hub, return_to_origin=True),
+        FlightRequest(2, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 112.0, origin_terminal=hub, return_to_origin=True),
+    ]
+    res_dp = solve_zeta(compact_reqs, compact_cfg, statics, params, options=dp_opts)
+    assert res_dp.stats["served"] == 2
+    assert verify.find_interflight_conflict(list(res_dp.intents.values()), compact_cfg, statics) is None
+
+    c1 = res_dp.columns[1]
+    pad_m1_wall = min(
+        (r for r in c1.claims if r.kind == "cell" and r.level == -1),
+        key=lambda r: r.step,
+    )
+    partial_term = RowKey.term(hub.id, 0)
+    saturated_term = RowKey.term(hub.id, 1)
+    fixed_claims = (
+        frozenset({pad_m1_wall, partial_term, saturated_term}),
+        frozenset({saturated_term}),
+    )
+    res_walls = solve_zeta(
+        compact_reqs, compact_cfg, statics, params, options=f12_opts, fixed_claims=fixed_claims,
+    )
+    assert res_walls.stats["served"] == 2
+    assert all(
+        col.claims.isdisjoint({pad_m1_wall, saturated_term}) for col in res_walls.master.columns
+    )
+    assert verify.find_interflight_conflict(list(res_walls.intents.values()), compact_cfg, statics) is None
+
+    # Pure one-way solve_zeta emits zero level = -1 rows.
+    one_way_res = solve_zeta([reqs[2]], cfg, statics, params, options=f12_opts)
+    assert one_way_res.stats["served"] == 1
+    assert all(
+        not (r.kind == "cell" and r.level == -1)
+        for col in one_way_res.master.columns
+        for r in col.claims
+    )
+
+    # H2: time_buffer_s > hover_time_s + column_dwell_s translates and verifies cleanly.
+    cfg_h2 = replace(cfg, time_buffer_s=40.0, max_ground_delay_s=48.0)
+    reqs_h2 = [
+        FlightRequest(1, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, return_to_origin=True),
+        FlightRequest(2, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 140.0, return_to_origin=True),
+    ]
+    res_h2 = solve_zeta(reqs_h2, cfg_h2, (), replace(params, max_iterations=15), options=f12_opts)
+    assert res_h2.stats["served"] == 2
+    assert verify.find_interflight_conflict(list(res_h2.intents.values()), cfg_h2) is None
+
+    # H1: hub-destination round trip is refused cleanly.
+    hub_dest = Terminal("zeta_rt_dest_hub", capacity=2, radius=180.0)
+    with pytest.raises(NotImplementedError, match="non-terminal customer destination"):
+        solve_zeta(
+            [
+                FlightRequest(
+                    9, (0.0, 0.0, 0.0), (960.0, 0.0, 0.0), 0.0,
+                    origin_terminal=hub, dest_terminal=hub_dest, return_to_origin=True,
+                )
+            ],
+            cfg,
+            [*statics, ((960.0, 0.0, 0.0), hub_dest)],
+            params,
+            options=f12_opts,
+        )
+
+    # M-B: single-leg parked_since_s and pad_hold_after_s holds are refused cleanly in Zeta CG.
+    for hold_req in (
+        FlightRequest(10, (0.0, 0.0, 0.0), pad, 16.0, parked_since_s=0.0),
+        FlightRequest(11, (0.0, 0.0, 0.0), pad, 0.0, pad_hold_after_s=60.0),
+    ):
+        with pytest.raises(NotImplementedError, match="parked_since_s or pad_hold_after_s"):
+            solve_zeta([hold_req], cfg, (), params, options=f12_opts)
+
+    # L1: colgen_full_cohort refuses --zeta-seed zeta_fcfs on round trips while accepting astar_fcfs.
+    from experiments.colgen_full_cohort import prepare_zeta_seeds
+
+    with pytest.raises(ValueError, match="zeta_fcfs only supports one-way"):
+        prepare_zeta_seeds("zeta_fcfs", reqs[:2], cfg, statics, params, f12_opts)
+    _, astar_seeds, astar_info = prepare_zeta_seeds(
+        "astar_fcfs", reqs[:2], cfg, statics, params, f12_opts,
+    )
+    assert astar_seeds and astar_info["seeded_flights"] >= 1
+    assert all(c.is_round_trip for cols in astar_seeds.values() for c in cols)
+
+    # M-A & M-C: dual-independent hold subgraphs stay bounded under hub congestion,
+    # time_buffer_s=24 settles strictly, and time_buffer_s=40 turnaround_s=0 reports
+    # decomposition_gap rather than merge_uncertainty when merge_error_bound == 0.
+    from freespace_sim.planner.colgen.network import RowIndex, build_flight_graph
+    from freespace_sim.planner.colgen.zeta import ZetaGraph, price_zeta
+    from freespace_sim.planner.colgen.zeta_solver import _settled
+
+    congested_pads = [
+        (960.0, 0.0, 0.0),
+        (600.0, 700.0, 0.0),
+        (-500.0, 800.0, 0.0),
+        (900.0, -600.0, 0.0),
+    ]
+    congested_reqs = [
+        FlightRequest(
+            i, (0.0, 0.0, 0.0), congested_pads[i % 4],
+            8.0 * i, origin_terminal=hub, return_to_origin=True,
+        )
+        for i in range(1, 7)
+    ]
+    congested_res = solve_zeta(
+        congested_reqs, replace(cfg, max_ground_delay_s=80.0), statics,
+        replace(params, max_iterations=15), options=replace(hex12_opts, max_expansions=25_000),
+    )
+    assert congested_res.stats["served"] >= 5
+    assert verify.find_interflight_conflict(
+        list(congested_res.intents.values()), cfg, statics,
+    ) is None
+
+    ri = RowIndex()
+    cfg_tb24 = replace(cfg, time_buffer_s=24.0, max_ground_delay_s=16.0)
+    fg_tb24 = build_flight_graph(
+        FlightRequest(1, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, return_to_origin=True),
+        cfg_tb24, (), params,
+    )
+    zg_tb24 = ZetaGraph(fg_tb24, cfg_tb24, ri, f12_opts)
+    assert zg_tb24._round_trip is not None and zg_tb24._round_trip.strict_step_split
+    pr_tb24 = price_zeta(
+        zg_tb24, {RowKey.cell((1, 0), 0, 8): 25.0}, params.M, params,
+    )
+    assert _settled(pr_tb24, params.epsilon)
+    assert len(zg_tb24._round_trip._ret_hold_subgraphs) <= (
+        zg_tb24._round_trip.max_rb - zg_tb24._round_trip.min_rb + 1
+    )
+
+    # Detour micro-ladders (PR 181) on round trips: shifted columns re-derive the return step
+    # through full canonicalization and survive pool IPC packing intact.
+    from freespace_sim.planner.colgen.objective import cost_model
+    from freespace_sim.planner.colgen.zeta import can_shift_column_steps
+    from freespace_sim.planner.colgen.zeta_pool import _pack_wire_pricing_result
+
+    ladder_params = replace(params, zeta_detour_ladder_steps=2)
+    pr_ladder = price_zeta(zg_tb24, {}, 0.0, ladder_params)
+    rt_anchor = pr_ladder.column
+    assert rt_anchor is not None and rt_anchor.is_round_trip
+    assert not can_shift_column_steps(zg_tb24, rt_anchor, zg_tb24.intent(rt_anchor), 0, 1)
+    assert pr_ladder.shifted_columns
+    ladder_model = cost_model(cfg_tb24, ladder_params)
+    for sh_col in pr_ladder.shifted_columns:
+        assert sh_col.is_round_trip and sh_col.cell_path == rt_anchor.cell_path
+        assert zg_tb24.canonical_column(sh_col, ladder_model) == sh_col
+    packed = _pack_wire_pricing_result(pr_ladder)
+    unpacked = packed.unpack() if hasattr(packed, "unpack") else packed
+    assert unpacked.shifted_columns == pr_ladder.shifted_columns
+
+    cfg_tb40_t0 = replace(cfg, time_buffer_s=40.0, turnaround_s=0.0, max_ground_delay_s=16.0)
+    fg_tb40_t0 = build_flight_graph(
+        FlightRequest(
+            1, (0.0, 0.0, 0.0), (240.0, 0.0, 0.0), 0.0,
+            return_to_origin=True, turnaround_s=0.0,
+        ),
+        cfg_tb40_t0, (), replace(params, max_air_overrun_hops=1),
+    )
+    zg_tb40_t0 = ZetaGraph(fg_tb40_t0, cfg_tb40_t0, ri, f12_opts)
+    rt_t0 = zg_tb40_t0._round_trip
+    assert rt_t0 is not None and not rt_t0.strict_step_split
+    seed_t0 = zg_tb40_t0.seed_columns(params)[0]
+    overlap_duals = {
+        r: 40.0
+        for r in seed_t0.claims
+        if r.kind == "cell" and r.level == 0 and rt_t0.min_ret_step <= r.step <= rt_t0.max_out_step
+    }
+    pr_t0 = price_zeta(
+        zg_tb40_t0, overlap_duals, params.M - (seed_t0.delay_s + 5.0), params,
+        known_columns=[seed_t0],
+    )
+    if not pr_t0.complete and pr_t0.merge_error_bound == 0.0 and pr_t0.reason != "improving_column":
+        assert pr_t0.reason != "merge_uncertainty"

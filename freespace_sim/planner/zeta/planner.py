@@ -204,6 +204,8 @@ def _saturated_rows(
     row_index: RowIndex,
     deadline: float | None = None,
     scope: _ClaimScope | None = None,
+    *,
+    ground_pad_rows: bool = False,
 ) -> frozenset[RowKey]:
     """Count live buffered reservations once per flight and block saturated rows.
 
@@ -219,6 +221,7 @@ def _saturated_rows(
     - row_index (RowIndex): capacity of each cell or terminal row.
     - deadline (float | None): cooperative cutoff checked between volume conversions.
     - scope (_ClaimScope | None): the leg's claimable region; None reads the whole ledger.
+    - ground_pad_rows (bool): when True, also convert ``level = -1`` customer-pad ground holds.
 
     Return
     --------
@@ -234,9 +237,19 @@ def _saturated_rows(
                 and volume.terminal_id not in protected):
             # A cylinder without a matching wall must retain its spatial footprint.
             volume = replace(volume, terminal_id=None)
-        reservations[flight_id].update(volume_claims(
-            volume, cfg, row_index=row_index, protected_terminal_ids=protected,
-        ))
+        if ground_pad_rows:
+            claims = volume_claims(
+                volume,
+                cfg,
+                row_index=row_index,
+                protected_terminal_ids=protected,
+                ground_pad_rows=True,
+            )
+        else:
+            claims = volume_claims(
+                volume, cfg, row_index=row_index, protected_terminal_ids=protected,
+            )
+        reservations[flight_id].update(claims)
     _check_deadline(deadline)
     loads = Counter(row for claims in reservations.values() for row in claims)
     return frozenset(row for row, load in loads.items() if load >= row_index.cap(row))
@@ -351,8 +364,15 @@ class ZetaPlanner:
                 fg, cfg, row_index, options=self.params.options,
                 endpoint_validator=lambda intent: _reservation_clear(intent, req, ledger, cfg),
             )
-            forbidden = _saturated_rows(ledger, cfg, catalog, row_index, deadline,
-                                        _claim_scope(graph))
+            forbidden = _saturated_rows(
+                ledger,
+                cfg,
+                catalog,
+                row_index,
+                deadline,
+                _claim_scope(graph),
+                ground_pad_rows=fg.ground_pad_rows,
+            )
             result = search(
                 graph, {}, SearchSettings(model=cost_model(cfg, self.params)),
                 forbidden_rows=forbidden, deadline=deadline,

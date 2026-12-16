@@ -236,6 +236,8 @@ def _rebuild_shifted_column(
 ) -> Column:
     """Reconstruct one shifted Column from its anchor and cached fast-shifted RowKeys."""
     anchor = anchors[anchor_idx]
+    if anchor.is_round_trip:
+        raise RuntimeError("round-trip columns cannot be rebuilt from a shift manifest")
     cache_key = (anchor_idx, delta_steps)
     claims = claims_cache.get(cache_key)
     if claims is None:
@@ -280,7 +282,8 @@ def _pack_wire_pricing_result(result: ZetaPricingResult) -> ZetaPricingResult | 
     for col in result.shifted_columns:
         key = (col.level, col.origin_lane_idx, col.dest_lane_idx, col.cell_path)
         anchor_idx = anchor_lookup.get(key)
-        if anchor_idx is not None:
+        # Round-trip shifts re-derive the return step, so they never travel as a manifest.
+        if anchor_idx is not None and not col.is_round_trip and not anchors[anchor_idx].is_round_trip:
             anchor = anchors[anchor_idx]
             delta_steps = col.departure_step - anchor.departure_step
             cache_key = (anchor_idx, delta_steps)
@@ -430,8 +433,11 @@ def _build_seed_columns_internal(
             for shift in range(1, params.seed_ladder_steps + 1):
                 if deadline is not None and time.perf_counter() >= deadline:
                     break
-                departure = primary_raw.departure_step + shift * params.seed_ladder_stride
-                column = graph.canonical_column(replace(primary_raw, departure_step=departure), model)
+                delta_steps = shift * params.seed_ladder_stride
+                departure = primary_raw.departure_step + delta_steps
+                if departure < base_step or departure > latest_step:
+                    continue
+                column = graph.shift_seed_column(primary_raw, delta_steps, model)
                 if column is None or column in seen or not column.claims.isdisjoint(forbidden_rows):
                     continue
                 base_idx = _intern_base(column, True)
@@ -732,26 +738,15 @@ def _load_known_columns(
     """
     if isinstance(columns, _WireKnownColumns):
         unpacked: list[Column] = []
-        canon = graph._canonical
         if columns.seed_wire is not None:
             seed_res, seed_certs = columns.seed_wire.unpack_with_certified()
             for col, is_cert in zip(seed_res.columns, seed_certs, strict=True):
                 if is_cert:
-                    canon[
-                        (
-                            col.flight_id, col.departure_step, col.level,
-                            col.origin_lane_idx, col.dest_lane_idx, col.cell_path, model,
-                        )
-                    ] = _route(col)
+                    graph.cache_certified_column(col, model)
                 unpacked.append(col)
         for col, is_cert in zip(columns.extra_columns, columns.extra_certified, strict=True):
             if is_cert:
-                canon[
-                    (
-                        col.flight_id, col.departure_step, col.level,
-                        col.origin_lane_idx, col.dest_lane_idx, col.cell_path, model,
-                    )
-                ] = _route(col)
+                graph.cache_certified_column(col, model)
             unpacked.append(col)
         if extend and existing is not None:
             existing.extend(unpacked)
@@ -852,7 +847,9 @@ def _worker_main(
                 wire_or_result: Any = wire_result
                 hit_deadline = seed_result.reason == "deadline"
             else:
-                had_topology = hasattr(graph_obj, "_forward_topology")
+                had_topology = hasattr(graph_obj, "_forward_topology") or bool(
+                    getattr(graph_obj, "_rt_topology_built", False)
+                )
                 load_started = time.perf_counter()
                 known_by_flight[flight_id] = _load_known_columns(
                     graph_obj, columns, extend, cached_model, known_by_flight.get(flight_id),
@@ -865,7 +862,10 @@ def _worker_main(
                     deadline=deadline,
                 )
                 if was_cold:
-                    if not had_topology and hasattr(graph_obj, "_forward_topology"):
+                    has_topology = hasattr(graph_obj, "_forward_topology") or bool(
+                        getattr(graph_obj, "_rt_topology_built", False)
+                    )
+                    if not had_topology and has_topology:
                         build_s += float(priced.topology_setup_s)
                     if not isinstance(columns, _WireKnownColumns):
                         build_s += float(priced.incumbent_setup_s)

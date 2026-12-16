@@ -14,19 +14,13 @@ structure             rebuilt                   shared by             dense?
 `PreparedTopology`    once per **graph**        all threads, readonly CSR, ~100 KB/flight
 `PreparedRows`        once per **graph**        all threads, readonly **no tables**
 `PreparedForbidden`   once per **repair call**  that call             bitset over row ids
-`PricingWorkspace`    once per **thread**       nobody -- caller-owned dense, largest flight
 ===================== ========================= ===================== ==================
 
-Two consequences worth stating outright, because they are the reason for the shape:
-
-* **Nothing per-graph is O(cells x steps).** A density flight reaches ~3k cells over ~1.2k
-  steps, so a dense per-graph row table would be ~14 MB and 4,636 of them would be ~65 GB.
-  :class:`PreparedRows` therefore *numbers* rows arithmetically and stores no table at all;
-  the only dense array is the de-duplication stamp, which lives in the per-**thread**
-  workspace and is sized to the largest single flight.
-* **The kernel allocates nothing.** Every mutable buffer is owned by the caller and passed
-  in, so threads reuse arenas instead of churning them -- the allocator residue a per-flight
-  allocate-and-free leaves behind is a property of allocating per flight, not of the search.
+**Nothing per-graph is O(cells x steps).** A density flight reaches ~3k cells over ~1.2k
+steps, so a dense per-graph row table would be ~14 MB and 4,636 of them would be ~65 GB.
+:class:`PreparedRows` therefore *numbers* rows arithmetically and stores no table at all.
+The Python wrappers in :mod:`.dp_kernel` manage the mutable search buffers passed to the
+compiled kernels.
 
 Row numbering, which the kernel and :func:`prepare_forbidden` both depend on::
 
@@ -59,9 +53,15 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from ...config import SimConfig
     from .network import FlightGraph
     from .objective import CostModel
-    from .pricing import DualView
+    from .pricing import DualView, _PrefixSeries
+    from .translate import Column
 
 Cell = tuple[int, int]
+_OriginData = tuple[
+    dict[Cell, int], tuple[tuple[int | None, Cell, int], ...], dict[int | None, float],
+    frozenset[Cell], dict[Cell, int],
+]
+_PaidEntries = tuple[tuple[int, int, float], ...]
 
 # Sentinel for "no path to any destination".  Deliberately not INT32_MAX: the kernel
 # evaluates ``step + 1 + rev_remaining[cell] > max_step`` and INT32_MAX would overflow that
@@ -428,9 +428,8 @@ class PreparedRows:
     """Arithmetic numbering of every capacity row this flight can claim.
 
     Deliberately holds **no table**. ``row_of_cell``/``row_of_term`` are closed-form, so
-    the whole structure is a handful of scalars plus the endpoint discs -- which is what
-    lets thousands of graphs stay resident while the only dense array (the kernel's
-    de-duplication stamp, sized ``n_rows``) lives once per thread.
+    the whole structure is a handful of scalars plus the endpoint discs. Storage scales
+    with endpoint geometry rather than cells times clock steps.
 
     ``step0``/``n_steps`` bound the clock generously rather than exactly: a row id must
     exist for every step any endpoint window can reach, including the padding
@@ -791,29 +790,12 @@ def prepare_forbidden(
 
 @dataclass(frozen=True, slots=True)
 class PreparedDuals:
-    """One iteration's row prices, in this flight's row numbering.
+    """Per-flight copies of the cumulative prices used by visit-window queries.
 
-    Mirrors :class:`pricing.DualView`'s **two** structures, and it has to be two rather
-    than one for a reason that is easy to get wrong: a window query and an exact claim cost
-    are not the same arithmetic.
-
-    * ``series_*`` are the dense per-resource prefix sums a visit-window query subtracts,
-      exactly as ``DualView.visit_cost`` does. O(1), and bit-identical because it is the
-      same two floats subtracted.
-    * ``row_id``/``row_value`` are the **exact per-row prices**, sorted for binary search,
-      mirroring ``DualView._duals``. Deriving a single row's price from the prefix sums
-      instead -- ``prefix[k+1] - prefix[k]`` -- would *not* be bit-identical, because
-      ``(a + v) - a != v`` in floating point, and ``claim_cost`` sums precisely these
-      values. A dense array is not an option: 5M rows would be 40 MB per flight.
-
-    Rebuilt once per **flight**, not once per sweep: :func:`prepare_duals` is called from
-    ``pricing._best_column_compiled`` on every pricing task. It walks the resources this
-    flight owns, so its cost is O(this flight's rows), not O(flights x materialized rows);
-    see the loop for why that stays bit-identical to the global scan it replaces.
+    Original row prices remain in ``DualView``. Root correction arrays copy only the
+    individual prices they need; these prefix sums preserve ``DualView.visit_cost``'s
+    exact subtraction order.
     """
-
-    row_id: np.ndarray = field(repr=False, default_factory=lambda: np.empty(0, np.int64))
-    row_value: np.ndarray = field(repr=False, default_factory=lambda: np.empty(0, np.float64))
 
     # Series table, shared by cells and terminals.  -1 means "no dual anywhere on this
     # resource", which the reference spells as a missing dict entry.
@@ -826,12 +808,6 @@ class PreparedDuals:
     offsets_lo: int = 0
     offsets_hi: int = 0
     max_negative_credit: float = 0.0
-    # Duals on a resource this flight owns but at a step outside its numbering.  Expected
-    # to be zero: every row this flight can claim lies within `[min_step - pad, max_step +
-    # pad]` by construction, so an out-of-range dual is on a row it cannot claim and
-    # dropping it is a no-op.  Counted anyway, because "expected zero" and "checked zero"
-    # differ exactly when it matters.
-    n_out_of_range: int = 0
 
     def range_sum(self, series: int, start: int, stop: int) -> float:
         """Sum a prefix series over ``[start, stop)`` — the arithmetic of ``_PrefixSeries``.
@@ -886,28 +862,9 @@ class PreparedDuals:
             visit_step + self.offsets_hi + 1,
         )
 
-    def row_cost(self, row: int) -> float:
-        """Exact price of one row id via binary search, mirroring ``DualView._duals``.
-
-        Parameters
-        ------------
-        - row (int): the row id to price.
-
-        Return
-        --------
-        - output (float): the exact per-row dual, or 0.0 when the row carries no dual.
-        """
-
-        if row < 0 or self.row_id.shape[0] == 0:
-            return 0.0
-        position = int(np.searchsorted(self.row_id, row))
-        if position < self.row_id.shape[0] and int(self.row_id[position]) == row:
-            return float(self.row_value[position])
-        return 0.0
-
 
 def prepare_duals(
-    view,
+    view: DualView,
     fg: FlightGraph,
     topology: PreparedTopology,
     rows: PreparedRows,
@@ -921,15 +878,14 @@ def prepare_duals(
 
     Parameters
     ------------
-    - view (DualView): the iteration's duals; its private series/step mappings are copied.
+    - view (DualView): the iteration's duals; its private cumulative-price series are copied.
     - fg (FlightGraph): the flight's graph, for its terminal endpoint ids.
     - topology (PreparedTopology): supplies the cell interning.
     - rows (PreparedRows): the row numbering the restated prices are keyed in.
 
     Return
     --------
-    - output (PreparedDuals): the per-flight duals (series table + sorted exact rows) with
-      an ``n_out_of_range`` count, expected zero.
+    - output (PreparedDuals): read-only cumulative prices and resource indices for this flight.
     """
 
     cell_index = {
@@ -948,24 +904,16 @@ def prepare_duals(
     cell_series = np.full(topology.n_cells, -1, dtype=np.int32)
     term_series = np.full(max(rows.n_terminals, 0), -1, dtype=np.int32)
 
-    def add_series(prefix_series) -> int:
+    def add_series(prefix_series: _PrefixSeries) -> int:
+        """Copy one resource's existing cumulative sums into the shared arrays."""
         slot = len(series_first)
         series_first.append(int(prefix_series.first_step))
         series_prefix.extend(float(v) for v in prefix_series.prefix)
         series_start.append(len(series_prefix))
         return slot
 
-    # Driven from THIS FLIGHT'S resources, for the same reason the exact-row loop below is:
-    # walking a global mapping and filtering bounds a once-per-flight cost by the master's
-    # active-resource count instead of by the flight.  `_cell`/`_terminal` is a separate
-    # mapping from `_cell_steps`/`_terminal_steps`, so a test that pins one says nothing
-    # about the other -- both must be driven from the flight.
-    #
-    # Slot assignment therefore follows this flight's cell numbering, not the global dict's
-    # order.  That is layout, not arithmetic: a slot is only ever reached through
-    # `cell_series[index]` / `term_series[slot]`, and each resource's prefix array is summed
-    # independently inside `_prefix_series`, so no float is added to a different float. The
-    # parity gate is what proves it.
+    # Keep packing proportional to this flight's resources. Copy the stored prefix
+    # values rather than recomputing sums, whose rounding affects pricing ties.
     for cell, index in cell_index.items():
         prefix_series = view._cell.get((cell, 0))
         if prefix_series is not None:
@@ -975,46 +923,7 @@ def prepare_duals(
         if prefix_series is not None:
             term_series[slot] = add_series(prefix_series)
 
-    # Walk THIS FLIGHT'S resources and look each one up, rather than walking anything
-    # global.  This loop runs once per FLIGHT (`pricing._best_column_compiled` calls it per
-    # pricing task), so anything global in it is multiplied by the flight count.
-    #
-    # Iterating the global step buckets and filtering through `cell_index` is NOT enough: it
-    # drops the row scan to a RESOURCE scan, but the bound is still the master's
-    # active-resource count, so the cost still grows with the batch while the flight stays
-    # the same size. Driven from `cell_index` the bound is `topology.n_cells`: a property of
-    # this flight alone.
-    #
-    # Same pairs, and therefore the same `PreparedDuals`: `DualView` accumulates its step
-    # buckets in the same pass and the same order as the flat mapping, so the values are the
-    # identical floats; the kept set is the same one stated from the other side (the
-    # `level != 0` skip becomes the literal 0 in the lookup key, since a flight's cells are
-    # numbered at one level); and `pairs.sort()` normalizes the order, which is total
-    # because `row_of_cell` and `row_of_term` occupy disjoint ranges and each is injective
-    # in `(index, step)`.
-    pairs: list[tuple[int, float]] = []
-    n_out_of_range = 0
-    for cell_coord, index in cell_index.items():
-        for step, value in view._cell_steps.get((cell_coord, 0), ()):
-            row = rows.row_of_cell(index, step)
-            if row < 0:
-                n_out_of_range += 1
-                continue
-            pairs.append((row, float(value)))
-    # Driven from `term_slot`, which holds at most this flight's two endpoints, rather than
-    # from every terminal that carries a dual.
-    for terminal_id, slot in term_slot.items():
-        for step, value in view._terminal_steps.get(terminal_id, ()):
-            row = rows.row_of_term(slot, step)
-            if row < 0:
-                n_out_of_range += 1
-                continue
-            pairs.append((row, float(value)))
-    pairs.sort()
-
     prepared = PreparedDuals(
-        row_id=np.asarray([r for r, _v in pairs], dtype=np.int64),
-        row_value=np.asarray([v for _r, v in pairs], dtype=np.float64),
         cell_series=cell_series,
         term_series=term_series,
         series_first=np.asarray(series_first, dtype=np.int32),
@@ -1023,33 +932,13 @@ def prepare_duals(
         offsets_lo=int(view.offsets[0]),
         offsets_hi=int(view.offsets[1]),
         max_negative_credit=float(view.max_negative_credit),
-        n_out_of_range=n_out_of_range,
     )
     for array in (
-        prepared.row_id, prepared.row_value, prepared.cell_series, prepared.term_series,
+        prepared.cell_series, prepared.term_series,
         prepared.series_first, prepared.series_start, prepared.series_prefix,
     ):
         array.setflags(write=False)
     return prepared
-
-
-def visit_row_ids(rows: PreparedRows, cell_index: int, visit_step: int, offsets) -> list[int]:
-    """Row ids one centre visit claims — the row-id image of ``pricing._visit_claims``.
-
-    Parameters
-    ------------
-    - rows (PreparedRows): the row numbering to resolve ids in.
-    - cell_index (int): interned index of the visited cell.
-    - visit_step (int): clock step of the visit.
-    - offsets (tuple[int, int]): inclusive ``(lo, hi)`` window applied around ``visit_step``.
-
-    Return
-    --------
-    - output (list[int]): the claimed row ids; entries may be -1 where a step is unnumbered.
-    """
-
-    lo, hi = offsets
-    return [rows.row_of_cell(cell_index, visit_step + o) for o in range(lo, hi + 1)]
 
 
 # ------------------------------------------------------------------- completion envelope
@@ -1123,8 +1012,12 @@ class PricingPreparation:
         self._root_claims: dict[tuple[int, int | None], frozenset[RowKey]] | None = (
             {} if retain_root_claims else None
         )
+        self._paid_entries: dict[frozenset[RowKey], _PaidEntries] = {}
 
-    def check(self, fg, cfg, view, benefit, pi_f, model, forbidden_rows):
+    def check(
+        self, fg: FlightGraph, cfg: SimConfig, view: DualView, benefit: float,
+        pi_f: float, model: CostModel, forbidden_rows: AbstractSet[RowKey],
+    ) -> None:
         """Reject accidental reuse across different pricing subproblems."""
         if not (
             fg is self.fg and cfg is self.cfg and view is self.view
@@ -1134,28 +1027,30 @@ class PricingPreparation:
             raise ValueError("pricing preparation belongs to another subproblem")
 
     @property
-    def topology_rows(self):
+    def topology_rows(self) -> tuple[PreparedTopology, PreparedRows]:
         """Use the existing immutable per-graph topology and row packing."""
         if self._topology_rows is None:
             self._topology_rows = prepared_for(self.fg, self.cfg)
         return self._topology_rows
 
     @property
-    def duals(self):
+    def duals(self) -> PreparedDuals:
         """Pack current duals once without changing prefix-sum arithmetic."""
         if self._duals is None:
             self._duals = prepare_duals(self.view, self.fg, *self.topology_rows)
         return self._duals
 
     @property
-    def forbidden(self):
+    def forbidden(self) -> PreparedForbidden:
         """Pack this call's exclusions once, preserving unmapped-row detection."""
         if self._forbidden is None:
             topology, rows = self.topology_rows
             self._forbidden = prepare_forbidden(self.forbidden_rows, self.fg, rows, topology)
         return self._forbidden
 
-    def envelopes(self, incumbent, deadline):
+    def envelopes(
+        self, incumbent: tuple[float, Column] | None, deadline: float | None,
+    ) -> CompletionEnvelopes:
         """Start fresh incumbent-dependent bounds over shared fixed calculations."""
         from .pricing import _check_deadline
 
@@ -1171,7 +1066,7 @@ class PricingPreparation:
             self._completion = result
         return result
 
-    def origin_data(self, topology):
+    def origin_data(self, topology: PreparedTopology) -> _OriginData:
         """Memoize root geometry; pruning and class interning remain stage-local."""
         if self._origin_data is None:
             self._origin_data = _prepare_origin_data(self.fg, self.cfg, topology)
@@ -1181,7 +1076,7 @@ class PricingPreparation:
         """Evaluate current unpriced starts; GPU preparation may retain their fixed geometry."""
         return tuple(build())
 
-    def origin_claims(self, departure):
+    def origin_claims(self, departure: int) -> frozenset[RowKey]:
         """Reuse each departure's unchanged endpoint reservation across search stages."""
         if departure not in self._origin_claims:
             self._origin_claims[departure] = pricing_endpoint_claims(
@@ -1230,6 +1125,32 @@ class PricingPreparation:
             if self._root_claims is not None:
                 self._root_claims[key] = claims
         return claims
+
+    def paid_entries(self, paid: frozenset[RowKey], topology: PreparedTopology) -> _PaidEntries:
+        """Pack a starting claim set's cell prices once across search stages.
+
+        Parameters
+        ------------
+        - paid (frozenset[RowKey]): full active starting claim set used for dominance.
+        - topology (PreparedTopology): supplies the same cell numbering as the roots.
+
+        Return
+        --------
+        - output (_PaidEntries): ordered (cell index, step, original price) entries for
+          cell claims at level zero; terminal claims cannot overlap cruise visits.
+        """
+        cached = self._paid_entries.get(paid)
+        if cached is None:
+            cell_index = self.origin_data(topology)[0]
+            # Keep full claim sets as cache keys and stage-local dominance classes.
+            # Filtering them before interning would merge distinct reference states.
+            cached = tuple(
+                (cell_index[row.cell_coord], int(row.step), float(self.view.row_cost(row)))
+                for row in sorted(paid)
+                if row.kind == "cell" and row.level == 0 and row.cell_coord in cell_index
+            )
+            self._paid_entries[paid] = cached
+        return cached
 
 
 class CompletionEnvelopes:
@@ -1818,7 +1739,7 @@ class EnvelopeArena:
     incumbent mid-sweep and envelopes arrive one pause at a time. A dense
     ``n_variants x (max_air_hops + 2)`` allocation would be ~28 MB on a density flight
     whose surviving variant count is usually in the single digits, so the arena doubles
-    instead — the same geometric policy ``PricingWorkspace`` uses, for the same reason.
+    instead as new entries arrive.
 
     ``start[v] < 0`` means "not built", and the kernel treats that as a hard stop
     (``STATUS_NEED_ENVELOPE``) rather than as "no bound": guessing would be pruning
@@ -1940,8 +1861,22 @@ class PreparedVariants:
         return int(self.departure_step.shape[0])
 
 
-def _prepare_origin_data(fg, cfg, topology):
-    """Collect fixed root geometry, leaving incumbent-dependent gates to each stage."""
+def _prepare_origin_data(
+    fg: FlightGraph, cfg: SimConfig, topology: PreparedTopology,
+) -> _OriginData:
+    """Collect fixed root geometry, leaving incumbent-dependent gates to each stage.
+
+    Parameters
+    ------------
+    - fg (FlightGraph): origin and destination options for this flight.
+    - cfg (SimConfig): geometry and speed used to price origin legs.
+    - topology (PreparedTopology): cell numbering used by the compiled search.
+
+    Return
+    --------
+    - output (_OriginData): cell indices, origin options, origin-leg durations,
+      destination cells and an empty remaining-distance memo.
+    """
     from .pricing import _destination_options, _fold_leg_s, _origin_options
 
     cell_index = {
@@ -2019,7 +1954,8 @@ def prepare_variants(
     - forbidden_rows (frozenset): rows a root may not claim; such roots are dropped.
     - envelopes (CompletionEnvelopes | None): the ``can_compete`` root gate, or ``None``.
     - keep_roots (frozenset[tuple[int, int]] | None): allowlist of roots, or ``None`` for all.
-    - preparation (PricingPreparation | None): shared preparation for this fixed problem.
+    - preparation (PricingPreparation | None): reuse fixed prices across search stages;
+      ``None`` creates a context for this call alone.
     - screen_departure (Callable[[int], bool] | None): optional conservative departure
       gate before claim construction; False must exclude every continuation at that start.
 
@@ -2030,7 +1966,7 @@ def prepare_variants(
     """
 
     from .objective import DELAY_MODEL
-    from .pricing import _RECOMPUTE_EPS, _distance_lower_bound, _visit_claims
+    from .pricing import _RECOMPUTE_EPS, _distance_lower_bound
 
     if not (topology.ok and rows.ok):
         return PreparedVariants(
@@ -2038,14 +1974,17 @@ def prepare_variants(
         )
     if model is None:
         model = DELAY_MODEL
-    if preparation is not None:
+    if preparation is None:
+        preparation = PricingPreparation(
+            fg, cfg, view, benefit=benefit, pi_f=pi_f, model=model,
+            forbidden_rows=forbidden_rows,
+        )
+    else:
         preparation.check(fg, cfg, view, benefit, pi_f, model, forbidden_rows)
     w_ground, w_air = model.ground_weight, model.air_weight
-    offsets = view.offsets
 
     cell_index, origin_options, origin_leg_by_lane, destination_cells, distance_cache = (
-        _prepare_origin_data(fg, cfg, topology)
-        if preparation is None else preparation.origin_data(topology)
+        preparation.origin_data(topology)
     )
 
     def remaining_distance(cell: Cell) -> int:
@@ -2081,8 +2020,7 @@ def prepare_variants(
             if start_upper_bound < cost_cutoff - _RECOMPUTE_EPS:
                 prefiltered += 1
                 continue
-        origin_claims = (pricing_endpoint_claims(fg, cfg, origin=True, step=departure_step)
-                         if preparation is None else preparation.origin_claims(departure_step))
+        origin_claims = preparation.origin_claims(departure_step)
         if not origin_claims.isdisjoint(forbidden_rows):
             continue
         def legal_starts():
@@ -2098,26 +2036,18 @@ def prepare_variants(
                     continue
                 yield lane_idx, cell, index, start_step, distance_to_go
 
-        starts_here = (legal_starts() if preparation is None else
-                       preparation.legal_starts(departure_step, topology, legal_starts))
+        starts_here = preparation.legal_starts(departure_step, topology, legal_starts)
         for lane_idx, cell, index, start_step, distance_to_go in starts_here:
             if keep_roots is not None and (
                 departure_step, -1 if lane_idx is None else int(lane_idx)
             ) not in keep_roots:
                 continue
-            if preparation is None:
-                start_claims = origin_claims | _visit_claims(cell, 0, start_step, offsets)
-                if not start_claims.isdisjoint(forbidden_rows):
-                    continue
-                start_dual_cost = view.claim_cost(start_claims)
-                origin_paid_rows = view.active_claims(start_claims)
-            else:
-                root_price = preparation.root_price(
-                    departure_step, lane_idx, origin_claims, cell, start_step
-                )
-                if root_price is None:
-                    continue
-                start_dual_cost, origin_paid_rows = root_price
+            root_price = preparation.root_price(
+                departure_step, lane_idx, origin_claims, cell, start_step
+            )
+            if root_price is None:
+                continue
+            start_dual_cost, origin_paid_rows = root_price
             if envelopes is not None and not envelopes.can_compete(
                 departure_step,
                 lane_idx,
@@ -2150,15 +2080,10 @@ def prepare_variants(
     paid_step: list[int] = []
     paid_value: list[float] = []
     for paid in paid_rows_by_class:
-        for row in sorted(paid):
-            if row.kind != "cell" or row.level != 0:
-                continue
-            index = cell_index.get(row.cell_coord)
-            if index is None:
-                continue
+        for index, step, value in preparation.paid_entries(paid, topology):
             paid_cell.append(index)
-            paid_step.append(int(row.step))
-            paid_value.append(float(view.row_cost(row)))
+            paid_step.append(step)
+            paid_value.append(value)
         paid_start.append(len(paid_cell))
 
     return PreparedVariants(
@@ -2201,76 +2126,3 @@ def pricing_endpoint_claims(fg, cfg, *, origin: bool, step: int):
     from .pricing import _endpoint_claims
 
     return _endpoint_claims(fg, cfg, origin=origin, step=step, timing_steps=0)
-
-
-class PricingWorkspace:
-    """Caller-owned scratch for one compiled pricing call.
-
-    **Owned by the caller, never allocated inside the kernel.** That is the single
-    decision that makes flight-parallel pricing cheap: one workspace per thread, reused
-    across every flight it prices, so the per-flight allocate-and-free churn that leaves
-    a large allocator residue never happens -- cheaper than recycling worker *processes*
-    to shed that residue after the fact.
-
-    Growth is **geometric**, never exact-fit: a powers-of-two ladder removes most resize
-    waste, whereas an exact-fit policy re-allocates on nearly every flight because label
-    counts vary by orders of magnitude between them.
-    """
-
-    __slots__ = ("stamp", "stamp_gen", "claim_scratch", "_n_rows", "_n_claims")
-
-    def __init__(self) -> None:
-        """Start empty; :meth:`ensure` sizes the buffers on first use."""
-        self.stamp = np.zeros(0, dtype=np.int32)
-        # Generation stamping instead of clearing: a claim set is a few hundred rows out
-        # of millions, so zeroing the array per sink would dominate the sink itself.
-        self.stamp_gen = 0
-        self.claim_scratch = np.zeros(0, dtype=np.int32)
-        self._n_rows = 0
-        self._n_claims = 0
-
-    @staticmethod
-    def _grow(current: int, needed: int) -> int:
-        """Smallest doubling of ``current`` (floored at 1024) that reaches ``needed``."""
-        size = max(current, 1024)
-        while size < needed:
-            size <<= 1
-        return size
-
-    def ensure(self, n_rows: int, n_claims: int) -> None:
-        """Size the buffers for one flight, keeping whatever is already large enough.
-
-        Parameters
-        ------------
-        - n_rows (int): row count this flight needs the de-duplication stamp to cover.
-        - n_claims (int): largest claim-set size this flight needs scratch for.
-
-        Return
-        --------
-        - output (None): grows ``stamp``/``claim_scratch`` in place when too small; a grown
-          stamp resets ``stamp_gen`` to 0 since the fresh array reads as all-unseen.
-        """
-
-        if n_rows > self._n_rows:
-            self._n_rows = self._grow(self._n_rows, n_rows)
-            self.stamp = np.zeros(self._n_rows, dtype=np.int32)
-            # A fresh array is all zeros, so restart stamping rather than carrying a
-            # generation that would read as "already seen" on every row.
-            self.stamp_gen = 0
-        if n_claims > self._n_claims:
-            self._n_claims = self._grow(self._n_claims, n_claims)
-            self.claim_scratch = np.zeros(self._n_claims, dtype=np.int32)
-
-    def next_generation(self) -> int:
-        """Advance the stamp, clearing only when int32 would wrap."""
-
-        self.stamp_gen += 1
-        if self.stamp_gen >= (1 << 31) - 1:
-            self.stamp.fill(0)
-            self.stamp_gen = 1
-        return self.stamp_gen
-
-    @property
-    def n_rows_capacity(self) -> int:
-        """Current allocated row capacity of the de-duplication stamp."""
-        return self._n_rows

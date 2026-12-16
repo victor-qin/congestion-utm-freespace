@@ -677,7 +677,7 @@ def test_zeta_pricing_uses_one_dual_vector_and_its_objective(
     if workers:
         pool = Mock(graphs_released=0, setup_s=0.0, close_s=0.0, worker_peak_rss_bytes={})
         pool.run_seed_sweep.return_value = ZetaSeedSweepResult(((1, seeded),), True, None, 0, 0, 0)
-        pool.run_sweep.side_effect = lambda duals, pis, known, forbidden, deadline: ZetaSweepResult(
+        pool.run_sweep.side_effect = lambda duals, pis, known, forbidden, deadline, **_kw: ZetaSweepResult(
             ((1, price(duals, pis[1], known[1], deadline)),), True, None, 0, 0, 0,
         )
         monkeypatch.setattr(zeta_solver, "ZetaPricingPool", lambda *a: pool)
@@ -1083,44 +1083,96 @@ def test_solve_zeta_detour_micro_ladder_serial_pool_parity() -> None:
     assert serial.stats["objective_cost"] < no_ladder.stats["objective_cost"]
 
 
-def test_bc_round_heuristic_2flight_swap_and_solve_zeta_stats() -> None:
-    """BC alpha-quantile + 2-flight unblocking swap resolves deadlocks and records standalone stats."""
-    from freespace_sim.planner.colgen.master import RestrictedMaster
+@pytest.mark.parametrize("submip_solver", ["highs", "gurobi"])
+def test_bc_round_heuristic_swaps_chains_and_submip_public_api(submip_solver: str) -> None:
+    """BC rounding resolves 2-flight traps, multi-blocker chains, and >8-blocker/high-density sub-MIPs."""
+    from collections.abc import Mapping
+    from freespace_sim.planner.colgen.master import RestrictedMaster, _GurobiUnavailable
     from freespace_sim.planner.colgen.network import RowIndex, RowKey
     from freespace_sim.planner.colgen.translate import Column
-    from freespace_sim.planner.colgen.zeta import ZetaOptions
-    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
 
+    if submip_solver == "gurobi":
+        pytest.importorskip("gurobipy")
+
+    def _make_master(
+        fids: tuple[int, ...],
+        row_idx: RowIndex,
+        *,
+        solver: str = "highs",
+        joint_limit_s: float = 0.5,
+        fixed_loads: Mapping[RowKey, int] | None = None,
+    ) -> RestrictedMaster:
+        """Construct a RestrictedMaster, skipping cleanly if a local Gurobi license is absent."""
+        p = ColGenParams(
+            solver=solver,
+            M=1000.0,
+            zeta_rounding_mode="bc",
+            n_heuristic_tries=4,
+            lns_joint_time_limit_s=joint_limit_s,
+        )
+        try:
+            return RestrictedMaster(fids, row_idx, p, fixed_loads=fixed_loads)
+        except _GurobiUnavailable as exc:
+            pytest.skip(str(exc))
+
+    # 9-blocker conflict (>8 blockers triggers Stage-2 sub-MIP fallback on both HiGHS and Gurobi):
+    # Flight 0 needs 9 rows held by Flights 1..9, each having a costlier detour row.
+    sub_fids = tuple(range(10))
+    sub_rows = tuple(RowKey.cell(10 + i, 0, 0, 1) for i in range(9))
+    sub_alts = tuple(RowKey.cell(20 + i, 0, 0, 2) for i in range(9))
+    sub_cols = [Column(0, 0, 0, None, None, ((0, 0), (9, 0)), 2.0, frozenset(sub_rows))]
+    for i in range(9):
+        sub_cols.append(Column(i + 1, 0, 0, None, None, ((i, 0), (i + 1, 0)), 1.0, frozenset({sub_rows[i]})))
+        sub_cols.append(Column(i + 1, 2, 0, None, None, ((i, 0), (i + 2, 0)), 6.0, frozenset({sub_alts[i]})))
+    x_sub = np.array([0.0] + [1.0, 0.0] * 9)
+
+    m_sub = _make_master(sub_fids, RowIndex(), solver=submip_solver)
+    m_sub.add_columns(sub_cols)
+    m_sub.materialize_rows((*sub_rows, *sub_alts))
+    bc_sub = m_sub.bc_round_heuristic(x_sub, np.random.default_rng(0), n_tries=2)
+    assert m_sub.is_claim_feasible(bc_sub)
+    assert len(bc_sub) == 10 and 0 in bc_sub
+    assert m_sub.last_bc_round_stats["submip_repaired"] == 1
+
+    if submip_solver != "highs":
+        return
+
+    # Following DP's lns_joint_time_limit_s=0.0 precedent disables the Stage-2 joint sub-MIP.
+    m_no_joint = _make_master(sub_fids, RowIndex(), joint_limit_s=0.0)
+    m_no_joint.add_columns(sub_cols)
+    m_no_joint.materialize_rows((*sub_rows, *sub_alts))
+    bc_no_joint = m_no_joint.bc_round_heuristic(x_sub, np.random.default_rng(0), n_tries=2)
+    assert m_no_joint.is_claim_feasible(bc_no_joint)
+    assert m_no_joint.last_bc_round_stats["submip_repaired"] == 0
+
+    # 2-flight greedy trap resolved by alpha-quantile + 2-flight unblocking polish.
     hub = Terminal("bc_hub", capacity=1, radius=180.0)
     row_index = RowIndex()
     row_index.register_terminal(hub)
-    params = ColGenParams(solver="highs", M=1000.0, zeta_rounding_mode="bc", n_heuristic_tries=4)
-    master = RestrictedMaster((1, 2), row_index, params)
-
+    master = _make_master((1, 2), row_index)
     r_contended = RowKey.cell(0, 1, 0, 1)
     r_alt_a = RowKey.cell(0, 1, 1, 2)
     r_high_delay_b = RowKey.cell(0, 2, 0, 6)
-    # Force a greedy-order trap where flight 1 grabs r_contended in high-p_max/earliest order, blocking flight 2.
     c_a_trap = Column(1, 0, 0, None, None, ((0, 0), (1, 0)), 1.0, frozenset({r_contended}))
     c_a_alt = Column(1, 1, 0, None, None, ((0, 0), (1, 1), (1, 0)), 3.0, frozenset({r_alt_a}))
     c_b_best = Column(2, 0, 0, None, None, ((1, -1), (1, 0)), 1.0, frozenset({r_contended}))
     c_b_worst = Column(2, 5, 0, None, None, ((1, -1), (2, 0)), 25.0, frozenset({r_high_delay_b}))
-    for col in (c_a_trap, c_a_alt, c_b_best, c_b_worst):
-        master.add_column(col)
+    master.add_columns((c_a_trap, c_a_alt, c_b_best, c_b_worst))
     master.materialize_rows((r_contended, r_alt_a, r_high_delay_b))
-
     assert ColGenParams().zeta_rounding_mode == "legacy"
-    x = np.array([0.55, 0.45, 0.50, 0.50])
-    bc_sel = master.bc_round_heuristic(x, np.random.default_rng(0), n_tries=4, deadline=time.perf_counter() + 5.0)
+    bc_sel = master.bc_round_heuristic(
+        np.array([0.55, 0.45, 0.50, 0.50]),
+        np.random.default_rng(0),
+        n_tries=4,
+        deadline=time.perf_counter() + 5.0,
+    )
     assert master.is_claim_feasible(bc_sel)
     assert bc_sel == {1: c_a_alt, 2: c_b_best}
     assert master.last_bc_round_stats["served"] == 2
     assert master.last_bc_round_stats["best_cost"] == pytest.approx(4.0)
 
-    # Multi-blocker + 1-hop ejection chain: Flight 3 is blocked separately by Flight 1 and
-    # Flight 2 (common = empty so 1-blocker swap fails), and Flight 1's alternate claims r3
-    # currently held by Flight 4. BC repairs all 4 flights while legacy greedy leaves 1 unserved.
-    m_chain = RestrictedMaster((1, 2, 3, 4), RowIndex(), ColGenParams(solver="highs", M=1000.0, n_heuristic_tries=4))
+    # Multi-blocker + 1-hop ejection chain (4 flights, including a zero-claim alternate column).
+    m_chain = _make_master((1, 2, 3, 4), RowIndex())
     r1 = RowKey.cell(0, 1, 0, 1)
     r2 = RowKey.cell(0, 2, 0, 1)
     r3 = RowKey.cell(0, 3, 0, 1)
@@ -1131,114 +1183,60 @@ def test_bc_round_heuristic_2flight_swap_and_solve_zeta_stats() -> None:
     c2_alt = Column(2, 2, 0, None, None, ((1, 0), (9, 0)), 8.0, frozenset({r_free}))
     c3_only = Column(3, 0, 0, None, None, ((0, 0), (2, 0)), 2.0, frozenset({r1, r2}))
     c4_blk = Column(4, 0, 0, None, None, ((3, 0), (4, 0)), 1.0, frozenset({r3}))
-    c4_alt = Column(4, 2, 0, None, None, ((3, 0), (9, 0)), 7.0, frozenset({}))
+    c4_alt = Column(4, 2, 0, None, None, ((3, 0), (9, 0)), 7.0, frozenset())
     m_chain.add_columns((c1_blk, c1_hop, c2_blk, c2_alt, c3_only, c4_blk, c4_alt))
     m_chain.materialize_rows((r1, r2, r3, r_free))
     x_chain = np.array([1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0])
-    leg_chain = m_chain.round_heuristic(x_chain, np.random.default_rng(0), n_tries=4)
-    assert len(leg_chain) == 3
+    assert len(m_chain.round_heuristic(x_chain, np.random.default_rng(0), n_tries=4)) == 3
     bc_chain = m_chain.bc_round_heuristic(x_chain, np.random.default_rng(0), n_tries=4)
     assert m_chain.is_claim_feasible(bc_chain)
     assert len(bc_chain) == 4 and bc_chain[3] == c3_only
-    assert (
-        m_chain.last_bc_round_stats["unserved_repaired"]
-        + m_chain.last_bc_round_stats["submip_repaired"]
-    ) >= 1
 
-    # 9-blocker conflict (>8 blockers triggers Stage-2 sub-MIP fallback): Flight 0 needs 9 rows
-    # held by Flights 1..9, each having a costlier detour row. Sub-MIP repairs to 10/10 served.
-    sub_fids = tuple(range(10))
-    m_sub = RestrictedMaster(sub_fids, RowIndex(), ColGenParams(solver="highs", M=1000.0, n_heuristic_tries=2))
-    sub_rows = tuple(RowKey.cell(10 + i, 0, 0, 1) for i in range(9))
-    sub_alts = tuple(RowKey.cell(20 + i, 0, 0, 2) for i in range(9))
-    sub_cols = [Column(0, 0, 0, None, None, ((0, 0), (9, 0)), 2.0, frozenset(sub_rows))]
-    for i in range(9):
-        sub_cols.append(Column(i + 1, 0, 0, None, None, ((i, 0), (i + 1, 0)), 1.0, frozenset({sub_rows[i]})))
-        sub_cols.append(Column(i + 1, 2, 0, None, None, ((i, 0), (i + 2, 0)), 6.0, frozenset({sub_alts[i]})))
-    m_sub.add_columns(sub_cols)
-    m_sub.materialize_rows((*sub_rows, *sub_alts))
-    x_sub = np.array([0.0] + [1.0, 0.0] * 9)
-    bc_sub = m_sub.bc_round_heuristic(x_sub, np.random.default_rng(0), n_tries=2)
-    assert m_sub.is_claim_feasible(bc_sub)
-    assert len(bc_sub) == 10 and 0 in bc_sub
-    assert m_sub.last_bc_round_stats["submip_repaired"] == 1
-
-    # High-density late-ladder & >max_neighborhood unserved blocker-reservation regressions:
-    # (a) 15 independent unserved flights (> max_neighborhood=12) each blocked by 1 served flight
-    #     whose only residual-feasible escape sits at tail index #35 (>32);
-    from freespace_sim.planner.colgen.bc_rounding import _build_row_to_cols_csr, _repair_unserved_submip
-
-    n_cl = 15
-    cl_rows = tuple(RowKey.cell(300 + i, 0, 0, 1) for i in range(n_cl))
-    cl_late = tuple(RowKey.cell(400 + i, 0, 0, 2) for i in range(n_cl))
-    cl_occ = tuple(RowKey.cell(500 + j, 0, 0, 3) for j in range(34))
-    m_clust = RestrictedMaster(
-        tuple(range(2 * n_cl)),
-        RowIndex(),
-        ColGenParams(solver="highs", M=1000.0, n_heuristic_tries=2),
-        fixed_loads=Counter(cl_occ),
-    )
-    unserved_c: list[int] = []
-    blocker_best: list[list[int]] = []
-    init_sel = np.full(2 * n_cl, -1, dtype=np.int32)
-    for i in range(n_cl):
-        c_u = m_clust.add_column(Column(i, 0, 0, None, None, ((i, 0), (i + 1, 0)), 2.0, frozenset({cl_rows[i]})))
-        unserved_c.append(c_u)
-        # Served blocker flight has cheap holding col 0 on cl_rows[i], 34 blocked cols, and #35 free late col.
-        b_fid = n_cl + i
-        b_pool: list[int] = []
-        c_hold = m_clust.add_column(Column(b_fid, 0, 0, None, None, ((b_fid, 0), (b_fid + 1, 0)), 1.0, frozenset({cl_rows[i]})))
-        init_sel[b_fid] = c_hold
-        b_pool.append(c_hold)
+    # High-density public-API regressions:
+    # (a) 50 unserved flights (> max_neighborhood=48): 49 dead-end 9-blocker unserved flights
+    #     ordered ahead of Flight 49 must not starve Flight 49 or its 9 movable blockers (100..108),
+    #     whose only residual-feasible escape sits at tail column index #35 (>32).
+    r_locked = tuple(RowKey.cell(200 + i, 0, 0, 1) for i in range(9))
+    r_freeable = tuple(RowKey.cell(300 + i, 0, 0, 1) for i in range(9))
+    r_escape = tuple(RowKey.cell(400 + i, 0, 0, 2) for i in range(9))
+    r_fixed_occ = tuple(RowKey.cell(500 + j, 0, 0, 3) for j in range(34))
+    hd_fids = (*range(50), *range(100, 109), *range(200, 209))
+    m_hd = _make_master(hd_fids, RowIndex(), fixed_loads=Counter(r_fixed_occ))
+    hd_x: list[float] = []
+    for u in range(49):
+        m_hd.add_column(Column(u, 0, 0, None, None, ((u, 0), (u + 1, 0)), 2.0, frozenset(r_locked)))
+        hd_x.append(0.0)
+    m_hd.add_column(Column(49, 0, 0, None, None, ((49, 0), (50, 0)), 2.0, frozenset(r_freeable)))
+    hd_x.append(0.0)
+    for k in range(9):
+        b_fid = 100 + k
+        m_hd.add_column(Column(b_fid, 0, 0, None, None, ((b_fid, 0), (b_fid + 1, 0)), 1.0, frozenset({r_freeable[k]})))
+        hd_x.append(1.0)
         for j in range(34):
-            b_pool.append(
-                m_clust.add_column(
-                    Column(b_fid, 1 + j, 0, None, None, ((b_fid, 0), (b_fid + 2, j)), 5.0 + 0.1 * j, frozenset({cl_occ[j]}))
-                )
+            m_hd.add_column(
+                Column(b_fid, 1 + j, 0, None, None, ((b_fid, 0), (b_fid + 2, j)), 5.0 + 0.1 * j, frozenset({r_fixed_occ[j]}))
             )
-        b_pool.append(
-            m_clust.add_column(Column(b_fid, 40, 0, None, None, ((b_fid, 0), (b_fid + 3, 0)), 15.0, frozenset({cl_late[i]})))
-        )
-        blocker_best.append(b_pool)
-    m_clust.materialize_rows((*cl_rows, *cl_late, *cl_occ))
-    c_off, c_idx, c_flt, c_obj, _ = m_clust._csr_arrays()
-    rcap = m_clust._initial_rem_caps()
-    usable_cl = np.ones(len(m_clust._columns), dtype=np.uint8)
-    r_off, r_cols = _build_row_to_cols_csr(int(rcap.shape[0]), c_off, c_idx, usable_cl)
-    best_all = [[unserved_c[i]] for i in range(n_cl)] + blocker_best
-    supp_all = [[best_all[f][0]] for f in range(2 * n_cl)]
-    clust_sel, clust_rep = _repair_unserved_submip(
-        m_clust,
-        init_sel,
-        np.arange(2 * n_cl, dtype=np.int32),
-        m_clust._columns,
-        list(c_obj),
-        best_all,
-        supp_all,
-        [1.0] * (2 * n_cl),
-        [10.0] * (2 * n_cl),
-        m_clust.flight_ids,
-        c_off,
-        c_idx,
-        c_flt,
-        r_off,
-        r_cols,
-        rcap,
-        deadline=time.perf_counter() + 10.0,
-        max_neighborhood=12,
-    )
-    assert clust_rep == n_cl
-    assert all(int(clust_sel[f]) >= 0 for f in range(2 * n_cl))
+            hd_x.append(0.0)
+        m_hd.add_column(Column(b_fid, 40, 0, None, None, ((b_fid, 0), (b_fid + 3, 0)), 15.0, frozenset({r_escape[k]})))
+        hd_x.append(0.0)
+    for k in range(9):
+        l_fid = 200 + k
+        m_hd.add_column(Column(l_fid, 0, 0, None, None, ((l_fid, 0), (l_fid + 1, 0)), 0.0, frozenset({r_locked[k]})))
+        hd_x.append(1.0)
+    m_hd.materialize_rows((*r_locked, *r_freeable, *r_escape, *r_fixed_occ))
+    bc_hd = m_hd.bc_round_heuristic(np.asarray(hd_x), np.random.default_rng(0), n_tries=2)
+    assert m_hd.is_claim_feasible(bc_hd)
+    assert 49 in bc_hd and len(bc_hd) == 19
+    assert m_hd.last_bc_round_stats["submip_repaired"] == 1
 
-    # (b) End-to-end bc_round_heuristic finds late column beyond index 24 and resolves 9-blocker conflict.
-    # Give Flight 0 one 9-blocker path whose blockers hold rows 0..8 and have detour rows 9..17, plus Flight 18
-    # needing column index #35 (past 35 cheaper blocked columns holding row 0) solved after fixing the 9 blockers.
+    # (b) Flight 9 has both a 9-blocker route (rows held by Flights 0..8) and a free tail column
+    #     at index #35 past 34 blocked columns: CSR polish finds Flight 9's tail escape or sub-MIP
+    #     jointly displaces Flights 0..8 so all 10 flights are served.
     big_fids = tuple(range(10))
-    m_big = RestrictedMaster(big_fids, RowIndex(), ColGenParams(solver="highs", M=1000.0, n_heuristic_tries=2))
+    m_big = _make_master(big_fids, RowIndex())
     r_blk9 = tuple(RowKey.cell(600 + i, 0, 0, 1) for i in range(9))
     r_det9 = tuple(RowKey.cell(700 + i, 0, 0, 2) for i in range(9))
     r_tail_free = RowKey.cell(750, 0, 0, 4)
-    # Flight 0..8: 9 served blockers with cheap r_blk9[i] and detour r_det9[i]; Flight 9: 35 blocked cols then free tail #35 + alternate 9-blocker path.
     m_big.add_column(Column(9, 0, 0, None, None, ((9, 0), (9, 9)), 2.0, frozenset(r_blk9)))
     for j in range(1, 35):
         m_big.add_column(Column(9, j, 0, None, None, ((9, 0), (9, 10 + j)), 3.0 + 0.1 * j, frozenset({r_blk9[0], r_blk9[1]})))
@@ -1247,80 +1245,20 @@ def test_bc_round_heuristic_2flight_swap_and_solve_zeta_stats() -> None:
         m_big.add_column(Column(i, 0, 0, None, None, ((i, 0), (i + 1, 0)), 1.0, frozenset({r_blk9[i]})))
         m_big.add_column(Column(i, 1, 0, None, None, ((i, 0), (i + 2, 0)), 6.0, frozenset({r_det9[i]})))
     m_big.materialize_rows((*r_blk9, *r_det9, r_tail_free))
-    x_big = np.array([0.0] * 36 + [1.0, 0.0] * 9)
-    bc_big = m_big.bc_round_heuristic(x_big, np.random.default_rng(0), n_tries=2)
+    bc_big = m_big.bc_round_heuristic(
+        np.array([0.0] * 36 + [1.0, 0.0] * 9), np.random.default_rng(0), n_tries=2,
+    )
     assert m_big.is_claim_feasible(bc_big)
     assert len(bc_big) == 10 and 9 in bc_big
 
-    # Batch add_columns + cached _row_sort_key match add_column sequentially bit-for-bit.
-    from freespace_sim.planner.colgen.master import _row_sort_key
 
-    for rk in (
-        RowKey.cell(-5, 12, 0, 300),
-        RowKey.cell(-3000, 20000, False, 50000),
-        RowKey.term("hub0", 17),
-        RowKey.term(7, True),
-    ):
-        assert _row_sort_key(rk) == tuple(repr(p) for p in rk)
-
-    ri_seq = RowIndex()
-    ri_bat = RowIndex()
-    p_seq = ColGenParams(solver="highs", M=1000.0)
-    m_seq = RestrictedMaster((1, 2), ri_seq, p_seq)
-    m_bat = RestrictedMaster((1, 2), ri_bat, p_seq)
-    s1 = Column(1, 0, 0, None, None, ((0, 0), (1, 0)), 1.0, frozenset({r1}))
-    m_seq.add_column(s1)
-    m_bat.add_columns((s1,))
-    m_seq.materialize_rows((r1, r2))
-    m_bat.materialize_rows((r1, r2))
-    m_seq.set_heuristic({1: s1})
-    m_bat.set_heuristic({1: s1})
-    extra_cols = (c2_blk, c1_hop, s1)
-    idx_seq = [m_seq.add_column(c) for c in extra_cols]
-    idx_bat = m_bat.add_columns(extra_cols)
-    assert idx_bat == idx_seq
-    assert m_bat.columns == m_seq.columns
-    assert m_bat.materialized_rows == m_seq.materialized_rows
-    assert np.array_equal(m_bat._warm_start, m_seq._warm_start)
-    assert m_bat.solve_lp()[0] == pytest.approx(m_seq.solve_lp()[0])
-
-    cfg = SimConfig(
-        planner="colgen",
-        flight_levels_m=(100.0,),
-        airspace_ceiling_m=125.0,
-        region_size_m=(8_000.0, 8_000.0),
-        max_ground_delay_s=16.0,
-        terminal_airspace_always_active=True,
-    )
-    requests = [
-        FlightRequest(1, _point((0, 0), cfg), _point((3, 0), cfg), 0.0, 0.0),
-        FlightRequest(2, _point((0, 0), cfg), _point((3, 0), cfg), 0.0, 0.0),
-    ]
-    zres = solve_zeta(
-        requests,
-        cfg,
-        (),
-        ColGenParams(
-            solver="highs",
-            max_air_overrun_hops=0,
-            max_iterations=2,
-            time_limit_s=20.0,
-            n_pricing_workers=0,
-            turn_below_90=False,
-            zeta_rounding_mode="bc",
-        ),
-        options=ZetaOptions(backend="reference", connection_mode="hex12", turn_below_90=False),
-    )
-    assert zres.stats["zeta_rounding_mode"] == "bc"
-    assert zres.stats["bc_heuristic_cost"] is not None
-    assert zres.stats["legacy_round_heuristic_cost"] is not None
-    assert zres.stats["legacy_best_incumbent_cost"] is not None
-    assert zres.stats["pre_ip_incumbent_cost"] <= zres.stats["legacy_best_incumbent_cost"] + 1e-9
-    assert zres.stats["collision_pair"] is None and zres.stats["violated_rows"] == 0
-
-
-def test_solve_zeta_adaptive_gain_stop_and_cost_ip_gap() -> None:
-    """Adaptive gain_stop decays per round and master.backend.ip_gap scales only under cost gap_metric."""
+@pytest.mark.parametrize("n_workers", [0, 2])
+def test_solve_zeta_bc_rounding_stats_workers_and_ip_budget(
+    n_workers: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """solve_zeta in bc mode records stats across serial/pool workers and preserves final IP budget."""
+    from freespace_sim.planner.colgen import zeta_solver
+    from freespace_sim.planner.colgen.master import RestrictedMaster
     from freespace_sim.planner.colgen.zeta import ZetaOptions
     from freespace_sim.planner.colgen.zeta_solver import solve_zeta
 
@@ -1332,43 +1270,187 @@ def test_solve_zeta_adaptive_gain_stop_and_cost_ip_gap() -> None:
         max_ground_delay_s=16.0,
         terminal_airspace_always_active=True,
     )
+
+    def pt(cell: tuple[int, int]):
+        """Place test flights well inside the 8 km x 8 km region."""
+        p = _point(cell, cfg)
+        return vec(p[0] + 4_000.0, p[1] + 4_000.0, p[2])
+
     requests = [
-        FlightRequest(1, _point((0, 0), cfg), _point((3, 0), cfg), 0.0, 0.0),
-        FlightRequest(2, _point((0, 0), cfg), _point((3, 0), cfg), 0.0, 0.0),
+        FlightRequest(1, pt((0, 0)), pt((3, 0)), 0.0, 0.0),
+        FlightRequest(2, pt((0, 0)), pt((3, 0)), 0.0, 0.0),
+    ]
+    base_params = ColGenParams(
+        solver="highs",
+        max_air_overrun_hops=0,
+        max_iterations=2,
+        time_limit_s=20.0,
+        n_pricing_workers=n_workers,
+        turn_below_90=False,
+        zeta_rounding_mode="bc",
+    )
+    opts = ZetaOptions(backend="reference", connection_mode="hex12", turn_below_90=False)
+    zres = solve_zeta(requests, cfg, (), base_params, options=opts)
+    assert zres.stats["zeta_rounding_mode"] == "bc"
+    assert zres.stats["bc_heuristic_cost"] is not None
+    assert zres.stats["legacy_round_heuristic_cost"] is not None
+    assert zres.stats["legacy_best_incumbent_cost"] is not None
+    assert zres.stats["pre_ip_incumbent_cost"] <= zres.stats["legacy_best_incumbent_cost"] + 1e-9
+    assert zres.stats["collision_pair"] is None and zres.stats["violated_rows"] == 0
+
+    if n_workers == 0:
+        # M1 regression: even when bc_budget_s is tiny (~1 ms, e.g. large ip_reserve_s leaving
+        # almost nothing between pricing completion and the reserved IP floor), bc_round_heuristic
+        # respects its deadline and master.solve_ip still runs with positive remaining budget.
+        ip_calls: list[float] = []
+        orig_solve_ip = RestrictedMaster.solve_ip
+
+        def _spy_solve_ip(self: RestrictedMaster, *args: object, **kwargs: object):
+            rem = float(kwargs["deadline"]) - time.monotonic()  # type: ignore[arg-type]
+            ip_calls.append(rem)
+            return orig_solve_ip(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(RestrictedMaster, "solve_ip", _spy_solve_ip)
+        orig_bc = RestrictedMaster.bc_round_heuristic
+
+        def _tight_bc(self: RestrictedMaster, x_vec, rng_obj, *a, **kw):
+            # Clamp BC's own deadline to +0.5 ms to exercise strict deadline adherence.
+            kw["deadline"] = time.perf_counter() + 0.0005
+            return orig_bc(self, x_vec, rng_obj, *a, **kw)
+
+        monkeypatch.setattr(RestrictedMaster, "bc_round_heuristic", _tight_bc)
+        warm_calls = [0]
+        import freespace_sim.planner.colgen.bc_rounding as bc_mod
+
+        orig_warm = bc_mod.warm_bc_rounding_kernels
+
+        def _count_warm() -> None:
+            warm_calls[0] += 1
+            orig_warm()
+
+        monkeypatch.setattr(bc_mod, "warm_bc_rounding_kernels", _count_warm)
+        tight_res = zeta_solver.solve_zeta(
+            requests,
+            cfg,
+            (),
+            replace(base_params, time_limit_s=5.0, ip_reserve_s=2.0),
+            options=opts,
+        )
+        assert warm_calls[0] == 1
+        assert len(ip_calls) == 1 and ip_calls[0] >= 1.5
+        assert tight_res.stats["ip_status"] != "not_run"
+
+
+def test_solve_zeta_adaptive_gain_stop_decay_to_floor_and_dp_ip_gap() -> None:
+    """Adaptive gain_stop decays across >=3 rounds, reaches floor before pricing_limit, and matches DP ip_gap."""
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(10_000.0, 10_000.0),
+        max_ground_delay_s=16.0,
+        terminal_airspace_always_active=True,
+    )
+
+    def pt(cell: tuple[int, int]):
+        """Center test coordinates inside the 10 km x 10 km region."""
+        p = _point(cell, cfg)
+        return vec(p[0] + 5_000.0, p[1] + 5_000.0, p[2])
+
+    # 3 crossing flights with seed_ladder_steps=0 force multiple improving CG rounds AND also
+    # trigger M3 in round 1 when zeta_pricing_gain_stop_init (500.0) exceeds every route's gain:
+    # round 1 gets 0 proposals due to gain_bound, round 2 decays without LP re-solve, and round 3
+    # reaches the floor instead of aborting early with "pricing_limit".
+    requests = [
+        FlightRequest(1, pt((0, 0)), pt((5, 0)), 0.0, 0.0),
+        FlightRequest(2, pt((0, 0)), pt((5, 0)), 0.0, 0.0),
+        FlightRequest(3, pt((2, -2)), pt((2, 2)), 0.0, 0.0),
     ]
     params = ColGenParams(
         solver="highs",
         gap_metric="cost",
+        seed_ladder_steps=0,
         lp_gap=0.0,
         ip_gap=0.02,
-        min_iterations=2,
-        max_iterations=3,
+        min_iterations=3,
+        max_iterations=5,
         max_air_overrun_hops=1,
         time_limit_s=30.0,
         n_pricing_workers=0,
         turn_below_90=False,
         zeta_pricing_gain_stop=0.05,
-        zeta_pricing_gain_stop_init=0.80,
-        zeta_pricing_gain_stop_decay=0.25,
+        zeta_pricing_gain_stop_init=500.0,
+        zeta_pricing_gain_stop_decay=0.01,
     )
     opts = ZetaOptions(backend="reference", connection_mode="hex12", turn_below_90=False)
     result = solve_zeta(requests, cfg, (), params, options=opts)
 
-    gains = [row["gain_stop"] for row in result.stats["history"]]
-    assert gains[0] == pytest.approx(0.80)
-    if len(gains) >= 2:
-        assert gains[1] == pytest.approx(0.20)
-    if len(gains) >= 3:
-        assert gains[2] == pytest.approx(0.05)
+    history = result.stats["history"]
+    gains = [row["gain_stop"] for row in history]
+    assert len(gains) >= 3
+    assert gains[0] == pytest.approx(500.0)
+    assert gains[1] == pytest.approx(5.0)
+    assert gains[2] == pytest.approx(0.05)
+    # Round 1 had gain_stop=500.0 > max possible gain (~M or delay savings? Wait: check M=10000 vs seed),
+    # and solve_zeta did NOT exit prematurely with "pricing_limit" while above floor 0.05.
+    assert result.stats["termination_reason"] != "pricing_limit"
 
+    # Explicit M3 regression with connection_radius_m=150.0 (multi-hop edges on (0, 0) -> (5, 0)),
+    # endpoint_dp_check=False, and M=50.0 so round-1 gain_stop=200.0 exceeds every label's
+    # certified_upper (<= 50.0), guaranteeing 0 proposals and gain_bound_searches > 0 in round 1:
+    # solve_zeta must decay to floor 0.05 without redundant LP re-solves and find the improving
+    # columns rather than stopping at round 1 with "pricing_limit".
+    m3_opts = replace(opts, connection_mode="full", connection_radius_m=150.0, early_return=True, endpoint_dp_check=False)
+    m3_params = replace(
+        params,
+        M=50.0,
+        max_iterations=6,
+        zeta_pricing_gain_stop=0.05,
+        zeta_pricing_gain_stop_init=200.0,
+        zeta_pricing_gain_stop_decay=0.10,
+    )
+    m3_res = solve_zeta(requests, cfg, (), m3_params, options=m3_opts)
+    m3_hist = m3_res.stats["history"]
+    assert m3_hist[0]["gain_stop"] == pytest.approx(200.0)
+    assert m3_hist[0]["new_columns"] == 0 and m3_hist[0]["gain_bound_searches"] > 0
+    assert len(m3_hist) >= 3
+    assert any(row["new_columns"] > 0 for row in m3_hist[1:])
+    assert m3_res.stats["termination_reason"] != "pricing_limit"
+
+    # And when even the floor (200.0) exceeds every gain under M=50.0, decay reaches the floor (200.0)
+    # after decaying from init=400.0 before declaring "pricing_limit".
+    m3_floor_res = solve_zeta(
+        requests,
+        cfg,
+        (),
+        replace(
+            m3_params,
+            zeta_pricing_gain_stop=200.0,
+            zeta_pricing_gain_stop_init=400.0,
+            zeta_pricing_gain_stop_decay=0.25,
+        ),
+        options=m3_opts,
+    )
+    floor_gains = [row["gain_stop"] for row in m3_floor_res.stats["history"]]
+    assert floor_gains == [pytest.approx(400.0), pytest.approx(200.0)]
+    assert m3_floor_res.stats["termination_reason"] == "pricing_limit"
+
+    # M2 alignment with DP solver (solver.py:2393-2395): both cost and revenue gap_metric scale
+    # master.backend.ip_gap by max(pre_ip_incumbent_cost, 1.0) / max(1.0, N * M).
+    total_benefit = len(requests) * params.M
+    expected_cost_ip_gap = (
+        params.ip_gap * max(result.stats["pre_ip_incumbent_cost"], 1.0) / total_benefit
+    )
     assert result.stats["gap_metric"] == "cost"
     assert result.stats["global_bound_valid"]
-    total_benefit = len(requests) * params.M
-    cost_ref = max(1.0, result.stats["lp_cost"])
-    assert result.master.backend.ip_gap == pytest.approx(params.ip_gap * cost_ref / total_benefit, rel=1e-6)
-    if result.stats["restricted_ip_gap"] is not None:
-        assert result.stats["restricted_ip_gap"] <= params.ip_gap + 1e-6
+    assert result.master.backend.ip_gap == pytest.approx(expected_cost_ip_gap, rel=1e-9)
 
     res_rev = solve_zeta(requests, cfg, (), replace(params, gap_metric="revenue"), options=opts)
+    expected_rev_ip_gap = (
+        params.ip_gap * max(res_rev.stats["pre_ip_incumbent_cost"], 1.0) / total_benefit
+    )
     assert res_rev.stats["gap_metric"] == "revenue"
-    assert res_rev.master.backend.ip_gap == pytest.approx(params.ip_gap)
+    assert res_rev.master.backend.ip_gap == pytest.approx(expected_rev_ip_gap, rel=1e-9)

@@ -31,7 +31,6 @@ from multiprocessing.process import BaseProcess
 from types import TracebackType
 from typing import Any
 
-from ...types import OperationalIntent
 from .network import RowKey
 from .objective import cost_model
 from .params import ColGenParams
@@ -143,22 +142,14 @@ class _WireSeedResult:
                 certified.append(cert_table[item] if has_cert else True)
                 continue
             base_idx, departure_step, delay_s, delta_steps = item
-            base_col = self.base_columns[base_idx]
-            cache_key = (base_idx, delta_steps)
-            claims = shifted_claims_cache.get(cache_key)
-            if claims is None:
-                claims = shift_claims_fast(base_col.claims, delta_steps)
-                shifted_claims_cache[cache_key] = claims
             columns.append(
-                Column(
-                    base_col.flight_id,
+                _rebuild_shifted_column(
+                    self.base_columns,
+                    base_idx,
                     departure_step,
-                    base_col.level,
-                    base_col.origin_lane_idx,
-                    base_col.dest_lane_idx,
-                    base_col.cell_path,
                     delay_s,
-                    claims,
+                    delta_steps,
+                    shifted_claims_cache,
                 )
             )
             certified.append(cert_table[base_idx] if has_cert else True)
@@ -222,25 +213,44 @@ class _WirePricingResult:
                 shifted.append(item)
                 continue
             anchor_idx, departure_step, delay_s, delta_steps = item
-            anchor = anchors[anchor_idx]
-            cache_key = (anchor_idx, delta_steps)
-            claims = shifted_claims_cache.get(cache_key)
-            if claims is None:
-                claims = shift_claims_fast(anchor.claims, delta_steps)
-                shifted_claims_cache[cache_key] = claims
             shifted.append(
-                Column(
-                    anchor.flight_id,
+                _rebuild_shifted_column(
+                    anchors,
+                    anchor_idx,
                     departure_step,
-                    anchor.level,
-                    anchor.origin_lane_idx,
-                    anchor.dest_lane_idx,
-                    anchor.cell_path,
                     delay_s,
-                    claims,
+                    delta_steps,
+                    shifted_claims_cache,
                 )
             )
         return replace(self.base_result, shifted_columns=tuple(shifted))
+
+
+def _rebuild_shifted_column(
+    anchors: Sequence[Column],
+    anchor_idx: int,
+    departure_step: int,
+    delay_s: float,
+    delta_steps: int,
+    claims_cache: dict[tuple[int, int], frozenset[RowKey]],
+) -> Column:
+    """Reconstruct one shifted Column from its anchor and cached fast-shifted RowKeys."""
+    anchor = anchors[anchor_idx]
+    cache_key = (anchor_idx, delta_steps)
+    claims = claims_cache.get(cache_key)
+    if claims is None:
+        claims = shift_claims_fast(anchor.claims, delta_steps)
+        claims_cache[cache_key] = claims
+    return Column(
+        anchor.flight_id,
+        departure_step,
+        anchor.level,
+        anchor.origin_lane_idx,
+        anchor.dest_lane_idx,
+        anchor.cell_path,
+        delay_s,
+        claims,
+    )
 
 
 def _pack_wire_pricing_result(result: ZetaPricingResult) -> ZetaPricingResult | _WirePricingResult:
@@ -283,18 +293,6 @@ def _pack_wire_pricing_result(result: ZetaPricingResult) -> ZetaPricingResult | 
                 continue
         manifest.append(col)
     return _WirePricingResult(replace(result, shifted_columns=()), tuple(manifest))
-
-
-def _can_shift_seed_ladder(
-    graph: ZetaGraph,
-    primary: Column,
-    primary_intent: OperationalIntent,
-    max_delta_steps: int,
-) -> bool:
-    """Verify that shifting ``primary`` forward by up to ``max_delta_steps`` preserves exact claims."""
-    return max_delta_steps > 0 and can_shift_column_steps(
-        graph, primary, primary_intent, 0, max_delta_steps
-    )
 
 
 def _build_seed_columns_internal(
@@ -377,11 +375,14 @@ def _build_seed_columns_internal(
         primary_col = graph.canonical_column(primary_raw, model)
         max_delta_steps = params.seed_ladder_steps * params.seed_ladder_stride
         dt = float(graph.cfg.dt_s)
-        base_step = int(math.ceil(graph.fg.request.t_departure / dt))
-        latest_step = base_step + int(math.floor(graph.cfg.max_ground_delay_s / dt + 1e-12))
+        base_step = graph.fg.base_step
+        latest_step = graph.fg.latest_departure_step
         primary_intent = graph.intent(primary_col) if primary_col is not None else None
-        if primary_col is not None and primary_intent is not None and _can_shift_seed_ladder(
-            graph, primary_col, primary_intent, max_delta_steps
+        if (
+            primary_col is not None
+            and primary_intent is not None
+            and max_delta_steps > 0
+            and can_shift_column_steps(graph, primary_col, primary_intent, 0, max_delta_steps)
         ):
             primary_base_idx = _intern_base(primary_col, True)
             air_hold_s = float(primary_intent.air_hold_s)
@@ -862,7 +863,6 @@ def _worker_main(
                     graph_obj, duals, flight_dual, step_params,
                     known_columns=known_by_flight[flight_id], forbidden_rows=forbidden,
                     deadline=deadline,
-                    _include_shifts=(step_params.zeta_detour_ladder_steps > 0),
                 )
                 if was_cold:
                     if not had_topology and hasattr(graph_obj, "_forward_topology"):
@@ -892,13 +892,9 @@ def _worker_main(
                 return
             msg_tag = message[0]
             if msg_tag == "ws_start":
-                if len(message) not in (8, 9):
+                if len(message) != 9:
                     raise RuntimeError("worker received invalid ws_start message")
-                if len(message) == 9:
-                    _, epoch, op, duals_blob, first_item, forbidden, remaining_s, drops, gain_stop = message
-                else:
-                    _, epoch, op, duals_blob, first_item, forbidden, remaining_s, drops = message
-                    gain_stop = None
+                _, epoch, op, duals_blob, first_item, forbidden, remaining_s, drops, gain_stop = message
                 deadline = (
                     None if remaining_s is None else time.perf_counter() + float(remaining_s)
                 )
@@ -966,13 +962,9 @@ def _worker_main(
                 conn.send(("settled", epoch, worker))
                 continue
 
-            if len(message) not in (8, 9):
+            if len(message) != 9:
                 raise RuntimeError("worker received an invalid message tuple")
-            if len(message) == 9:
-                tag, epoch, duals_blob, tasks, definitions, forbidden, remaining_s, drops, gain_stop = message
-            else:
-                tag, epoch, duals_blob, tasks, definitions, forbidden, remaining_s, drops = message
-                gain_stop = None
+            tag, epoch, duals_blob, tasks, definitions, forbidden, remaining_s, drops, gain_stop = message
             deadline = None if remaining_s is None else time.perf_counter() + float(remaining_s)
             if tag not in ("sweep", "seed") or any(
                 task[0] not in graphs and task[0] not in definitions for task in tasks
@@ -1734,14 +1726,10 @@ class ZetaPricingPool:
                         remaining_s = (
                             None if deadline is None else max(0.0, deadline - time.perf_counter())
                         )
-                        ws_msg = (
-                            ("ws_start", epoch, operation, duals_blob, first_item,
-                             forbidden, remaining_s, drops)
-                            if gain_stop is None
-                            else ("ws_start", epoch, operation, duals_blob, first_item,
-                                  forbidden, remaining_s, drops, gain_stop)
-                        )
-                        channel.conn.send(ws_msg)
+                        channel.conn.send((
+                            "ws_start", epoch, operation, duals_blob, first_item,
+                            forbidden, remaining_s, drops, gain_stop,
+                        ))
                         if first_item is None:
                             extra = tuple(sorted(deferred_drops[worker]))
                             channel.conn.send(("ws_end", epoch, extra))
@@ -1782,14 +1770,10 @@ class ZetaPricingPool:
                         remaining_s = (
                             None if deadline is None else max(0.0, deadline - time.perf_counter())
                         )
-                        batch_msg = (
-                            (operation, epoch, duals_blob, tasks, definitions,
-                             forbidden, remaining_s, drops)
-                            if gain_stop is None
-                            else (operation, epoch, duals_blob, tasks, definitions,
-                                  forbidden, remaining_s, drops, gain_stop)
-                        )
-                        channel.conn.send(batch_msg)
+                        channel.conn.send((
+                            operation, epoch, duals_blob, tasks, definitions,
+                            forbidden, remaining_s, drops, gain_stop,
+                        ))
                     except (OSError, EOFError) as exc:
                         raise _PoolFailure("worker_lost", f"worker {worker}: {exc}") from exc
                     self._loaded[worker].update(owned)
@@ -1946,10 +1930,11 @@ class ZetaPricingPool:
                     raise _PoolFailure("deadline", "deadline expired waiting for pricing or cleanup")
             if self._work_stealing:
                 assert len(worker_ended) == self._n_workers
-                self._owned = tuple(
-                    tuple(fid for fid in self._flight_ids if self._worker_of[fid] == w)
-                    for w in range(self._n_workers)
-                )
+                if operation == "seed":
+                    self._owned = tuple(
+                        tuple(fid for fid in self._flight_ids if self._worker_of[fid] == w)
+                        for w in range(self._n_workers)
+                    )
             if self._async_settle and unsettled:
                 self._pending_settle = (epoch, unsettled)
             self._busy = False

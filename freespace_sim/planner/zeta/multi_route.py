@@ -136,18 +136,13 @@ class SpatiallyDistinctPool:
         self._entries: list[_PoolEntry] = []
 
     def __len__(self) -> int:
+        """Return the number of distinct corridors currently held in the pool."""
         return len(self._entries)
 
     @property
     def routes(self) -> tuple[Route, ...]:
         """Return retained routes sorted by ascending exact priced cost."""
         return tuple(entry.route for entry in self._entries)
-
-    def kth_snapped_cost(self) -> float:
-        """Return the tightest snapped cutoff once ``max_routes`` entries are held."""
-        if len(self._entries) < self.max_routes:
-            return math.inf
-        return max(entry.snapped_cost for entry in self._entries)
 
     def kth_exact_cost(self) -> float:
         """Return the worst exact cost in the pool once ``max_routes`` entries are held."""
@@ -156,6 +151,7 @@ class SpatiallyDistinctPool:
         return max(entry.exact_cost for entry in self._entries)
 
     def _conflicts(self, skey: tuple[Cell, ...], icells: frozenset[Cell], entry: _PoolEntry) -> bool:
+        """Return True when ``(skey, icells)`` shares corners or exceeds ``max_overlap`` with ``entry``."""
         if entry.spatial_key == skey:
             return True
         union_size = len(icells | entry.interior_cells)

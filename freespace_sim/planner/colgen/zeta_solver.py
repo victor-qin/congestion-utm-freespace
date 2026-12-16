@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from time import perf_counter as _perf_counter
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -34,7 +35,7 @@ from .solver import (
 from .translate import Column
 from .worker_hosts import pool_host_counts
 from ..zeta.multi_route import corners_spatial_key
-from .zeta import ZetaGraph, ZetaOptions, ZetaPricingResult, price_zeta, synthesize_shifted_columns
+from .zeta import ZetaGraph, ZetaOptions, ZetaPricingResult, price_zeta
 from .zeta_pool import (
     SEARCH_BYTES_PER_LABEL,
     ZetaPricingPool,
@@ -171,23 +172,21 @@ def _collect_priced_proposals(
     params: ColGenParams,
     forbidden: frozenset[RowKey],
     seen: set[Column],
-    deadline: float | None,
     *,
     is_real_pool: bool = False,
 ) -> tuple[list[Column], int, int]:
-    """Validate primary/extra pricing candidates and synthesize detour micro-ladder shifts.
+    """Validate primary, extra, and shifted micro-ladder pricing candidates.
 
     Parameters
     ------------
     - results (Sequence[tuple[int, ZetaPricingResult]]): flight ID and pricing outcomes.
-    - graphs (Mapping[int, ZetaGraph]): flight graphs owning canonicalization and shift checks.
+    - graphs (Mapping[int, ZetaGraph]): flight graphs owning canonicalization checks.
     - model (CostModel): active solve objective weights.
     - duals (Mapping[RowKey, float]): active capacity prices for reduced-cost verification.
     - flight_duals (Mapping[int, float]): active per-flight duals.
     - params (ColGenParams): solver tolerance and detour ladder settings.
     - forbidden (frozenset[RowKey]): hard-excluded rows for this sweep.
     - seen (set[Column]): columns already in the master pool.
-    - deadline (float | None): monotonic cutoff for fallback recanonicalization.
     - is_real_pool (bool): True when results originate from persistent ``ZetaPricingPool``
       workers sharing identical graph definitions so pre-canonicalized outputs need not be
       re-canonicalized serially on the parent when ``endpoint_validator`` is ``None``.
@@ -203,6 +202,7 @@ def _collect_priced_proposals(
     ladder_added = 0
 
     def _add_if_new(col: Column) -> bool:
+        """Append ``col`` once if absent from both the master pool and current batch."""
         if col in seen or col in batch_seen:
             return False
         batch_seen.add(col)
@@ -212,7 +212,7 @@ def _collect_priced_proposals(
     for flight_id, result in results:
         graph = graphs[flight_id]
         cert_ready = is_real_pool and graph.endpoint_validator is None
-        anchors: list[Column] = []
+        has_anchor = False
         if result.column is not None and result.reduced_cost > params.epsilon:
             column = result.column if cert_ready else graph.canonical_column(result.column, model)
             if (
@@ -230,7 +230,7 @@ def _collect_priced_proposals(
             if abs(rc - result.reduced_cost) > 1e-6:
                 raise RuntimeError("pricing and canonical reduced costs disagree")
             if rc > params.epsilon:
-                anchors.append(column)
+                has_anchor = True
                 _add_if_new(column)
         for extra_raw in result.extra_columns:
             extra_col = extra_raw if cert_ready else graph.canonical_column(extra_raw, model)
@@ -247,34 +247,29 @@ def _collect_priced_proposals(
                 pi_f=flight_duals[flight_id],
             )
             if extra_rc > params.epsilon:
-                anchors.append(extra_col)
+                has_anchor = True
                 if _add_if_new(extra_col):
                     extra_added += 1
-        if params.zeta_detour_ladder_steps > 0 and anchors:
-            if cert_ready:
-                for col in result.shifted_columns:
-                    if col.flight_id != flight_id or not col.claims.isdisjoint(forbidden):
-                        raise RuntimeError("pricing returned an invalid shifted candidate")
-                    if _add_if_new(col):
-                        ladder_added += 1
-            else:
-                for anchor in anchors:
-                    shifted = synthesize_shifted_columns(
-                        graph,
-                        anchor,
-                        model,
-                        params.zeta_detour_ladder_steps,
-                        forbidden,
-                        duals=duals,
-                        pi_f=flight_duals[flight_id],
+        if params.zeta_detour_ladder_steps > 0 and has_anchor:
+            for sh_raw in result.shifted_columns:
+                sh_col = sh_raw if cert_ready else graph.canonical_column(sh_raw, model)
+                if (
+                    sh_col is None
+                    or sh_col.flight_id != flight_id
+                    or not sh_col.claims.isdisjoint(forbidden)
+                ):
+                    raise RuntimeError("pricing returned an invalid shifted candidate")
+                if params.zeta_detour_ladder_improving_only:
+                    sh_rc = model.reduced_cost(
                         benefit=params.M,
-                        epsilon=params.epsilon,
-                        improving_only=params.zeta_detour_ladder_improving_only,
-                        deadline=deadline,
+                        cost=sh_col.delay_s,
+                        dual_cost=math.fsum(duals.get(row, 0.0) for row in sh_col.claims),
+                        pi_f=flight_duals[flight_id],
                     )
-                    for col in shifted:
-                        if _add_if_new(col):
-                            ladder_added += 1
+                    if sh_rc <= params.epsilon:
+                        continue
+                if _add_if_new(sh_col):
+                    ladder_added += 1
     return proposals, extra_added, ladder_added
 
 
@@ -420,6 +415,10 @@ def _solve_zeta(
         except FlightGraphInfeasible as exc:
             infeasible[request.flight_id] = str(exc)
     graph_s = time.monotonic() - graph_started
+    if params.zeta_rounding_mode == "bc":
+        from .bc_rounding import warm_bc_rounding_kernels
+
+        warm_bc_rounding_kernels()
     pool_by_flight: dict[int, list[Column]] = {flight_id: [] for flight_id in flight_ids}
     seen: set[Column] = set()
     provided_primary: dict[int, Column] = {}
@@ -529,6 +528,12 @@ def _solve_zeta(
             incumbent = _keep_incumbent(master, incumbent, master.complete_selection(provided_primary))
         if seed_failure is not None:
             termination = "seed_" + seed_failure
+        duals: dict[RowKey, float] = {}
+        flight_duals: dict[int, float] = {}
+        dual_objective = math.nan
+        dual_selection = "lp"
+        dual_selection_status: str | None = None
+        prev_no_proposal_gain_stop: float | None = None
         for iteration in range(1, params.max_iterations + 1):
             if seed_failure is not None:
                 break
@@ -536,33 +541,42 @@ def _solve_zeta(
             if time.monotonic() >= pricing_deadline:
                 termination = "time_limit"
                 break
-            lp_started = time.monotonic()
-            master.materialize_bindable_rows()
-            master.backend.time_limit_s = max(1e-6, pricing_deadline - time.monotonic())
-            try:
-                lp_objective, duals, x = master.solve_lp()
-            except BackendTimeout:
-                termination = "lp_time_limit"
+            if not lp_current:
+                lp_started = time.monotonic()
+                master.materialize_bindable_rows()
+                master.backend.time_limit_s = max(1e-6, pricing_deadline - time.monotonic())
+                try:
+                    lp_objective, duals, x = master.solve_lp()
+                except BackendTimeout:
+                    termination = "lp_time_limit"
+                    lp_s += time.monotonic() - lp_started
+                    break
+                lp_current = True
+                if dual_rule:
+                    # Zeta materializes all bindable rows before solving. This ordinary LP is
+                    # already the final-pool LP if no further column is inserted.
+                    real_dual_lp = BackendLpResult(lp_objective, master.flight_duals, duals, x)
+                chosen_duals = _select_pricing_duals(
+                    master, dual_rule, lp_objective, duals, pricing_deadline,
+                )
+                duals, flight_duals = chosen_duals.row_duals, chosen_duals.flight_duals
+                dual_objective = chosen_duals.dual_objective
+                dual_selection, dual_selection_status = chosen_duals.selection, chosen_duals.status
+                dual_selection_s = chosen_duals.elapsed_s
+                dual_selection_fallbacks += int(chosen_duals.fell_back)
                 lp_s += time.monotonic() - lp_started
-                break
-            lp_current = True
-            if dual_rule:
-                # Zeta materializes all bindable rows before solving. This ordinary LP is
-                # already the final-pool LP if no further column is inserted.
-                real_dual_lp = BackendLpResult(lp_objective, master.flight_duals, duals, x)
-            chosen_duals = _select_pricing_duals(
-                master, dual_rule, lp_objective, duals, pricing_deadline,
-            )
-            duals, flight_duals = chosen_duals.row_duals, chosen_duals.flight_duals
-            dual_objective = chosen_duals.dual_objective
-            dual_selection, dual_selection_status = chosen_duals.selection, chosen_duals.status
-            dual_selection_s = chosen_duals.elapsed_s
-            dual_selection_fallbacks += int(chosen_duals.fell_back)
-            lp_s += time.monotonic() - lp_started
-            if params.zeta_rounding_mode == "legacy":
-                last_legacy_selection = master.round_heuristic(x, rng)
-                incumbent = _keep_incumbent(master, incumbent, last_legacy_selection)
+                if params.zeta_rounding_mode == "legacy":
+                    last_legacy_selection = master.round_heuristic(x, rng)
+                    incumbent = _keep_incumbent(master, incumbent, last_legacy_selection)
+            else:
+                dual_selection_s = 0.0
+            assert lp_objective is not None
             round_gain_stop = _round_gain_stop(params, iteration)
+            if (
+                prev_no_proposal_gain_stop is not None
+                and round_gain_stop >= prev_no_proposal_gain_stop
+            ):
+                round_gain_stop = params.zeta_pricing_gain_stop
             step_params = (
                 params
                 if round_gain_stop == params.zeta_pricing_gain_stop
@@ -575,24 +589,16 @@ def _solve_zeta(
             sweep_failure = None
             flight_pricing: list[dict[str, Any]] = []
             if workers is not None:
-                if round_gain_stop != params.zeta_pricing_gain_stop:
-                    sweep = workers.run_sweep(
-                        duals, flight_duals, pool_by_flight, forbidden, pricing_deadline,
-                        gain_stop=round_gain_stop,
-                    )
-                else:
-                    sweep = workers.run_sweep(
-                        duals, flight_duals, pool_by_flight, forbidden, pricing_deadline
-                    )
+                sweep = workers.run_sweep(
+                    duals, flight_duals, pool_by_flight, forbidden, pricing_deadline,
+                    gain_stop=round_gain_stop,
+                )
                 results = sweep.results
                 flight_pricing = list(sweep.flight_records)
                 sweep_failure = sweep.termination_reason
                 sweep_complete = sweep_complete and sweep.complete
             else:
                 serial_results = []
-                price_kwargs: dict[str, Any] = (
-                    {"_include_shifts": False} if params.zeta_detour_ladder_steps > 0 else {}
-                )
                 for flight_id, graph in graphs.items():
                     if time.monotonic() >= pricing_deadline:
                         sweep_complete = False
@@ -607,7 +613,6 @@ def _solve_zeta(
                         known_columns=pool_by_flight[flight_id],
                         forbidden_rows=forbidden,
                         deadline=pricing_deadline,
-                        **price_kwargs,
                     )
                     serial_results.append((flight_id, result))
                     flight_pricing.append({
@@ -669,7 +674,6 @@ def _solve_zeta(
                 params,
                 forbidden,
                 seen,
-                pricing_deadline,
                 is_real_pool=is_real_pool,
             )
             extra_routes_total += extra_added
@@ -693,6 +697,7 @@ def _solve_zeta(
             lp_current = not proposals
             if proposals:
                 real_dual_lp = None
+                prev_no_proposal_gain_stop = None
             # Use the same scales and selected metric as DP, preserving incomplete-search bounds.
             lp_gap_cost = lp_gap_revenue = math.inf
             if pricing_bound_certified:
@@ -765,6 +770,9 @@ def _solve_zeta(
                 termination = "lp_gap"
                 break
             if not sweep_complete and not proposals:
+                if round_gain_stop > params.zeta_pricing_gain_stop and gain_bound_searches > 0:
+                    prev_no_proposal_gain_stop = round_gain_stop
+                    continue
                 termination = "pricing_limit"
                 break
             # Useful incomplete proposals can change the duals, but cannot prove convergence.
@@ -820,12 +828,13 @@ def _solve_zeta(
     bc_heuristic_submip_repaired: int | None = None
     bc_heuristic_wall_s: float | None = None
     if params.zeta_rounding_mode == "bc" and x_final is not None:
-        bc_budget_s = (deadline - 0.5 * reserve) - time.monotonic()
+        ip_floor_s = max(0.8 * reserve, min(reserve, 0.5)) if params.ip_time_limit_s > 0.0 else 0.0
+        bc_budget_s = (deadline - ip_floor_s) - time.monotonic()
         if bc_budget_s > 0.0:
             bc_selection = master.bc_round_heuristic(
                 x_final,
                 np.random.default_rng(cfg.seed),
-                deadline=time.perf_counter() + bc_budget_s,
+                deadline=_perf_counter() + bc_budget_s,
             )
             bc_stats = master.last_bc_round_stats
             bc_heuristic_cost = bc_stats.get("best_cost")
@@ -839,17 +848,9 @@ def _solve_zeta(
     pre_ip_incumbent_cost = len(flight_ids) * params.M - master.objective_of(incumbent)
     final_started = time.monotonic()
     master.backend.time_limit_s = params.time_limit_s
-    if params.gap_metric == "cost":
-        total_benefit = len(flight_ids) * params.M
-        revenue_scale = max(1.0, total_benefit)
-        cost_ref = (
-            (total_benefit - lp_objective)
-            if lp_objective is not None
-            else pre_ip_incumbent_cost
-        )
-        master.backend.ip_gap = params.ip_gap * max(1.0, cost_ref) / revenue_scale
-    else:
-        master.backend.ip_gap = params.ip_gap
+    total_benefit = len(flight_ids) * params.M
+    revenue_scale = max(1.0, total_benefit)
+    master.backend.ip_gap = params.ip_gap * max(pre_ip_incumbent_cost, 1.0) / revenue_scale
     if time.monotonic() < deadline:
         incumbent = master.solve_ip(
             incumbent, deadline=deadline, budget_s=params.ip_time_limit_s, eager=True

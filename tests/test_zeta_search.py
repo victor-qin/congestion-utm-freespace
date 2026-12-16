@@ -5750,8 +5750,87 @@ def test_detour_micro_ladder_shift_parity_and_filtering() -> None:
     for col in sh_ulp:
         assert col == g_ulp.canonical_column(replace(anch_ulp, departure_step=col.departure_step), m_ulp)
 
+    # Seeded fuzz across terminals, fixed exit lanes, fractional departures, and non-dyadic climb rates:
+    # every fast-shifted column must match fresh-graph canonical_column bit-for-bit.
+    import random
 
-@pytest.mark.parametrize("backend,compiled_loop", [("reference", False), ("compiled", True)])
+    rng = random.Random(20261215)
+    fast_checked = 0
+    for _trial in range(24):
+        dt_f = rng.choice((0.5, 1.0, 2.0, 4.0))
+        snap_f = rng.choice((0.25, 0.5, 1.0, 2.0))
+        if dt_f / snap_f != int(dt_f / snap_f):
+            snap_f = dt_f
+        use_hub = rng.random() < 0.6
+        cfg_f = _cfg(
+            dt_s=dt_f,
+            max_ground_delay_s=12.0 * dt_f,
+            max_detour_factor=2.5,
+            time_buffer_s=rng.choice((0.0, 1.0, 1.5, 2.0)),
+            hover_time_s=rng.choice((0.0, 2.0, 3.0, 4.0)),
+            corridor_width_m=10.0,
+            hover_radius_m=5.0,
+            climb_rate_mps=rng.choice((2.5, 3.0, 8.0, 15.999999999999995)),
+            fixed_exit_lanes=True if use_hub else rng.choice((False, True)),
+        )
+        dest_f = rng.choice(((4, 0), (5, -1), (3, 2)))
+        tdep_f = rng.choice((0.0, 1.3, 3.0))
+        orig_pt = _point((0, 0), cfg_f) + vec(5_000.0, 5_000.0, 0.0)
+        dest_pt = _point(dest_f, cfg_f) + vec(5_000.0, 5_000.0, 0.0)
+        req_f = FlightRequest(
+            1, orig_pt, dest_pt, 0.0, tdep_f, origin_terminal=hub0 if use_hub else None,
+        )
+        params_f = ColGenParams(seed_ladder_steps=0, max_air_overrun_hops=2, turn_below_90=False)
+        rows_f = network_mod.RowIndex()
+        if use_hub:
+            rows_f.register_terminal(hub0)
+        try:
+            fg_f = build_flight_graph(
+                req_f, cfg_f, ((orig_pt, hub0),) if use_hub else (), params_f,
+            )
+        except network_mod.FlightGraphInfeasible:
+            continue
+        opts_f = ZetaOptions(
+            backend="reference",
+            connection_mode="hex12",
+            arrival_snap_s=snap_f,
+            speed_fraction=rng.choice((0.05, 0.1, 0.2)),
+            turn_below_90=False,
+        )
+        g_fast = ZetaGraph(fg_f, cfg_f, rows_f, opts_f)
+        m_f = cost_model(cfg_f, params_f)
+        seeds_f = g_fast.seed_columns(params_f)
+        if not seeds_f:
+            continue
+        base_f = seeds_f[0]
+        for variant in range(2):
+            path_f = list(base_f.cell_path)
+            if variant == 1 and len(path_f) >= 2:
+                mid_f = (rng.randint(0, dest_f[0]), rng.randint(-1, 2))
+                path_f = [path_f[0], mid_f, path_f[-1]]
+            dep_f = fg_f.base_step + rng.randint(0, 6)
+            col_f = g_fast.canonical_column(
+                replace(base_f, departure_step=dep_f, cell_path=tuple(path_f)), m_f,
+            )
+            if col_f is None:
+                continue
+            if can_shift_column_steps(g_fast, col_f, g_fast.intent(col_f), -6, 6):
+                fast_checked += 1
+            sh_f = synthesize_shifted_columns(g_fast, col_f, m_f, steps=6)
+            g_ref = ZetaGraph(fg_f, cfg_f, rows_f, opts_f)
+            for c_sh in sh_f:
+                ref_col = g_ref.canonical_column(
+                    replace(col_f, departure_step=c_sh.departure_step, claims=frozenset(), delay_s=0.0),
+                    m_f,
+                )
+                assert ref_col == c_sh
+    assert fast_checked >= 5
+
+
+@pytest.mark.parametrize(
+    "backend,compiled_loop",
+    [("reference", False), ("compiled", False), ("compiled", True)],
+)
 def test_multi_column_spatially_distinct_pricing(backend: str, compiled_loop: bool) -> None:
     """Extract up to K spatially distinct improving routes while preserving valid upper bounds."""
     from freespace_sim.planner.zeta import SearchSettings, search
@@ -5811,25 +5890,42 @@ def test_multi_column_spatially_distinct_pricing(backend: str, compiled_loop: bo
     )
     assert res.upper_bound >= optimum_rc - 1e-7
 
-    # early_return=False with max_routes > 1 must complete, obey overlap/count caps, and never call accepts().
+    # early_return=False with max_routes > 1 must complete, match columns_per_flight=1 on
+    # complete/reduced_cost/upper_bound across price_snap settings, obey overlap/count caps,
+    # and never call accepts().
+    for snap_on in (False, True):
+        for extra_exp in (0, 64):
+            g_single = ZetaGraph(fg, cfg, rows, replace(opts, early_return=False, price_snap=snap_on))
+            g_multi = ZetaGraph(fg, cfg, rows, replace(opts, early_return=False, price_snap=snap_on))
+            single_res = price_zeta(
+                g_single,
+                duals,
+                pi_f,
+                replace(multi_params, columns_per_flight=1),
+                known_columns=(known,),
+            )
+            exact_res = price_zeta(
+                g_multi,
+                duals,
+                pi_f,
+                replace(multi_params, zeta_multi_route_expansions=extra_exp),
+                known_columns=(known,),
+            )
+            assert exact_res.complete == single_res.complete and exact_res.complete
+            assert exact_res.column is not None
+            assert exact_res.reduced_cost == pytest.approx(single_res.reduced_cost, abs=1e-7)
+            assert exact_res.upper_bound == pytest.approx(single_res.upper_bound, abs=1e-6)
+            exact_returned = (exact_res.column, *exact_res.extra_columns)
+            assert len(exact_returned) <= 3
+            assert len({route_spatial_key(c) for c in exact_returned}) == len(exact_returned)
+            for idx, left in enumerate(exact_returned):
+                ic_left = route_interior_cells(left)
+                for right in exact_returned[idx + 1:]:
+                    ic_right = route_interior_cells(right)
+                    union = len(ic_left | ic_right)
+                    assert union > 0 and (len(ic_left & ic_right) / union) <= 0.65 + 1e-9
+
     exact_graph = ZetaGraph(fg, cfg, rows, replace(opts, early_return=False))
-    exact_res = price_zeta(
-        exact_graph,
-        duals,
-        pi_f,
-        replace(multi_params, zeta_multi_route_expansions=64),
-        known_columns=(known,),
-    )
-    assert exact_res.complete and exact_res.column is not None
-    exact_returned = (exact_res.column, *exact_res.extra_columns)
-    assert len(exact_returned) <= 3
-    assert len({route_spatial_key(c) for c in exact_returned}) == len(exact_returned)
-    for idx, left in enumerate(exact_returned):
-        ic_left = route_interior_cells(left)
-        for right in exact_returned[idx + 1:]:
-            ic_right = route_interior_cells(right)
-            union = len(ic_left | ic_right)
-            assert union > 0 and (len(ic_left & ic_right) / union) <= 0.65 + 1e-9
 
     def _forbid_accepts(_phys: float, _dual: float) -> bool:
         raise AssertionError("accepts() must not be called when early_return=False")

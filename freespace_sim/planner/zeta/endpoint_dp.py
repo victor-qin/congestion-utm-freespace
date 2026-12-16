@@ -4935,6 +4935,7 @@ def _certificates_with_handoff(
                 canonical_physical=route.physical_cost,
                 canonical_claim_cost=claims_cost,
             )
+        _check_deadline(deadline)
         if collect_extra_limit > 0 and prefix_links == 0:
             # Also gather 2-hop outgoing branches from the best root so routes diverging after
             # a shared first edge are represented alongside distinct first-edge exits.
@@ -4992,13 +4993,16 @@ def _certificates_with_handoff(
                     continue
                 if deadline is not None and time.perf_counter() >= deadline:
                     break
-                recon = _reconstruct_witness(
-                    (b_dep, b_lane),
-                    b_first,
-                    strict=False,
-                    cand_floor=b_fl,
-                    best_skey_costs=best_skey_costs,
-                )
+                try:
+                    recon = _reconstruct_witness(
+                        (b_dep, b_lane),
+                        b_first,
+                        strict=False,
+                        cand_floor=b_fl,
+                        best_skey_costs=best_skey_costs,
+                    )
+                except TimeoutError:
+                    break
                 if recon is None or recon[0] is None:
                     continue
                 extra_r = recon[0]
@@ -5013,7 +5017,6 @@ def _certificates_with_handoff(
                 seen_paths.add(sig)
                 extra_witnesses.append(extra_r)
             record["extra_routes"] = tuple(extra_witnesses)
-        _check_deadline(deadline)
         yield record, route, captured_bound
 
 
@@ -5118,6 +5121,7 @@ def run_endpoint_dp_check(
     )
 
     def _consider_candidate(cand: Route | None) -> None:
+        """Admit a non-known, non-forbidden route into ``distinct_pool`` when eligible."""
         if distinct_pool is None or cand is None or cand in known_routes:
             return
         if forbidden_rows and not cand.claims.isdisjoint(forbidden_rows):

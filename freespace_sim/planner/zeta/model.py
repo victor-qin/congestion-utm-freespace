@@ -105,8 +105,8 @@ class SearchSettings:
     - max_routes (int): maximum number of spatially distinct improving routes to collect.
     - max_spatial_overlap (float): maximum interior-cell Jaccard overlap in ``(0, 1]`` for
       extra spatially distinct routes.
-    - extra_route_expansions (int): additional A* expansions after the first improving route
-      when ``max_routes > 1`` and early return is active.
+    - extra_route_expansions (int): additional A* expansions after the first eligible route
+      when ``max_routes > 1`` (under both early-return and full-search modes).
     """
 
     model: CostModel = CostModel()

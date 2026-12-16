@@ -1323,6 +1323,11 @@ class RestrictedMaster:
         )
         if tuple(self._backend.flight_ids) != self.flight_ids:
             raise ValueError("backend flight ids do not match the restricted master")
+        self._backend_add_column = (
+            self._backend._add_column_trusted
+            if isinstance(self._backend, (HighsBackend, GurobiBackend))
+            else self._backend.add_column
+        )
         self._columns: list[Column] = []
         self._column_indices: dict[Column, int] = {}
         # Flight -> its column indices, append-only for the same reason `_columns` is.
@@ -1427,7 +1432,19 @@ class RestrictedMaster:
         return dict(self.last_flight_duals)
 
     def _insert_column(self, column: Column, *, pad_warm_start: bool) -> tuple[int, bool]:
-        """Validate, register, and index one column; returns ``(index, inserted)``."""
+        """Validate, register, and index one trajectory column in the restricted master.
+
+        Parameters
+        ------------
+        - column (Column): trajectory candidate whose ``delay_s`` and ``claims`` are validated.
+        - pad_warm_start (bool): append a trailing zero to ``self._warm_start`` immediately when
+          True; False defers padding so :meth:`add_columns` can pad once for the whole batch.
+
+        Return
+        --------
+        - output (tuple[int, bool]): ``(dense_index, inserted)`` where ``inserted`` is False
+          when an identical canonical column was already present in the pool.
+        """
         if column.flight_id not in self.flight_ids:
             raise KeyError(f"column belongs to unknown flight {column.flight_id}")
         claims = column.claims
@@ -1480,26 +1497,16 @@ class RestrictedMaster:
         objective = float(self.params.M - delay_s)
         if not math.isfinite(objective):
             raise ValueError("column objective must be finite")
-        materialized = self._materialized
         mat_keys = self._materialized_sort_keys
-        if materialized:
-            if len(mat_keys) == len(materialized):
-                mat_list = [row for row in normalized_claims if row in mat_keys]
-                if len(mat_list) > 1:
-                    mat_list.sort(key=mat_keys.__getitem__)
-                materialized_claims = tuple(mat_list)
-            else:
-                materialized_claims = tuple(
-                    sorted((row for row in normalized_claims if row in materialized), key=_row_sort_key)
-                )
+        if mat_keys:
+            mat_list = [row for row in normalized_claims if row in mat_keys]
+            if len(mat_list) > 1:
+                mat_list.sort(key=mat_keys.__getitem__)
+            materialized_claims = tuple(mat_list)
         else:
             materialized_claims = ()
         index = len(self._columns)
-        trusted_add = getattr(self._backend, "_add_column_trusted", None)
-        if trusted_add is not None:
-            trusted_add(objective, column.flight_id, materialized_claims)
-        else:
-            self._backend.add_column(objective, column.flight_id, materialized_claims)
+        self._backend_add_column(objective, column.flight_id, materialized_claims)
         self._columns.append(column)
         self._claim_capacities.update(capacities)
         if self.fixed_loads != self._bindability_fixed_loads:
@@ -2232,7 +2239,8 @@ class RestrictedMaster:
         ------------
         - x (Sequence[float]): per-column LP weights aligned with the current pool.
         - rng (np.random.Generator): generator used for randomized ``alpha`` restarts.
-        - n_tries (int | None): restart count; ``None`` uses ``params.n_heuristic_tries``.
+        - n_tries (int | None): randomized restart budget (runs ``max(16, n_tries)`` randomized
+          alpha trials; ``None`` uses ``params.n_heuristic_tries``).
         - deadline (float | None): optional monotonic ``time.perf_counter()`` cutoff.
 
         Return

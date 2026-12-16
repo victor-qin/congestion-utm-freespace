@@ -1065,7 +1065,6 @@ def test_pool_gain_stop_override_and_wire_shifted_columns() -> None:
                     flight_duals[fid],
                     replace(params, zeta_pricing_gain_stop=5.0),
                     known_columns=known[fid],
-                    _include_shifts=True,
                 )
                 assert res.reason == expected.reason and res.upper_bound == expected.upper_bound
                 assert res.shifted_columns == expected.shifted_columns

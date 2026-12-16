@@ -5,7 +5,6 @@ from __future__ import annotations
 import bisect
 import math
 import operator
-import os
 import time
 from collections import Counter
 from typing import TYPE_CHECKING, Sequence
@@ -15,7 +14,7 @@ from numba import njit
 from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import csc_matrix
 
-from .master import _EMPTY_I32, _column_sort_key
+from .master import _EMPTY_I32, _column_sort_key, _gurobi_model, _gurobi_module
 from .translate import Column
 
 if TYPE_CHECKING:
@@ -433,7 +432,31 @@ def _csr_polish_1f(
     tmp_ex: np.ndarray,
     tmp_fid: np.ndarray,
 ) -> int:
-    """Greedily move flights onto cheaper feasible pooled columns."""
+    """Greedily move flights onto cheaper feasible pooled columns in place.
+
+    Parameters
+    ------------
+    - max_passes (int): maximum full-cohort sweep passes before stopping.
+    - active_flights (np.ndarray): int32 flights with at least one usable column.
+    - flight_ids_arr (np.ndarray): int64 external flight identifiers by dense index.
+    - min_cost (np.ndarray): float64 cheapest usable column cost per flight.
+    - benefit (float): per-flight service benefit ``M``.
+    - col_cost (np.ndarray): float64 physical delay cost per column.
+    - pool_offsets (np.ndarray): int32 CSR offsets into ``pool_cols`` per flight.
+    - pool_cols (np.ndarray): int32 cost-sorted usable column indices per flight.
+    - csr_offsets (np.ndarray): int32 CSR claim offsets per column.
+    - csr_indices (np.ndarray): int32 CSR dense row IDs.
+    - loads (np.ndarray): int32 mutable row claim counts updated in place.
+    - rem_cap (np.ndarray): int32 remaining row capacities after ``fixed_loads``.
+    - sel (np.ndarray): int32 mutable per-flight selected column indices.
+    - ord_flights (np.ndarray): int32 scratch buffer for regret-ordered flights.
+    - tmp_ex (np.ndarray): float64 scratch buffer for excess cost values.
+    - tmp_fid (np.ndarray): int64 scratch buffer for tie-break flight IDs.
+
+    Return
+    --------
+    - output (int): number of improving single-flight column moves applied.
+    """
     swaps_1f = 0
     for _ in range(max_passes):
         improved = False
@@ -478,7 +501,25 @@ def _gather_want_cands(
     max_cands: int,
     max_supp_take: int,
 ) -> int:
-    """Collect up to ``max_cands`` cheaper columns prioritizing LP-supported ones."""
+    """Collect up to ``max_cands`` cheaper columns prioritizing LP-supported ones.
+
+    Parameters
+    ------------
+    - f_idx (int): dense flight index being improved.
+    - old_cost_f (float): current physical cost of ``f_idx`` (or ``benefit`` if unserved).
+    - col_cost (np.ndarray): float64 physical delay cost per column.
+    - supp_offsets (np.ndarray): int32 CSR offsets into ``supp_cols`` per flight.
+    - supp_cols (np.ndarray): int32 LP-support column indices per flight.
+    - pool_offsets (np.ndarray): int32 CSR offsets into ``pool_cols`` per flight.
+    - pool_cols (np.ndarray): int32 cost-sorted usable column indices per flight.
+    - out_cands (np.ndarray): int32 output buffer receiving candidate column indices.
+    - max_cands (int): maximum total candidates written to ``out_cands``.
+    - max_supp_take (int): maximum LP-support candidates placed ahead of pool order.
+
+    Return
+    --------
+    - output (int): number of candidate column indices written to ``out_cands``.
+    """
     n = 0
     s_lo = int(supp_offsets[f_idx])
     s_hi = int(supp_offsets[f_idx + 1])
@@ -553,7 +594,35 @@ def _csr_polish_2f(
     tmp_ex: np.ndarray,
     tmp_fid: np.ndarray,
 ) -> int:
-    """Resolve 1-blocker conflicts via 2-flight unblocking swaps."""
+    """Resolve single-blocker conflicts via cost-improving 2-flight unblocking swaps.
+
+    Parameters
+    ------------
+    - active_flights (np.ndarray): int32 flights with at least one usable column.
+    - flight_ids_arr (np.ndarray): int64 external flight identifiers by dense index.
+    - min_cost (np.ndarray): float64 cheapest usable column cost per flight.
+    - benefit (float): per-flight service benefit ``M``.
+    - col_cost (np.ndarray): float64 physical delay cost per column.
+    - col_flight (np.ndarray): int32 dense flight index owning each column.
+    - pool_offsets (np.ndarray): int32 CSR offsets into ``pool_cols`` per flight.
+    - pool_cols (np.ndarray): int32 cost-sorted usable column indices per flight.
+    - supp_offsets (np.ndarray): int32 CSR offsets into ``supp_cols`` per flight.
+    - supp_cols (np.ndarray): int32 LP-support column indices per flight.
+    - csr_offsets (np.ndarray): int32 CSR claim offsets per column.
+    - csr_indices (np.ndarray): int32 CSR dense row IDs.
+    - row_offsets (np.ndarray): int32 CSR offsets into ``row_cols`` per row.
+    - row_cols (np.ndarray): int32 usable column indices claiming each row.
+    - loads (np.ndarray): int32 mutable row claim counts updated in place.
+    - rem_cap (np.ndarray): int32 remaining row capacities after ``fixed_loads``.
+    - sel (np.ndarray): int32 mutable per-flight selected column indices.
+    - ord_flights (np.ndarray): int32 scratch buffer for regret-ordered flights.
+    - tmp_ex (np.ndarray): float64 scratch buffer for excess cost values.
+    - tmp_fid (np.ndarray): int64 scratch buffer for tie-break flight IDs.
+
+    Return
+    --------
+    - output (int): number of 2-flight unblocking swaps (or free placements) applied.
+    """
     swaps_2f = 0
     n_ex = _gather_excess_order(
         active_flights, sel, col_cost, min_cost, flight_ids_arr, benefit,
@@ -669,7 +738,31 @@ def _csr_polish_unserved_multi(
     rem_cap: np.ndarray,
     sel: np.ndarray,
 ) -> tuple[int, int]:
-    """Repair unblocked multi-blocker and 1-hop ejection chains for unserved flights."""
+    """Repair unserved flights via multi-blocker displacements and 1-hop ejection chains.
+
+    Parameters
+    ------------
+    - active_flights (np.ndarray): int32 flights with at least one usable column.
+    - flight_ids_arr (np.ndarray): int64 external flight identifiers by dense index.
+    - benefit (float): per-flight service benefit ``M``.
+    - col_cost (np.ndarray): float64 physical delay cost per column.
+    - col_flight (np.ndarray): int32 dense flight index owning each column.
+    - pool_offsets (np.ndarray): int32 CSR offsets into ``pool_cols`` per flight.
+    - pool_cols (np.ndarray): int32 cost-sorted usable column indices per flight.
+    - supp_offsets (np.ndarray): int32 CSR offsets into ``supp_cols`` per flight.
+    - supp_cols (np.ndarray): int32 LP-support column indices per flight.
+    - csr_offsets (np.ndarray): int32 CSR claim offsets per column.
+    - csr_indices (np.ndarray): int32 CSR dense row IDs.
+    - row_offsets (np.ndarray): int32 CSR offsets into ``row_cols`` per row.
+    - row_cols (np.ndarray): int32 usable column indices claiming each row.
+    - loads (np.ndarray): int32 mutable row claim counts updated in place.
+    - rem_cap (np.ndarray): int32 remaining row capacities after ``fixed_loads``.
+    - sel (np.ndarray): int32 mutable per-flight selected column indices.
+
+    Return
+    --------
+    - output (tuple[int, int]): ``(blocker_moves_applied, unserved_flights_repaired)``.
+    """
     n_flights = sel.shape[0]
     swaps_2f = 0
     repaired = 0
@@ -1154,13 +1247,14 @@ def _repair_unserved_submip(
     """
     active_list = [int(f) for f in active_flights]
     unserved_init = [f for f in active_list if int(sel[f]) < 0]
-    if not unserved_init:
+    joint_limit_s = float(master.params.lns_joint_time_limit_s)
+    if not unserved_init or joint_limit_s <= 0.0:
         return sel, 0
     now = time.perf_counter()
     if deadline is not None and now + 0.02 >= deadline:
         return sel, 0
 
-    want_s = min(4.0, 0.40 + 0.12 * max(0, len(unserved_init) - 1))
+    want_s = min(4.0, max(joint_limit_s, 0.40 + 0.12 * max(0, len(unserved_init) - 1)))
     sub_deadline = now + want_s if deadline is None else min(deadline, now + want_s)
 
     cur_sel = sel.copy()
@@ -1171,11 +1265,10 @@ def _repair_unserved_submip(
             loads[csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]] += 1
 
     max_seed = min(4, max(1, max_neighborhood // 6))
-    threads_raw = os.environ.get("COLGEN_GUROBI_THREADS", "1") or "1"
-    try:
-        sub_threads = min(8, max(1, int(threads_raw)))
-    except ValueError:
-        sub_threads = 1
+    n_total_cols = max(0, int(csr_offsets.shape[0] - 1))
+    nnz = int(csr_offsets[-1]) if n_total_cols > 0 else 0
+    csum_buf = np.empty(nnz + 1, dtype=np.int64)
+    csum_buf[0] = 0
 
     total_repaired = 0
     exhausted_seeds: set[int] = set()
@@ -1186,20 +1279,23 @@ def _repair_unserved_submip(
             break
 
         sat_excess = np.maximum(loads - rem_cap + 1, 0)
-
-        def _col_excess(c: int) -> int:
-            return int(sat_excess[csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]].sum())
+        if nnz == 0:
+            col_excess = [0] * n_total_cols
+        else:
+            np.cumsum(sat_excess[csr_indices[:nnz]], out=csum_buf[1:])
+            col_excess = (csum_buf[csr_offsets[1:]] - csum_buf[csr_offsets[:-1]]).tolist()
 
         def _least_blocked_cols(f_idx: int, limit: int) -> list[int]:
+            """Select up to ``limit`` columns for ``f_idx`` ordered by least saturation excess."""
             supp_scored = sorted(
                 supp_cols[f_idx],
-                key=lambda c: (_col_excess(c), -objectives[c], c),
+                key=lambda c: (col_excess[c], -objectives[c], c),
             )[:6]
             picked = list(supp_scored)
             seen_lb = set(picked)
             if len(picked) < limit:
                 pool_scored = sorted(
-                    ((_col_excess(c), idx, c) for idx, c in enumerate(best_cols[f_idx]) if c not in seen_lb),
+                    ((col_excess[c], idx, c) for idx, c in enumerate(best_cols[f_idx]) if c not in seen_lb),
                     key=lambda item: (item[0], item[1]),
                 )
                 for _exc, _idx, c in pool_scored[: limit - len(picked)]:
@@ -1208,19 +1304,20 @@ def _repair_unserved_submip(
 
         u0_cands: dict[int, list[int]] = {}
         u0_min_sat: dict[int, int] = {}
-        for u in pending:
-            best_sat = 1 << 30
-            for c in best_cols[u]:
-                s = _col_excess(c)
-                if s < best_sat:
-                    best_sat = s
-                    if best_sat == 0:
-                        break
-            u0_min_sat[u] = best_sat if best_sat < (1 << 30) else 0
+        timed_out_setup = False
+        for u_pos, u in enumerate(pending):
+            if (u_pos & 15) == 15 and time.perf_counter() >= sub_deadline:
+                timed_out_setup = True
+                break
+            best_sat = min((col_excess[c] for c in best_cols[u]), default=0)
+            u0_min_sat[u] = best_sat
+        if timed_out_setup:
+            break
         pending.sort(key=lambda u: (u0_min_sat[u], len(best_cols[u]), -regret[u], flight_ids[u]))
         u0 = pending[0]
 
         def _direct_blockers(f_idx: int) -> set[int]:
+            """Collect served flights currently occupying rows saturated against ``f_idx``'s top candidates."""
             cands = u0_cands.get(f_idx)
             if cands is None:
                 cands = _least_blocked_cols(f_idx, 24)
@@ -1242,9 +1339,14 @@ def _repair_unserved_submip(
         co_scored: list[tuple[int, float, int, int]] = []
         if max_seed > 1 and u0_blockers:
             for v in pending[1:]:
+                if time.perf_counter() >= sub_deadline:
+                    timed_out_setup = True
+                    break
                 shared = len(u0_blockers & _direct_blockers(v))
                 if shared > 0:
                     co_scored.append((-shared, -regret[v], flight_ids[v], v))
+            if timed_out_setup:
+                break
             co_scored.sort()
         seed_unserved = [u0, *(item[3] for item in co_scored[: max_seed - 1])]
         neighborhood: list[int] = list(seed_unserved)
@@ -1255,8 +1357,14 @@ def _repair_unserved_submip(
         for _hop in range(2):
             if len(neighborhood) >= max_neighborhood or not frontier:
                 break
+            if time.perf_counter() >= sub_deadline:
+                timed_out_setup = True
+                break
             blocker_hits: Counter[int] = Counter()
             for f_idx in frontier:
+                if time.perf_counter() >= sub_deadline:
+                    timed_out_setup = True
+                    break
                 for c in _least_blocked_cols(f_idx, 16):
                     for r_raw in csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]:
                         r = int(r_raw)
@@ -1267,7 +1375,7 @@ def _repair_unserved_submip(
                             g = int(col_flight[c_row])
                             if int(cur_sel[g]) == c_row and g not in in_nb:
                                 blocker_hits[g] += 1
-            if not blocker_hits:
+            if timed_out_setup or not blocker_hits:
                 break
             slots = max_neighborhood - len(neighborhood)
             added = sorted(
@@ -1277,6 +1385,8 @@ def _repair_unserved_submip(
             neighborhood.extend(added)
             in_nb.update(added)
             frontier = added
+        if timed_out_setup:
+            break
 
         res_cap = rem_cap.copy()
         for f_idx in range(len(flight_ids)):
@@ -1291,6 +1401,9 @@ def _repair_unserved_submip(
         by_flight: dict[int, list[int]] = {}
         by_row: dict[int, list[int]] = {}
         for f_idx in neighborhood:
+            if time.perf_counter() >= sub_deadline:
+                timed_out_setup = True
+                break
             chosen_cols: list[int] = []
             seen_c: set[int] = set()
             cur = int(cur_sel[f_idx])
@@ -1357,6 +1470,8 @@ def _repair_unserved_submip(
                 for r in csr_indices[int(csr_offsets[c]) : int(csr_offsets[c + 1])]:
                     by_row.setdefault(int(r), []).append(local)
             by_flight[f_idx] = flist
+        if timed_out_setup:
+            break
 
         if not by_flight or len(local_cols) <= len(by_flight):
             exhausted_seeds.update(seed_unserved)
@@ -1374,7 +1489,7 @@ def _repair_unserved_submip(
         rem_s = sub_deadline - time.perf_counter()
         if rem_s <= 0.01:
             break
-        call_budget = min(0.45, max(0.03, rem_s))
+        call_budget = min(joint_limit_s, rem_s)
 
         n_vars = len(local_cols)
         sub_obj = np.array([objectives[c] for c in local_cols], dtype=np.float64)
@@ -1384,11 +1499,11 @@ def _repair_unserved_submip(
         )
         x_sol: np.ndarray | None = None
         if master.backend.name == "gurobi":
-            import gurobipy as gp
+            gp = _gurobi_module()
 
-            with gp.Model("bc-unserved-repair") as model:
+            with _gurobi_model(gp, "bc-unserved-repair") as model:
                 model.Params.OutputFlag = 0
-                model.Params.Threads = sub_threads
+                model.Params.Threads = 1
                 model.Params.Seed = master.seed
                 model.Params.MIPGap = 0.0
                 model.ModelSense = gp.GRB.MAXIMIZE
@@ -1403,7 +1518,10 @@ def _repair_unserved_submip(
                     )
                 for var, wval in zip(variables, warm):
                     var.Start = float(wval)
-                model.Params.TimeLimit = call_budget
+                rem_opt_s = sub_deadline - time.perf_counter()
+                if rem_opt_s <= 0.0:
+                    break
+                model.Params.TimeLimit = max(1e-6, min(call_budget, rem_opt_s))
                 model.optimize()
                 if model.SolCount > 0:
                     x_sol = np.array([var.X for var in variables], dtype=np.float64)
@@ -1423,12 +1541,15 @@ def _repair_unserved_submip(
                 rhs_u.append(float(cap))
             mat = csc_matrix((np.ones(len(r_idx)), (r_idx, c_idx)), shape=(len(rhs_u), n_vars))
             lower = np.full(len(rhs_u), -math.inf, dtype=np.float64)
+            rem_opt_s = sub_deadline - time.perf_counter()
+            if rem_opt_s <= 0.0:
+                break
             res = milp(
                 -sub_obj,
                 integrality=np.ones(n_vars, dtype=np.int32),
                 bounds=Bounds(0.0, 1.0),
                 constraints=LinearConstraint(mat, lower, np.asarray(rhs_u, dtype=np.float64)),
-                options={"time_limit": call_budget, "mip_rel_gap": 0.0},
+                options={"time_limit": max(1e-6, min(call_budget, rem_opt_s)), "mip_rel_gap": 0.0},
             )
             x_sol = res.x
 
@@ -1503,6 +1624,33 @@ def warm_bc_rounding_kernels() -> None:
     )
 
 
+def _make_bc_stats(
+    *,
+    best_cost: float,
+    best_objective: float,
+    served: int,
+    n_trials: int = 0,
+    swaps_1f: int = 0,
+    swaps_2f: int = 0,
+    unserved_repaired: int = 0,
+    submip_repaired: int = 0,
+    started: float,
+) -> dict[str, float | int | str]:
+    """Assemble the standardized ``master.last_bc_round_stats`` diagnostic dictionary."""
+    return {
+        "mode": "bc",
+        "best_cost": best_cost,
+        "best_objective": best_objective,
+        "served": served,
+        "n_trials": n_trials,
+        "swaps_1f": swaps_1f,
+        "swaps_2f": swaps_2f,
+        "unserved_repaired": unserved_repaired,
+        "submip_repaired": submip_repaired,
+        "wall_s": time.perf_counter() - started,
+    }
+
+
 def bc_round_heuristic(
     master: RestrictedMaster,
     x: Sequence[float],
@@ -1524,7 +1672,8 @@ def bc_round_heuristic(
     - master (RestrictedMaster): restricted master owning columns, flight IDs, and capacities.
     - x (Sequence[float]): finite LP primal solution vector aligned with ``master._columns``.
     - rng (np.random.Generator): pseudo-random generator for randomized ``alpha`` restarts.
-    - n_tries (int | None): randomized trial count; ``None`` uses ``master.params.n_heuristic_tries``.
+    - n_tries (int | None): randomized restart budget (runs ``max(16, n_tries)`` randomized
+      alpha trials; ``None`` uses ``master.params.n_heuristic_tries``).
     - deadline (float | None): optional ``time.perf_counter()`` cutoff across trials and polish.
 
     Return
@@ -1543,19 +1692,14 @@ def bc_round_heuristic(
 
     n_flights = len(master.flight_ids)
     n_cols = len(master._columns)
-    if n_flights == 0 or n_cols == 0:
-        master.last_bc_round_stats = {
-            "mode": "bc",
-            "best_cost": n_flights * master.params.M,
-            "best_objective": 0.0,
-            "served": 0,
-            "n_trials": 0,
-            "swaps_1f": 0,
-            "swaps_2f": 0,
-            "unserved_repaired": 0,
-            "submip_repaired": 0,
-            "wall_s": time.perf_counter() - started,
-        }
+    benefit = float(master.params.M)
+    if n_flights == 0 or n_cols == 0 or (deadline is not None and started >= deadline):
+        master.last_bc_round_stats = _make_bc_stats(
+            best_cost=n_flights * benefit,
+            best_objective=0.0,
+            served=0,
+            started=started,
+        )
         return {}
 
     csr_offsets, csr_indices, col_flight, col_obj, _ = master._csr_arrays()
@@ -1573,7 +1717,6 @@ def bc_round_heuristic(
 
     columns = master._columns
     objectives = master._objectives
-    benefit = float(master.params.M)
     col_cost = [float(col.delay_s) for col in columns]
     col_dep = [int(col.departure_step) for col in columns]
     col_dep_arr = np.asarray(col_dep, dtype=np.int32)
@@ -1598,6 +1741,14 @@ def bc_round_heuristic(
     flight_ids = master.flight_ids
     flight_ids_arr = np.asarray(flight_ids, dtype=np.int64)
     for f_idx, fid in enumerate(flight_ids):
+        if (f_idx & 31) == 31 and deadline is not None and time.perf_counter() >= deadline:
+            master.last_bc_round_stats = _make_bc_stats(
+                best_cost=n_flights * benefit,
+                best_objective=0.0,
+                served=0,
+                started=started,
+            )
+            return {}
         pool = [c for c in master._columns_by_flight.get(fid, ()) if usable[c] != 0]
         if not pool:
             continue
@@ -1673,25 +1824,20 @@ def bc_round_heuristic(
 
     active_list = [f for f in range(n_flights) if best_cols[f]]
     active_arr = np.asarray(active_list, dtype=np.int32) if active_list else _EMPTY_I32
-    if not active_list:
-        master.last_bc_round_stats = {
-            "mode": "bc",
-            "best_cost": n_flights * benefit,
-            "best_objective": 0.0,
-            "served": 0,
-            "n_trials": 0,
-            "swaps_1f": 0,
-            "swaps_2f": 0,
-            "unserved_repaired": 0,
-            "submip_repaired": 0,
-            "wall_s": time.perf_counter() - started,
-        }
+    if not active_list or (deadline is not None and time.perf_counter() >= deadline):
+        master.last_bc_round_stats = _make_bc_stats(
+            best_cost=n_flights * benefit,
+            best_objective=0.0,
+            served=0,
+            started=started,
+        )
         return {}
 
     target_cols = np.zeros(n_flights, dtype=np.int32)
     target_times = np.zeros(n_flights, dtype=np.int32)
 
     def _fill_targets(alphas: Sequence[float], by_arrival: bool) -> None:
+        """Populate ``target_cols`` and ``target_times`` from per-flight quantile ``alphas``."""
         s_lists = supp_by_arr if by_arrival else supp_by_dep
         c_lists = cum_arr if by_arrival else cum_dep
         t_arr = col_arr_arr if by_arrival else col_dep_arr
@@ -1706,6 +1852,7 @@ def bc_round_heuristic(
             target_times[f_idx] = t_arr[col_c]
 
     def _alpha_step(f_idx: int, alpha: float, by_arrival: bool) -> int:
+        """Return ``f_idx``'s arrival or departure step at cumulative support quantile ``alpha``."""
         cum = cum_arr[f_idx] if by_arrival else cum_dep[f_idx]
         ordered = supp_by_arr[f_idx] if by_arrival else supp_by_dep[f_idx]
         pos = bisect.bisect_left(cum, alpha)
@@ -1718,6 +1865,7 @@ def bc_round_heuristic(
     n_trials = 0
 
     def _record_trial(order_list: list[int], alphas: Sequence[float], *, by_arrival: bool) -> None:
+        """Run one compiled CSR quantile-guided greedy trial and deduplicate the resulting schedule."""
         nonlocal n_trials
         _fill_targets(alphas, by_arrival)
         order_arr = np.asarray(order_list, dtype=np.int32)
@@ -1820,7 +1968,12 @@ def bc_round_heuristic(
     best_submip_repaired = 0
 
     for _trial_obj, trial_sel in top_trials:
-        if best_sig is not None and deadline is not None and time.perf_counter() >= deadline:
+        if deadline is not None and time.perf_counter() >= deadline:
+            if best_sig is None:
+                best_sel = trial_sel
+                best_obj = math.fsum(
+                    objectives[int(trial_sel[f])] for f in range(n_flights) if trial_sel[f] >= 0
+                )
             break
         p_obj, p_sel, s1, s2, s_un = _bc_polish_csr(
             trial_sel,
@@ -1857,7 +2010,9 @@ def bc_round_heuristic(
             best_swaps_2f = int(s2)
             best_unserved_repaired = int(s_un)
 
-    if any(int(best_sel[f]) < 0 for f in active_list):
+    if any(int(best_sel[f]) < 0 for f in active_list) and (
+        deadline is None or time.perf_counter() < deadline
+    ):
         sub_sel, sub_repaired = _repair_unserved_submip(
             master,
             best_sel,
@@ -1877,33 +2032,36 @@ def bc_round_heuristic(
             rem_cap,
             deadline=deadline,
         )
-        if sub_repaired > 0 or (
-            math.fsum(objectives[int(sub_sel[f])] for f in range(n_flights) if sub_sel[f] >= 0)
-            > best_obj + 1e-9
-        ):
+        sub_exact_obj = math.fsum(
+            objectives[int(sub_sel[f])] for f in range(n_flights) if sub_sel[f] >= 0
+        )
+        if sub_exact_obj > best_obj + 1e-9:
             best_submip_repaired = sub_repaired
-            _, best_sel, extra_1f, extra_2f, extra_un = _bc_polish_csr(
-                sub_sel,
-                active_arr,
-                flight_ids_arr,
-                min_cost,
-                benefit,
-                col_cost_arr,
-                col_obj,
-                col_flight,
-                pool_offsets,
-                pool_cols,
-                supp_offsets,
-                supp_cols_arr,
-                csr_offsets,
-                csr_indices,
-                row_offsets,
-                row_cols,
-                rem_cap,
-            )
-            best_swaps_1f += int(extra_1f)
-            best_swaps_2f += int(extra_2f)
-            best_unserved_repaired += int(extra_un)
+            if deadline is not None and time.perf_counter() >= deadline:
+                best_sel = sub_sel
+            else:
+                _, best_sel, extra_1f, extra_2f, extra_un = _bc_polish_csr(
+                    sub_sel,
+                    active_arr,
+                    flight_ids_arr,
+                    min_cost,
+                    benefit,
+                    col_cost_arr,
+                    col_obj,
+                    col_flight,
+                    pool_offsets,
+                    pool_cols,
+                    supp_offsets,
+                    supp_cols_arr,
+                    csr_offsets,
+                    csr_indices,
+                    row_offsets,
+                    row_cols,
+                    rem_cap,
+                )
+                best_swaps_1f += int(extra_1f)
+                best_swaps_2f += int(extra_2f)
+                best_unserved_repaired += int(extra_un)
 
     result = {
         flight_ids[f]: columns[int(best_sel[f])]
@@ -1914,16 +2072,15 @@ def bc_round_heuristic(
         raise RuntimeError("bc_round_heuristic produced a row-infeasible selection")
     served = len(result)
     best_cost = n_flights * benefit - master.objective_of(result)
-    master.last_bc_round_stats = {
-        "mode": "bc",
-        "best_cost": best_cost,
-        "best_objective": master.objective_of(result),
-        "served": served,
-        "n_trials": n_trials,
-        "swaps_1f": best_swaps_1f,
-        "swaps_2f": best_swaps_2f,
-        "unserved_repaired": best_unserved_repaired,
-        "submip_repaired": best_submip_repaired,
-        "wall_s": time.perf_counter() - started,
-    }
+    master.last_bc_round_stats = _make_bc_stats(
+        best_cost=best_cost,
+        best_objective=master.objective_of(result),
+        served=served,
+        n_trials=n_trials,
+        swaps_1f=best_swaps_1f,
+        swaps_2f=best_swaps_2f,
+        unserved_repaired=best_unserved_repaired,
+        submip_repaired=best_submip_repaired,
+        started=started,
+    )
     return result

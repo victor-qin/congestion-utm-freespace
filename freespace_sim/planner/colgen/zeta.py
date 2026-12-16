@@ -355,8 +355,8 @@ def synthesize_shifted_columns(
     if steps <= 0:
         return ()
     dt = float(graph.cfg.dt_s)
-    base_step = int(math.ceil(graph.fg.request.t_departure / dt))
-    latest_step = base_step + int(math.floor(graph.cfg.max_ground_delay_s / dt + 1e-12))
+    base_step = graph.fg.base_step
+    latest_step = graph.fg.latest_departure_step
     deltas = [
         delta
         for k in range(1, steps + 1)
@@ -443,7 +443,7 @@ def synthesize_shifted_columns(
 def price_zeta(
     graph: RouteGraph, duals: Mapping[RowKey, float], pi_f: float, params: ColGenParams,
     *, known_columns: Sequence[Column] = (), forbidden_rows: AbstractSet[RowKey] = frozenset(),
-    deadline: float | None = None, _include_shifts: bool = True,
+    deadline: float | None = None,
 ) -> ZetaPricingResult:
     """Translate a frozen master objective into shared search and back to reduced costs.
 
@@ -456,7 +456,6 @@ def price_zeta(
     - known_columns (Sequence[Column]): supplied routes, revalidated by search.
     - forbidden_rows (AbstractSet[RowKey]): saturated reservation rows.
     - deadline (float | None): absolute cutoff covering setup and search.
-    - _include_shifts (bool): synthesize shifted micro-ladder columns when True.
 
     Return
     --------
@@ -488,8 +487,15 @@ def price_zeta(
     column = _column(result.route)
     extra_columns = tuple(col for col in (_column(r) for r in result.extra_routes) if col is not None)
     shifted_columns: tuple[Column, ...] = ()
-    if _include_shifts and params.zeta_detour_ladder_steps > 0 and column is not None:
-        seen_shifted: set[Column] = {column, *extra_columns, *known_columns}
+    if params.zeta_detour_ladder_steps > 0 and column is not None:
+        seen_shifted: set[Column] = {column, *extra_columns}
+        for kc in known_columns:
+            if kc.claims:
+                seen_shifted.add(kc)
+            else:
+                canon_kc = graph.canonical_column(kc, model)
+                if canon_kc is not None and abs(canon_kc.delay_s - kc.delay_s) <= 1e-12:
+                    seen_shifted.add(canon_kc)
         built_shifts: list[Column] = []
         for anchor in (column, *extra_columns):
             anchor_rc = model.reduced_cost(

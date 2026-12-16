@@ -1030,6 +1030,48 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
     assert res_default.stats["objective_cost"] == res_sync.stats["objective_cost"]
 
 
+def test_pool_gain_stop_override_and_wire_shifted_columns() -> None:
+    """Per-sweep gain_stop overrides worker settings and unpacks compact wire shifted columns."""
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool
+
+    cfg = _cfg(max_ground_delay_s=8.0, max_detour_factor=2.0)
+    params = _params(n_pricing_workers=2, seed_ladder_steps=1, zeta_detour_ladder_steps=1)
+    opts = ZetaOptions(backend="reference", connection_mode="hex12", arrival_snap_s=1.0, early_return=True)
+    row_index = RowIndex()
+    graphs = {
+        fid: ZetaGraph(
+            build_flight_graph(_request(fid, (0, 0), (3, 0), cfg), cfg, (), params),
+            cfg,
+            row_index,
+            opts,
+        )
+        for fid in (1, 2, 3)
+    }
+    known = {fid: list(g.seed_columns(params)) for fid, g in graphs.items()}
+    duals = {next(iter(known[1][0].claims)): 3.0}
+    flight_duals = {fid: params.M - known[fid][0].delay_s for fid in graphs}
+
+    for ws, asettle in ((False, False), (True, True)):
+        with ZetaPricingPool(graphs, params, work_stealing=ws, async_settle=asettle) as pool:
+            seeded = pool.run_seed_sweep({})
+            assert seeded.complete and seeded.failure is None
+            sweep = pool.run_sweep(duals, flight_duals, known, gain_stop=5.0)
+            assert sweep.complete and sweep.failure is None
+            assert [fid for fid, _ in sweep.results] == [1, 2, 3]
+            for fid, res in sweep.results:
+                expected = price_zeta(
+                    graphs[fid],
+                    duals,
+                    flight_duals[fid],
+                    replace(params, zeta_pricing_gain_stop=5.0),
+                    known_columns=known[fid],
+                )
+                assert res.reason == expected.reason and res.upper_bound == expected.upper_bound
+                assert res.shifted_columns == expected.shifted_columns
+                for col in res.shifted_columns:
+                    assert col in pool._worker_canonical_columns
+
+
 def test_zeta_multi_host_pool_rebalances_skews_clocks_and_detects_remote_death(monkeypatch):
     """Multi-host Zeta workers share answers, survive monotonic clock skew, and fail fast on SIGKILL."""
     import multiprocessing.connection as mp_connection

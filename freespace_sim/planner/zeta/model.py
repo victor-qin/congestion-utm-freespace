@@ -102,6 +102,11 @@ class SearchSettings:
       and reservation costs before an early return, supplied by an optimizer adapter.
     - gain_stop (float): optional early-return threshold on the full-price gain upper
       bound, in objective points. Zero disables this incomplete pricing exit.
+    - max_routes (int): maximum number of spatially distinct improving routes to collect.
+    - max_spatial_overlap (float): maximum interior-cell Jaccard overlap in ``(0, 1]`` for
+      extra spatially distinct routes.
+    - extra_route_expansions (int): additional A* expansions after the first eligible route
+      when ``max_routes > 1`` (under both early-return and full-search modes).
     """
 
     model: CostModel = CostModel()
@@ -109,6 +114,9 @@ class SearchSettings:
     target_cost: float | None = None
     improvement_guard: Callable[[float, float], bool] | None = field(default=None, compare=False)
     gain_stop: float = 0.0
+    max_routes: int = 1
+    max_spatial_overlap: float = 0.65
+    extra_route_expansions: int = 256
 
     def __post_init__(self) -> None:
         """Reject invalid numerical stopping controls before entering native code."""
@@ -121,6 +129,17 @@ class SearchSettings:
             raise ValueError("target_cost must be finite or None")
         if not math.isfinite(self.gain_stop) or self.gain_stop < 0.0:
             raise ValueError("gain_stop must be finite and nonnegative")
+        if isinstance(self.max_routes, bool) or operator.index(self.max_routes) < 1:
+            raise ValueError("max_routes must be a positive integer")
+        object.__setattr__(self, "max_routes", operator.index(self.max_routes))
+        if isinstance(self.extra_route_expansions, bool) or operator.index(self.extra_route_expansions) < 0:
+            raise ValueError("extra_route_expansions must be a nonnegative integer")
+        object.__setattr__(self, "extra_route_expansions", operator.index(self.extra_route_expansions))
+        if (isinstance(self.max_spatial_overlap, bool)
+                or not math.isfinite(self.max_spatial_overlap)
+                or not (0.0 < float(self.max_spatial_overlap) <= 1.0)):
+            raise ValueError("max_spatial_overlap must be finite and in (0, 1]")
+        object.__setattr__(self, "max_spatial_overlap", float(self.max_spatial_overlap))
 
     def accepts(self, physical_cost: float, reservation_cost: float) -> bool:
         """Apply an adapter's optional extra check without changing route ranking."""

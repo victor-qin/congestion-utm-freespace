@@ -3450,3 +3450,42 @@ def test_warm_start_max_shift_is_below_the_shared_origin_threshold():
     )
     assert set(at_sixteen) == {1, 2}, "sixteen steps is enough to clear a shared origin"
     assert stats["rows over cap"] == 0
+
+
+def test_restricted_master_add_columns_matches_sequential_add_column() -> None:
+    """Batch add_columns matches sequential add_column on indices, rows, warm starts, LP, and IP."""
+    r1 = RowKey.cell(0, 1, 0, 1)
+    r2 = RowKey.cell(0, 2, 0, 1)
+    r_term = RowKey.term("hub", 3)
+    rows_seq = RowIndex({"hub": 1})
+    rows_bat = RowIndex({"hub": 1})
+    params = _params(solver="highs", M=1000.0)
+    m_seq = RestrictedMaster((1, 2), rows_seq, params)
+    m_bat = RestrictedMaster((1, 2), rows_bat, params)
+
+    s1 = _synthetic_column(1, 1.0, frozenset({r1}))
+    c1_alt = _synthetic_column(1, 5.0, frozenset({r_term}), departure_step=1)
+    c2_blk = _synthetic_column(2, 1.0, frozenset({r1, r2}))
+    c2_alt = _synthetic_column(2, 4.0, frozenset({r2}), departure_step=2)
+
+    assert [m_seq.add_column(s1)] == m_bat.add_columns((s1,))
+    m_seq.materialize_rows((r1, r2))
+    m_bat.materialize_rows((r1, r2))
+    m_seq.set_heuristic({1: s1})
+    m_bat.set_heuristic({1: s1})
+
+    batch = (c2_blk, c1_alt, s1, c2_alt)
+    idx_seq = [m_seq.add_column(c) for c in batch]
+    idx_bat = m_bat.add_columns(batch)
+    assert idx_bat == idx_seq
+    assert m_bat.columns == m_seq.columns
+    assert m_bat.bindable_rows == m_seq.bindable_rows
+    assert m_bat.materialized_rows == m_seq.materialized_rows
+    assert np.array_equal(m_bat._warm_start, m_seq._warm_start)
+
+    lp_seq, duals_seq, x_seq = m_seq.solve_lp()
+    lp_bat, duals_bat, x_bat = m_bat.solve_lp()
+    assert lp_bat == pytest.approx(lp_seq)
+    assert duals_bat == duals_seq
+    assert np.allclose(x_bat, x_seq)
+    assert m_bat.solve_ip() == m_seq.solve_ip()

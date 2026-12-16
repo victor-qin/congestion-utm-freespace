@@ -2242,11 +2242,12 @@ class ZetaPricingPool:
                     raise _PoolFailure("deadline", "deadline expired waiting for pricing or cleanup")
             if self._work_stealing:
                 assert len(worker_ended) == self._n_workers
-                if operation == "seed":
-                    self._owned = tuple(
-                        tuple(fid for fid in self._flight_ids if self._worker_of[fid] == w)
-                        for w in range(self._n_workers)
-                    )
+                # A partial obstacle sweep can follow any operation without a rebalance.
+                # Include idle flights while refreshing the queues after steals.
+                by_worker: list[list[int]] = [[] for _ in range(self._n_workers)]
+                for fid in self._flight_ids:
+                    by_worker[self._worker_of[fid]].append(fid)
+                self._owned = tuple(tuple(fids) for fids in by_worker)
             if self._async_settle and unsettled:
                 self._pending_settle = (epoch, unsettled)
             self._busy = False

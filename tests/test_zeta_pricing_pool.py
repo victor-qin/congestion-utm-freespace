@@ -1726,6 +1726,18 @@ def test_graph_claimable_scope_and_obstacle_sweep_parity(work_stealing: bool) ->
         seed_sweep = pool.run_seed_sweep({}, fixed_forbidden)
         assert seed_sweep.complete and seed_sweep.failure is None
         pool_known = {fid: list(seed.columns) for fid, seed in seed_sweep.results}
+        if work_stealing:
+            # A single task moves to the idle first worker. The next sweep must still
+            # dispatch both flights exactly once, even before pricing has timing data.
+            owners = pool.worker_of
+            first, second = (next(fid for fid, w in owners.items() if w == i) for i in (0, 1))
+            for subset in ((second,), (first, second)):
+                partial = pool.run_obstacle_sweep(
+                    {fid: (ObstacleView(),) for fid in subset},
+                    base_forbidden, fixed_forbidden, pool_known,
+                )
+                assert partial.complete and partial.failure is None
+                assert sorted(fid for fid, _ in partial.results) == sorted(subset)
         obs_sweep = pool.run_obstacle_sweep(specs, base_forbidden, fixed_forbidden, pool_known)
         assert obs_sweep.complete and obs_sweep.failure is None
         obs_by_fid = dict(obs_sweep.results)

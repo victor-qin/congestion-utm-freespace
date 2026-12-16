@@ -1195,7 +1195,7 @@ def build_cg_obstacle_specs(
     - row_index (RowIndex): capacity authority for cell and terminal rows.
     - fixed_loads (Mapping[RowKey, int]): fixed row occupancy counts.
     - pool_by_flight (Mapping[int, Sequence[Column]]): known master columns per flight.
-    - params (ColGenParams): obstacle mode (``best_response`` or ``hotspot``) and view budget.
+    - params (ColGenParams): best-response (``br``) or hotspot (``hs``) mode and cost settings.
 
     Return
     --------

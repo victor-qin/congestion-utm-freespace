@@ -1790,6 +1790,52 @@ def test_colgen_round_trip_scenarios_plan_verify_and_compare_to_astar(scenario_n
     assert cg_cost > 0.0 and as_cost > 0.0
 
 
+def test_zeta_recombines_unblocked_legs_under_changing_prices() -> None:
+    """Reuse the good halves of blocked trips even with only one search expansion."""
+    from freespace_sim.planner.colgen.network import RowIndex, RowKey, build_flight_graph
+    from freespace_sim.planner.colgen.objective import cost_model
+    from freespace_sim.planner.colgen.translate import Column
+    from freespace_sim.planner.colgen.zeta import ZetaGraph, ZetaOptions, price_zeta
+
+    cfg = SimConfig(
+        planner="colgen", dt_s=4.0, nominal_speed_mps=30.0, flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0, turnaround_s=16.0, max_ground_delay_s=100.0,
+    )
+    req = FlightRequest(1, _point((0, 0), cfg), _point((4, 0), cfg), 0.0, return_to_origin=True)
+    params = ColGenParams(solver="highs", n_pricing_workers=0, zeta_detour_ladder_steps=0)
+    model = cost_model(cfg, params)
+    graph = ZetaGraph(
+        build_flight_graph(req, cfg, (), params, _ground_pad_rows=True), cfg, RowIndex(),
+        ZetaOptions(connection_mode="hex12", forward_cruise=True, arrival_snap_s=1.0,
+                    early_return=True, max_expansions=1),
+    )
+    seed = graph.seed_columns(params)[0]
+    rb = seed.return_departure_step
+    assert rb is not None
+
+    def trip(out_shift: int, ret_shift: int) -> Column:
+        """Build the expected itinerary through the full reservation authority."""
+        raw = replace(seed, departure_step=out_shift, return_departure_step=rb + ret_shift)
+        col = graph.canonical_column(raw, model)
+        assert col is not None
+        return col
+
+    known = [trip(i, i) for i in range(1, 14)] + [trip(0, 20)]
+    # The origin wall blocks early shifted departures. The customer wall blocks the long hold.
+    walls = frozenset({RowKey.cell((0, 0), -1, 9), RowKey.cell((4, 0), -1, rb + 18)})
+    assert all(not col.claims.isdisjoint(walls) for col in known)
+    for shift in (1, 8):
+        duals = {RowKey.cell((4, 0), 0, rb + i): 100.0 for i in range(shift)}
+        duals[RowKey.cell((4, 0), -1, rb - 1)] = 1.5
+        result = price_zeta(
+            graph, duals, params.M - 38.0, params, known_columns=known, forbidden_rows=walls,
+        )
+        assert result.column == trip(0, shift)
+        assert result.column.claims.isdisjoint(walls)
+        assert result.reduced_cost == pytest.approx(38.0 - shift * cfg.dt_s - 1.5)
+        assert result.upper_bound >= result.reduced_cost
+
+
 def test_zeta_colgen_round_trip_modes_overflight_walls_and_guards():
     """Zeta* CG solves round trips across forward12/hex12, respects walls, allows 100 m overflight, and enforces H1/H2."""
     from freespace_sim.planner.colgen.network import RowKey
@@ -2089,10 +2135,27 @@ def test_zeta_colgen_round_trip_modes_overflight_walls_and_guards():
         for r in seed_t0.claims
         if r.kind == "cell" and r.level == 0 and rt_t0.min_ret_step <= r.step <= rt_t0.max_out_step
     }
-    pr_t0 = price_zeta(
-        zg_tb40_t0, overlap_duals, params.M - (seed_t0.delay_s + 5.0), params,
-        known_columns=[seed_t0],
-    )
+    model_t0 = cost_model(cfg_tb40_t0, params)
+    known_t0 = [zg_tb40_t0.shift_seed_column(seed_t0, i, model_t0) for i in range(5)]
+    assert all(known_t0)
+    pi_t0 = params.M - (seed_t0.delay_s + 5.0)
+    pr_t0 = price_zeta(zg_tb40_t0, overlap_duals, pi_t0, params, known_columns=known_t0)
+    # Overlapping reservations pay once. Every feasible recombination must respect the bound.
+    def union_rc(col):
+        """Price the canonical composite directly from its unique capacity rows."""
+        return model_t0.reduced_cost(
+            benefit=params.M, cost=col.delay_s, pi_f=pi_t0,
+            dual_cost=math.fsum(overlap_duals.get(r, 0.0) for r in col.claims),
+        )
+
+    assert pr_t0.column is not None
+    assert pr_t0.reduced_cost == pytest.approx(union_rc(pr_t0.column))
+    for out in known_t0:
+        for back in known_t0:
+            raw = replace(out, return_departure_step=back.return_departure_step)
+            pair = zg_tb40_t0.canonical_column(raw, model_t0)
+            if pair is not None:
+                assert pr_t0.upper_bound >= union_rc(pair) - params.epsilon
     if not pr_t0.complete and pr_t0.merge_error_bound == 0.0 and pr_t0.reason != "improving_column":
         assert pr_t0.reason != "merge_uncertainty"
 

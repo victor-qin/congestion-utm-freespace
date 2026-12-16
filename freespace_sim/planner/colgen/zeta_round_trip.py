@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
+from functools import cache
 import heapq
 import math
 import time
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from .zeta import ZetaPricingResult
 
 Cell = tuple[int, int]
+_LegKey = tuple[int, int | None, int | None, tuple[Cell, ...]]
 
 _SUBGRAPH_CACHE_CAP = 64
 # Takeoff-row sets cached across all hold subgraphs of one flight; each set spans the whole
@@ -34,7 +36,7 @@ _SUBGRAPH_CACHE_CAP = 64
 _HOLD_ROWS_CACHE_BUDGET = 200_000
 # Composite canonicalizations kept per flight before the cache is reset.
 _RT_CANONICAL_CACHE_CAP = 20_000
-# Known single-leg routes paired per side when composing incumbents from the column pool.
+# Limit exact composite probes per window, including fallbacks for overlapping claims.
 _PAIR_TOP_K = 6
 _RT_CONT_TERM_ID = "__zeta_rt_rb__"
 _RT_OOB_CONT_ROW = RowKey.term(_RT_CONT_TERM_ID, -1)
@@ -1230,6 +1232,62 @@ def _partition_duals_for_lower_bound(
     return duals, duals_ret, tuple(overlaps)
 
 
+def _leg_key(route: Route) -> _LegKey:
+    """Identify a timed leg independently of its search-specific cost and claims."""
+    return (route.departure_step, route.origin_lane_idx, route.dest_lane_idx, route.cell_path)
+
+
+def _ranked_pairs(
+    windows: Sequence[tuple[int, int, float, Route]],
+    returns: Sequence[tuple[int, float, Route]],
+    tried: AbstractSet[tuple[_LegKey, _LegKey]],
+) -> list[tuple[Route, Route]]:
+    """
+    Shortlist compatible legs by estimated cost and retain input order for exact pricing.
+
+    Parameters
+    ------------
+    - windows (Sequence[tuple[int, int, float, Route]]): inclusive return limits, score and outbound.
+    - returns (Sequence[tuple[int, float, Route]]): departure step, score and return.
+    - tried (AbstractSet): timed pairs already evaluated under the current prices.
+
+    Return
+    --------
+    - pairs (list[tuple[Route, Route]]): at most K outbound and return pairs.
+    """
+    def candidates() -> Iterator[tuple[float, int, int]]:
+        """Each return needs at most K compatible outbounds to supply the global top K."""
+        pending = sorted(range(len(windows)), key=lambda i: windows[i][0])
+        active: list[tuple[float, int, int]] = []
+        pos = 0
+        for j in sorted(range(len(returns)), key=lambda j: returns[j][0]):
+            d2, ret_score, ret_route = returns[j]
+            ret_key = _leg_key(ret_route)
+            while pos < len(pending) and windows[pending[pos]][0] <= d2:
+                i = pending[pos]
+                _, hi, score, _ = windows[i]
+                heapq.heappush(active, (score, i, hi))
+                pos += 1
+            restore = []
+            offered = 0
+            while active and offered < _PAIR_TOP_K:
+                score, i, hi = heapq.heappop(active)
+                if hi < d2:
+                    continue
+                restore.append((score, i, hi))
+                if (_leg_key(windows[i][3]), ret_key) in tried:
+                    continue
+                offered += 1
+                yield score + ret_score, i, j
+            for entry in restore:
+                heapq.heappush(active, entry)
+
+    # Near-equal estimates can round differently from exact composite prices.
+    # Keep the exhaustive traversal's tie order among the selected pairs.
+    shortlist = heapq.nsmallest(_PAIR_TOP_K, candidates())
+    return [(windows[i][3], returns[j][2]) for i, j in sorted((i, j) for _, i, j in shortlist)]
+
+
 def price_round_trip_zeta(
     graph: RouteGraph,
     rt: RoundTripZetaState,
@@ -1281,36 +1339,33 @@ def price_round_trip_zeta(
     best_rc = -math.inf
     known_set: set[Column] = set()
     known_out_routes: list[Route] = []
-    seen_out_keys: set[tuple[object, ...]] = set()
+    seen_out_keys: set[_LegKey] = set()
     known_ret_by_d2: dict[int, list[Route]] = {}
-    seen_ret_keys: set[tuple[object, ...]] = set()
-    # Cheapest composite total seen per single-leg route, used to rank pairing candidates.
-    leg_best_cost: dict[tuple[bool, tuple[object, ...]], float] = {}
+    seen_ret_keys: set[_LegKey] = set()
+    tried_pairs: set[tuple[_LegKey, _LegKey]] = set()
 
-    def _leg_key(route: Route) -> tuple[object, ...]:
-        """Identify a single-leg route by departure, lanes, and cell path."""
-        return (route.departure_step, route.origin_lane_idx, route.dest_lane_idx, route.cell_path)
-
-    def _top_routes(routes: Sequence[Route], outbound: bool) -> Sequence[Route]:
-        """Keep the ``_PAIR_TOP_K`` known routes with the cheapest composites (stable ties)."""
-        if len(routes) <= _PAIR_TOP_K:
-            return tuple(routes)
-        return heapq.nsmallest(
-            _PAIR_TOP_K,
-            routes,
-            key=lambda r: leg_best_cost.get((outbound, _leg_key(r)), math.inf),
-        )
-
-    def _consider_column(raw_col: Column, *, is_known: bool = False) -> Column | None:
+    def _consider_column(raw_col: Column, *, is_known: bool = False) -> None:
         """Canonicalize ``raw_col``, check walls, and update the incumbent best composite."""
         nonlocal best_col, best_cost, best_rc
         canon = rt.canonical_column(raw_col, model)
         if canon is None:
-            return None
+            return
         if is_known:
             known_set.add(canon)
+        out_r = _out_route_from_column(canon)
+        out_k = _leg_key(out_r)
+        ret_r = _ret_route_from_column(canon)
+        ret_k = _leg_key(ret_r)
+        tried_pairs.add((out_k, ret_k))
+        if out_k not in seen_out_keys:
+            seen_out_keys.add(out_k)
+            known_out_routes.append(out_r)
+        if ret_k not in seen_ret_keys:
+            seen_ret_keys.add(ret_k)
+            known_ret_by_d2.setdefault(ret_r.departure_step, []).append(ret_r)
+        # A wall on one leg need not exclude its partner from another itinerary.
         if not canon.claims.isdisjoint(forbidden_rows):
-            return None
+            return
         dual_sum = math.fsum(duals.get(row, 0.0) for row in canon.claims)
         total_cost = canon.delay_s + dual_sum
         rc = model.reduced_cost(
@@ -1322,21 +1377,6 @@ def price_round_trip_zeta(
             best_col = canon
             best_cost = total_cost
             best_rc = rc
-        out_r = _out_route_from_column(canon)
-        out_k = _leg_key(out_r)
-        if total_cost < leg_best_cost.get((True, out_k), math.inf):
-            leg_best_cost[(True, out_k)] = total_cost
-        if out_k not in seen_out_keys:
-            seen_out_keys.add(out_k)
-            known_out_routes.append(out_r)
-        ret_r = _ret_route_from_column(canon)
-        ret_k = _leg_key(ret_r)
-        if total_cost < leg_best_cost.get((False, ret_k), math.inf):
-            leg_best_cost[(False, ret_k)] = total_cost
-        if ret_k not in seen_ret_keys:
-            seen_ret_keys.add(ret_k)
-            known_ret_by_d2.setdefault(ret_r.departure_step, []).append(ret_r)
-        return canon
 
     inc_started = time.perf_counter()
     for col in known_columns:
@@ -1400,19 +1440,29 @@ def price_round_trip_zeta(
         rt, duals, forbidden_rows,
     )
     duals_out_base, duals_ret_lb, overlap_rows = _partition_duals_for_lower_bound(rt, duals)
+    true_wg_step = model.ground_weight * rt.dt_s
 
-    def _try_compose(out_route: Route, ret_route: Route) -> Column | None:
-        """Compose ``(out_route, ret_route)`` if ``d_2`` fits ``out_route``'s turnaround window."""
+    @cache
+    def _window(out_route: Route) -> tuple[int, int, int] | None:
+        """Return inclusive departure limits and the first full pad period after landing."""
         timing = rt.outbound_timing(out_route)
         if timing is None:
             return None
-        landed_s, _s_arr, rb = timing
-        d2 = ret_route.departure_step
-        if d2 < rb or d2 > rb + rt.fg.max_ground_steps:
-            return None
+        landed_s, s_arr, rb = timing
         s_land_floor = max(0, int(math.floor(landed_s / rt.dt_s)))
-        if d2 > s_land_floor and pad_next_wall[min(s_land_floor, len(pad_next_wall) - 1)] < d2:
-            return None
+        wall = pad_next_wall[min(s_land_floor, len(pad_next_wall) - 1)]
+        return rb, min(rb + rt.fg.max_ground_steps, wall), s_arr
+
+    def _try_compose(out_route: Route, ret_route: Route) -> None:
+        """Evaluate each compatible timed pair at most once under these prices and walls."""
+        window = _window(out_route)
+        d2 = ret_route.departure_step
+        if window is None or not window[0] <= d2 <= window[1]:
+            return
+        pair = (_leg_key(out_route), _leg_key(ret_route))
+        if pair in tried_pairs:
+            return
+        tried_pairs.add(pair)
         raw = Column(
             flight_id=rt.fg.request.flight_id,
             departure_step=out_route.departure_step,
@@ -1426,7 +1476,51 @@ def price_round_trip_zeta(
             return_dest_lane_idx=ret_route.dest_lane_idx,
             return_cell_path=ret_route.cell_path,
         )
-        return _consider_column(raw, is_known=False)
+        _consider_column(raw)
+
+    @cache
+    def _score_leg(route: Route, outbound: bool) -> float:
+        """Estimate a leg's contribution for ranking only, never for bounds or acceptance."""
+        leg_graph = rt.out_graph if outbound else rt.ret_master_graph
+        leg = leg_graph.canonical_route(route, model)
+        if leg is None or not leg.claims.isdisjoint(forbidden_rows):
+            return math.inf
+        price = leg.physical_cost + math.fsum(duals[r] for r in leg.claims & duals.keys())
+        if not outbound:
+            return price + pad_prefix[route.departure_step]
+        window = _window(route)
+        if window is None:
+            return math.inf
+        rb, _, s_arr = window
+        # Return costs start at min_rb. Rebase to this turnaround and let landing
+        # cover any partial pad period. Only the composite union resolves overlap.
+        return price - (rb - rt.min_rb) * true_wg_step - pad_prefix[s_arr]
+
+    def _pair_routes(outs: Sequence[Route], rets: Sequence[Route]) -> None:
+        """Use current leg prices and pad availability to bound exact incumbent probes."""
+        if not outs or not rets:
+            return
+        windows = []
+        for route in outs:
+            if deadline is not None and time.perf_counter() >= deadline:
+                return
+            window = _window(route)
+            if window is None or window[0] > window[1]:
+                continue
+            score = _score_leg(route, True)
+            if math.isfinite(score):
+                windows.append((window[0], window[1], score, route))
+        if not windows:
+            return
+        returns = []
+        for route in rets:
+            if deadline is not None and time.perf_counter() >= deadline:
+                return
+            score = _score_leg(route, False)
+            if math.isfinite(score):
+                returns.append((route.departure_step, score, route))
+        for out_route, ret_route in _ranked_pairs(windows, returns, tried_pairs):
+            _try_compose(out_route, ret_route)
 
     def _has_new_improver() -> bool:
         """Return True when ``best_col`` is a new master-improving column."""
@@ -1683,7 +1777,6 @@ def price_round_trip_zeta(
             capped_reason = res_ret0.reason
 
     quick_global_lb = out_neg_floor + pad_neg_floor + l_ret0_raw
-    true_wg_step = model.ground_weight * rt.dt_s
     wg_step = max(1e-6, true_wg_step)
     buf_free_steps = int(math.ceil(max(0.0, float(rt.cfg.time_buffer_s)) / rt.dt_s)) + 1
     d1_free = max(rt.fg.base_step, max_active_step + buf_free_steps)
@@ -1715,8 +1808,7 @@ def price_round_trip_zeta(
                 _try_compose(probe_out, replace(free_entry[2], departure_step=t_probe[2]))
 
     if ret0_route is not None and ret0_route.departure_step < d2_free:
-        for out_r in _top_routes(known_out_routes, True):
-            _try_compose(out_r, ret0_route)
+        _pair_routes(known_out_routes, (ret0_route,))
         d2_target = ret0_route.departure_step
         for oi, di, o_path in _ensure_out_seeds()[:2]:
             base_r = Route(rt.fg.request.flight_id, rt.fg.base_step, 0, oi, di, o_path, 0.0)
@@ -1883,10 +1975,7 @@ def price_round_trip_zeta(
             r for d2 in range(rb_val, d2_lim + 1) for r in known_ret_by_d2.get(d2, ())
         ]
         if known_sub and known_out_routes:
-            top_sub = _top_routes(known_sub, False)
-            for o_r in _top_routes(known_out_routes, True):
-                for k_ret in top_sub:
-                    _try_compose(o_r, k_ret)
+            _pair_routes(known_out_routes, known_sub)
             if early_return and _has_new_improver():
                 return False
         eff_m = _active_eff_margin()
@@ -1934,8 +2023,7 @@ def price_round_trip_zeta(
             if res_hold.route is not None:
                 if out_cand_for_rb is not None:
                     _try_compose(out_cand_for_rb, res_hold.route)
-                for o_r in _top_routes(known_out_routes, True):
-                    _try_compose(o_r, res_hold.route)
+                _pair_routes(known_out_routes, (res_hold.route,))
                 if early_return and _has_new_improver():
                     if res_hold.merge_error_bound > max_cont_err:
                         max_cont_err = res_hold.merge_error_bound
@@ -2288,8 +2376,7 @@ def price_round_trip_zeta(
                     if rb_star <= d2_cand <= hi_known_d2
                     for ret_r in ret_group
                 ]
-                for ret_r in _top_routes(window_rets, False):
-                    _try_compose(out_cand, ret_r)
+                _pair_routes((out_cand,), window_rets)
                 if early_return and _has_new_improver():
                     return _build_result(
                         lower_bound=best_global_lb,

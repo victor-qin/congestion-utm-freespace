@@ -622,7 +622,7 @@ class RoundTripZetaState:
         self.max_ret_step = ret_wide_fg.max_step + buf_steps
 
         # The endpoint proof applies only to these clocks and disjoint leg windows.
-        check = (
+        check = bool(
             options.endpoint_dp_check and self.strict_step_split
             and cfg.dt_s == 4.0 and cfg.time_buffer_s == 4.0
         )

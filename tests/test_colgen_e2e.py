@@ -1991,7 +1991,8 @@ def test_zeta_colgen_round_trip_modes_overflight_walls_and_guards():
     ) is None
 
     ri = RowIndex()
-    cfg_tb24 = replace(cfg, time_buffer_s=24.0, max_ground_delay_s=16.0)
+    # A NumPy clock value must also work when the endpoint check is ineligible.
+    cfg_tb24 = replace(cfg, time_buffer_s=np.float64(24.0), max_ground_delay_s=16.0)
     fg_tb24 = build_flight_graph(
         FlightRequest(1, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, return_to_origin=True),
         cfg_tb24, (), params,

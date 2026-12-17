@@ -2178,6 +2178,8 @@ def test_colgen_params_spatial_diversity_validation() -> None:
     defaults = ColGenParams()
     assert defaults.zeta_parallel_init is False
     assert defaults.zeta_obstacle_mode == "off"
+    assert not (defaults.zeta_br_conflicts_only or defaults.zeta_br_overlap
+                or defaults.zeta_compact_obstacles)
 
     for bad in (
         {"zeta_parallel_init": 1},
@@ -2185,18 +2187,33 @@ def test_colgen_params_spatial_diversity_validation() -> None:
         {"zeta_obstacle_mode": 1},
         {"zeta_obstacle_mode": "invalid"},
         {"zeta_obstacle_mode": "best_response"},
+        {"zeta_br_conflicts_only": 1},
+        {"zeta_br_overlap": "yes"},
+        {"zeta_compact_obstacles": 0},
     ):
         with pytest.raises((TypeError, ValueError)):
             ColGenParams(**bad)
 
     restored = pickle.loads(
-        pickle.dumps(replace(defaults, zeta_parallel_init=True, zeta_obstacle_mode="hs"))
+        pickle.dumps(
+            replace(
+                defaults,
+                zeta_parallel_init=True,
+                zeta_obstacle_mode="hs",
+                zeta_br_conflicts_only=True,
+                zeta_br_overlap=True,
+                zeta_compact_obstacles=True,
+            )
+        )
     )
     assert restored.zeta_parallel_init is True
     assert restored.zeta_obstacle_mode == "hs"
+    assert restored.zeta_br_conflicts_only is True
+    assert restored.zeta_br_overlap is True
+    assert restored.zeta_compact_obstacles is True
 
-    # Simulate legacy pickle state truncated before the 2 appended fields.
-    legacy_state = [getattr(defaults, f.name) for f in fields(ColGenParams)][:-2]
+    # Simulate legacy pickle state truncated before the 5 spatial controls.
+    legacy_state = [getattr(defaults, f.name) for f in fields(ColGenParams)][:-5]
     legacy_obj = ColGenParams.__new__(ColGenParams)
     legacy_obj.__setstate__(legacy_state)
     assert legacy_obj == defaults
@@ -2218,15 +2235,17 @@ def test_zeta_parallel_init_includes_denials_without_a_flight_graph() -> None:
     assert result.stats["init_incumbent_cost"] == pytest.approx(params.M + result.columns[1].delay_s)
 
 
-@pytest.mark.parametrize(("parallel_init", "failure", "termination"), [
-    (True, "worker_lost", "init_worker_lost"),
-    (True, "deadline", "time_limit"),
-    (False, "worker_lost", "obstacle_worker_lost"),
-    (False, "deadline", "time_limit"),
-    (False, None, "max_iterations"),
+@pytest.mark.parametrize(("parallel_init", "failure", "strict", "termination"), [
+    (True, "worker_lost", False, "init_worker_lost"),
+    (True, "deadline", False, "time_limit"),
+    (False, "worker_lost", False, "obstacle_worker_lost"),
+    (False, "deadline", False, "time_limit"),
+    (False, None, False, "max_iterations"),
+    (False, None, True, "max_iterations"),
 ])
 def test_zeta_obstacle_sweep_after_conflicting_seeds(
-    monkeypatch: pytest.MonkeyPatch, parallel_init: bool, failure: str | None, termination: str,
+    monkeypatch: pytest.MonkeyPatch, parallel_init: bool, failure: str | None,
+    strict: bool, termination: str,
 ) -> None:
     """Keep a feasible incumbent on failure and re-solve when only obstacle searches add routes."""
     from freespace_sim.planner.colgen import spatial_diversity, zeta_solver
@@ -2239,7 +2258,8 @@ def test_zeta_obstacle_sweep_after_conflicting_seeds(
         FlightRequest(2, _point((3, -3), cfg), _point((3, 3), cfg), 0.0, 0.0),
     ]
     params = ColGenParams(solver="highs", n_pricing_workers=0, seed_ladder_steps=0,
-                          max_iterations=2, zeta_parallel_init=parallel_init, zeta_obstacle_mode="br")
+                          max_iterations=2, zeta_parallel_init=parallel_init, zeta_obstacle_mode="br",
+                          zeta_br_conflicts_only=strict, zeta_br_overlap=strict)
     # Neither a new column nor a finite bound is available from ordinary pricing.
     capped = ZetaPricingResult(None, 0.0, float("inf"), False, "search_cap", 0, 0, 0.0)
     monkeypatch.setattr(zeta_solver, "price_zeta", Mock(return_value=capped))
@@ -2257,6 +2277,11 @@ def test_zeta_obstacle_sweep_after_conflicting_seeds(
         first, second = stats["history"]
         assert first["new_columns"] == 0 and first["cg_obstacle_columns"] > 0
         assert second["lp_cost"] < first["lp_cost"]
+        if strict:
+            # The LP improved but still rounds to conflicting routes in round two.
+            assert first["cg_obstacle_flights"] == second["cg_obstacle_flights"] == 2
+            assert second["cg_obstacle_columns"] > 0
+            assert first["cg_obstacle_selected"] >= 1
         assert stats["served"] == 2
 
 
@@ -2267,6 +2292,8 @@ def test_zeta_obstacle_sweep_after_conflicting_seeds(
         ("idea2_br", {"zeta_obstacle_mode": "br"}),
         ("idea2_hs", {"zeta_obstacle_mode": "hs"}),
         ("combo_br", {"zeta_parallel_init": True, "zeta_obstacle_mode": "br"}),
+        ("overlap", {"zeta_parallel_init": True, "zeta_obstacle_mode": "br",
+                     "zeta_br_overlap": True, "zeta_compact_obstacles": True}),
     ],
 )
 def test_solve_zeta_spatial_diversity_serial_pool_parity(
@@ -2328,6 +2355,9 @@ def test_solve_zeta_spatial_diversity_serial_pool_parity(
 
     assert serial.columns == pooled.columns, mode_name
     assert serial.master.columns == pooled.master.columns, mode_name
+    assert [r["cg_obstacle_selected"] for r in serial.stats["history"]] == [
+        r["cg_obstacle_selected"] for r in pooled.stats["history"]
+    ]
     if mode_name in ("idea1_jacobi", "combo_br"):
         assert serial.stats["init_rounds_run"] >= 1
         assert serial.stats["init_initial_conflicts"] > 0

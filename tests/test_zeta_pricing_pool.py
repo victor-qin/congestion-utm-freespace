@@ -1593,8 +1593,36 @@ def test_zeta_round_trip_pool_matches_serial_with_stealing_and_walls(work_steali
                     known[fid].append(res.column)
 
 
+def test_best_responses_distinguish_overload_from_fractional_route_choice() -> None:
+    """A fractional preferred route needs a strict response only if it overloads a row."""
+    import numpy as np
+    from freespace_sim.planner.colgen.master import RestrictedMaster
+    from freespace_sim.planner.colgen.spatial_diversity import build_cg_obstacle_specs
+
+    graphs, params = _zeta_pool_case()
+    params = replace(params, zeta_obstacle_mode="br", zeta_br_conflicts_only=True)
+    rows = RowIndex()
+    master = RestrictedMaster(graphs, rows, params)
+    cols = {fid: [graph.seed_columns(params)[0]] for fid, graph in graphs.items()}
+    master.add_columns(cols[fid][0] for fid in graphs)
+    fractional = np.array([0.5, 0.5])
+    shared = build_cg_obstacle_specs(master, fractional, graphs, rows, {}, cols, params)
+    assert set(shared.specs) == set(graphs)
+
+    # Moving the second departure out of the way leaves both routes fractional.
+    later = replace(cols[3][0], departure_step=100,
+                    claims=frozenset(RowKey.cell(*r[1:4], r[4] + 100) for r in cols[3][0].claims))
+    master.add_column(later)
+    cols[3].append(later)
+    x = np.array([0.5, 0.0, 0.5])
+    assert not build_cg_obstacle_specs(master, x, graphs, rows, {}, cols, params).specs
+    broad = replace(params, zeta_br_conflicts_only=False)
+    assert set(build_cg_obstacle_specs(master, x, graphs, rows, {}, cols, broad).specs) == set(graphs)
+
+
 @pytest.mark.parametrize("work_stealing", [False, True])
-def test_graph_claimable_scope_and_obstacle_sweep_parity(work_stealing: bool) -> None:
+@pytest.mark.parametrize("compact", [False, True])
+def test_graph_claimable_scope_and_obstacle_sweep_parity(work_stealing: bool, compact: bool) -> None:
     """Scoped obstacle sweeps match full-set search and preserve pool prefix invariants."""
     from freespace_sim.planner.colgen.spatial_diversity import (
         ObstacleView,
@@ -1722,7 +1750,8 @@ def test_graph_claimable_scope_and_obstacle_sweep_parity(work_stealing: bool) ->
         )
         for fid, views in specs.items()
     }
-    with ZetaPricingPool(graphs, params, work_stealing=work_stealing) as pool:
+    with ZetaPricingPool(graphs, replace(params, zeta_compact_obstacles=compact),
+                         work_stealing=work_stealing) as pool:
         seed_sweep = pool.run_seed_sweep({}, fixed_forbidden)
         assert seed_sweep.complete and seed_sweep.failure is None
         pool_known = {fid: list(seed.columns) for fid, seed in seed_sweep.results}
@@ -1743,6 +1772,19 @@ def test_graph_claimable_scope_and_obstacle_sweep_parity(work_stealing: bool) ->
         obs_by_fid = dict(obs_sweep.results)
         assert set(obs_by_fid) == {1, 3}
         assert not pool._cost  # Obstacle sweeps must not pollute dual-pricing rebalance costs.
+        prices = dict.fromkeys(graphs, 0.0)
+        ordinary = pool.run_sweep({}, prices, pool_known, fixed_forbidden)
+        joined = pool.run_sweep({}, prices, pool_known, fixed_forbidden,
+                                obstacle_specs=specs, obstacle_base=base_forbidden)
+        assert ordinary.complete and joined.complete and joined.failure is None
+        assert [fid for fid, _ in joined.results] == sorted(graphs)
+        assert [(p.column, p.upper_bound, p.reason) for _, p in joined.results] == [
+            (p.column, p.upper_bound, p.reason) for _, p in ordinary.results
+        ]
+        assert [fid for fid, _ in joined.obstacle_results] == [1, 3]
+        for fid, response in joined.obstacle_results:
+            assert response.primary_columns == serial_obs[fid].primary_columns
+            assert response.columns == serial_obs[fid].columns
         for fid in (1, 3):
             assert obs_by_fid[fid].primary_columns == serial_obs[fid].primary_columns
             assert obs_by_fid[fid].columns == serial_obs[fid].columns

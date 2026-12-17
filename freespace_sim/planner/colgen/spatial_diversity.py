@@ -11,7 +11,7 @@ from collections.abc import Hashable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
 import math
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -1193,6 +1193,21 @@ def _cg_lp_profile(
     )
 
 
+class ObstaclePlan(NamedTuple):
+    """Best responses against one frozen schedule.
+
+    Attributes
+    ------------
+    - specs (dict): obstacle views for each selected flight.
+    - base_forbidden (frozenset[RowKey]): saturated rows shared by the views.
+    - base_cols (dict[int, Column]): feasible reservations used to build the views.
+    """
+
+    specs: dict[int, tuple[ObstacleView, ...]]
+    base_forbidden: frozenset[RowKey]
+    base_cols: dict[int, Column]
+
+
 def build_cg_obstacle_specs(
     master: RestrictedMaster,
     x: np.ndarray,
@@ -1201,7 +1216,7 @@ def build_cg_obstacle_specs(
     fixed_loads: Mapping[RowKey, int],
     pool_by_flight: Mapping[int, Sequence[Column]],
     params: ColGenParams,
-) -> tuple[dict[int, tuple[ObstacleView, ...]], frozenset[RowKey], dict[int, Column]]:
+) -> ObstaclePlan:
     """Construct per-flight obstacle views from the current LP relaxation.
 
     Parameters
@@ -1216,8 +1231,7 @@ def build_cg_obstacle_specs(
 
     Return
     --------
-    - output (tuple[dict[int, tuple[ObstacleView, ...]], frozenset[RowKey], dict[int, Column]]):
-      flight-to-views dispatch map, sweep-wide base obstacles, and clean greedy base selection.
+    - output (ObstaclePlan): views, shared obstacles and a feasible base selection.
     """
     (
         base_tracker,
@@ -1261,7 +1275,14 @@ def build_cg_obstacle_specs(
             -fid,
         )
 
-    br_candidates = sorted(is_conflicted, key=_conflict_priority_key, reverse=True)
+    strict = params.zeta_obstacle_mode == "br" and params.zeta_br_conflicts_only
+    br_candidates = sorted(
+        tent_conflicted if strict else is_conflicted, key=_conflict_priority_key, reverse=True,
+    )
+    if params.zeta_obstacle_mode == "br":
+        br_candidates = br_candidates[:budget]
+        if not br_candidates:
+            return ObstaclePlan({}, base_forbidden, base_cols)
 
     tent_overloaded = tentative_tracker.overloaded_rows()
     row_weights: dict[RowKey, float] = {}
@@ -1292,8 +1313,8 @@ def build_cg_obstacle_specs(
         view_a_by_fid[fid] = ObstacleView(exempt_rows=exempt_a)
 
     if params.zeta_obstacle_mode == "br":
-        specs = {fid: (view_a_by_fid[fid],) for fid in br_candidates[:budget]}
-        return specs, base_forbidden, base_cols
+        specs = {fid: (view_a_by_fid[fid],) for fid in br_candidates}
+        return ObstaclePlan(specs, base_forbidden, base_cols)
     if params.zeta_obstacle_mode != "hs":
         raise ValueError(f"unsupported zeta_obstacle_mode {params.zeta_obstacle_mode!r}")
 
@@ -1453,7 +1474,9 @@ def build_cg_obstacle_specs(
                 has_view_a.add(fid)
                 remaining -= 1
 
-    return {fid: tuple(vlist) for fid, vlist in views_by_fid.items()}, base_forbidden, base_cols
+    return ObstaclePlan(
+        {fid: tuple(vlist) for fid, vlist in views_by_fid.items()}, base_forbidden, base_cols,
+    )
 
 
 def run_cg_obstacle_round(
@@ -1470,6 +1493,9 @@ def run_cg_obstacle_round(
     workers: ZetaPricingPool | None,
     pricing_deadline: float,
     is_real_pool: bool,
+    plan: ObstaclePlan | None = None,
+    prefetched: tuple[tuple[int, ZetaObstacleResult], ...] | None = None,
+    preparation_s: float = 0.0,
 ) -> tuple[int, dict[int, Column], dict[str, Any]]:
     """Run a parallel obstacle-avoiding search during one column generation round.
 
@@ -1487,6 +1513,9 @@ def run_cg_obstacle_round(
     - workers (ZetaPricingPool | None): persistent pool, or ``None`` for serial execution.
     - pricing_deadline (float): absolute ``time.monotonic()`` cutoff.
     - is_real_pool (bool): True when pool workers share identical ``ZetaGraph`` definitions.
+    - plan (ObstaclePlan | None): pre-pricing LP snapshot when overlapping searches.
+    - prefetched (tuple | None): results already obtained during the pricing sweep.
+    - preparation_s (float): time spent planning before starting overlapping searches.
 
     Return
     --------
@@ -1494,19 +1523,13 @@ def run_cg_obstacle_round(
       greedy claim-feasible base candidate (for incumbent tracking), and per-round stats.
     """
     started = time.monotonic()
-    specs, base_forbidden, base_cols = build_cg_obstacle_specs(
-        master,
-        x,
-        graphs,
-        row_index,
-        fixed_loads,
-        pool_by_flight,
-        params,
+    specs, base_forbidden, base_cols = plan or build_cg_obstacle_specs(
+        master, x, graphs, row_index, fixed_loads, pool_by_flight, params,
     )
     cand_incumbent = master.complete_selection(base_cols)
     if not specs or time.monotonic() >= pricing_deadline:
         return 0, cand_incumbent, {
-            "cg_obstacle_wall_s": time.monotonic() - started,
+            "cg_obstacle_wall_s": time.monotonic() - started + preparation_s,
             "cg_obstacle_flights": 0,
             "cg_obstacle_views": 0,
             "cg_obstacle_columns": 0,
@@ -1514,16 +1537,13 @@ def run_cg_obstacle_round(
             "cg_obstacle_failure": "deadline" if specs else None,
         }
 
-    obs_results, sweep_failure = _run_obstacle_dispatch(
-        specs,
-        base_forbidden,
-        forbidden,
-        graphs,
-        pool_by_flight,
-        params,
-        workers,
-        pricing_deadline,
-    )
+    if prefetched is None:
+        obs_results, sweep_failure = _run_obstacle_dispatch(
+            specs, base_forbidden, forbidden, graphs, pool_by_flight, params, workers,
+            pricing_deadline,
+        )
+    else:
+        obs_results, sweep_failure = prefetched, None
     added, exp = _ingest_obstacle_results(
         obs_results,
         graphs,
@@ -1551,7 +1571,9 @@ def run_cg_obstacle_round(
             cand_incumbent = updated
 
     return added, cand_incumbent, {
-        "cg_obstacle_wall_s": time.monotonic() - started,
+        # Overlapping worker time is already included in the pricing sweep.
+        "cg_obstacle_wall_s": time.monotonic() - started + preparation_s,
+        "cg_obstacle_task_s": sum(res.wall_s for _, res in obs_results),
         "cg_obstacle_flights": len(specs),
         "cg_obstacle_views": sum(len(v) for v in specs.values()),
         "cg_obstacle_columns": added,

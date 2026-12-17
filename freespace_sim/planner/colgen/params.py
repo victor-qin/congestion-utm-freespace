@@ -329,6 +329,11 @@ class ColGenParams:
     zeta_parallel_init: bool = False
     # Supplement dual pricing with best responses ("br") or hotspot detours ("hs").
     zeta_obstacle_mode: str = "off"
+    # Experimental best-response controls. Both use the current LP in every round.
+    zeta_br_conflicts_only: bool = False
+    zeta_br_overlap: bool = False
+    # Send one compressed, pre-indexed reservation snapshot per worker sweep.
+    zeta_compact_obstacles: bool = False
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -776,3 +781,6 @@ class ColGenParams:
         if obstacle_mode not in {"off", "br", "hs"}:
             raise ValueError("zeta_obstacle_mode must be 'off', 'br', or 'hs'")
         object.__setattr__(self, "zeta_obstacle_mode", obstacle_mode)
+        for name in ("zeta_br_conflicts_only", "zeta_br_overlap", "zeta_compact_obstacles"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be a boolean")

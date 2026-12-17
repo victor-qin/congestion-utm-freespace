@@ -43,7 +43,9 @@ from .zeta_pool import (
     build_seed_columns,
     search_label_cap,
 )
+from . import zeta as _zeta_mod
 from . import zeta_pool as _zeta_pool_mod
+from .zeta_round_trip import RoundTripZetaState
 from .spatial_diversity import (
     _run_obstacle_dispatch,
     build_cg_obstacle_specs,
@@ -518,6 +520,9 @@ def _solve_zeta(
     )
     workers = ZetaPricingPool(graphs, pool_params) if params.n_pricing_workers and graphs else None
     is_real_pool = isinstance(workers, _zeta_pool_mod.ZetaPricingPool)
+    has_real_graphs = bool(graphs) and all(
+        isinstance(g, (_zeta_mod.ZetaGraph, RoundTripZetaState)) for g in graphs.values()
+    )
     try:
         seed_started = time.monotonic()
         ingested_seed_fids: set[int] = set()
@@ -586,7 +591,7 @@ def _solve_zeta(
         master.set_heuristic(incumbent)
         if provided_primary and master.is_claim_feasible(provided_primary):
             incumbent = _keep_incumbent(master, incumbent, master.complete_selection(provided_primary))
-        if params.zeta_parallel_init and seed_failure is None and graphs:
+        if params.zeta_parallel_init and seed_failure is None and has_real_graphs:
             if time.monotonic() >= pricing_deadline:
                 init_stats["init_failure"] = "deadline"
             else:
@@ -670,7 +675,7 @@ def _solve_zeta(
             plan = None
             prefetched = None
             preparation_s = 0.0
-            if params.zeta_obstacle_mode == "br" and params.zeta_br_overlap and graphs:
+            if params.zeta_obstacle_mode == "br" and params.zeta_br_overlap and has_real_graphs:
                 started_plan = time.monotonic()
                 plan = build_cg_obstacle_specs(
                     master, x, graphs, row_index, fixed_loads, pool_by_flight, params,
@@ -878,7 +883,7 @@ def _solve_zeta(
                 termination = "converged"
                 break
             obs_added = 0
-            if params.zeta_obstacle_mode != "off" and graphs:
+            if params.zeta_obstacle_mode != "off" and has_real_graphs:
                 if time.monotonic() >= pricing_deadline:
                     termination = "time_limit"
                     break

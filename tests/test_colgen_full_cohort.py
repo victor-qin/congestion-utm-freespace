@@ -509,3 +509,128 @@ def test_spatial_diversity_cli_flags(tmp_path, monkeypatch, flag_pair, expected)
     assert commands[1][commands[1].index("--zeta-obstacle-mode") + 1] == expected["zeta_obstacle_mode"]
     expected_init_flag = "--zeta-parallel-init" if expected["zeta_parallel_init"] else "--no-zeta-parallel-init"
     assert expected_init_flag in commands[1]
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (
+            ["--zeta-final-mode", "boolean_ls", "--zeta-local-search-seconds", "12.5"],
+            {"zeta_final_mode": "boolean_ls", "zeta_local_search_time_limit_s": 12.5},
+        ),
+        (
+            ["--zeta-final-mode", "boolean_ip"],
+            {"zeta_final_mode": "boolean_ip", "zeta_local_search_time_limit_s": 60.0},
+        ),
+        (
+            ["--zeta-final-mode", "ip", "--zeta-local-search-seconds", "0.0"],
+            {"zeta_final_mode": "ip", "zeta_local_search_time_limit_s": 0.0},
+        ),
+    ],
+)
+def test_final_mode_cli_flags(tmp_path: Path, monkeypatch, argv: list[str], expected: dict) -> None:
+    """CLI rejects final-mode flags on DP and forwards valid settings to zeta only."""
+    cfg = SimConfig(planner="colgen")
+    radius = hg.circumradius(cfg)
+    x0, y0 = hg.hex_center(10, 10, radius)
+    x1, y1 = hg.hex_center(16, 10, radius)
+    inp = tmp_path / "in.json"
+    inp.write_text(
+        json.dumps(
+            {
+                "config": {
+                    "planner": "colgen",
+                    "flight_levels_m": [100.0],
+                    "airspace_ceiling_m": 125.0,
+                    "region_center_latlon": [32.9, -97.04],
+                    "region_size_m": [12000.0, 12000.0],
+                },
+                "static_terminals": [],
+                "params": {"solver": "highs", "time_limit_s": 20.0},
+                "requests": [
+                    {
+                        "flight_id": 1,
+                        "origin": [x0, y0, 0.0],
+                        "dest": [x1, y1, 0.0],
+                        "t_request": 0.0,
+                        "t_departure": 0.0,
+                        "origin_terminal": None,
+                        "dest_terminal": None,
+                    }
+                ],
+            }
+        )
+    )
+    out = tmp_path / "out.json"
+    with pytest.raises(SystemExit) as dp_exc:
+        cohort.main(["--input", str(inp), "--out", str(out), "--pricing", "dp", "--stop-after", "prepare", *argv])
+    assert "--zeta-final-mode" in str(dp_exc.value)
+
+    with pytest.raises(SystemExit) as neg_exc:
+        cohort.main(
+            [
+                "--input",
+                str(inp),
+                "--out",
+                str(out),
+                "--pricing",
+                "zeta",
+                "--stop-after",
+                "prepare",
+                "--zeta-local-search-seconds",
+                "-2.0",
+            ]
+        )
+    assert "non-negative" in str(neg_exc.value)
+
+    cohort.main(
+        [
+            "--input",
+            str(inp),
+            "--out",
+            str(out),
+            "--pricing",
+            "zeta",
+            "--count",
+            "1",
+            "--workers",
+            "0",
+            "--stop-after",
+            "prepare",
+            *argv,
+        ]
+    )
+    report = json.loads(out.read_text())
+    assert report["params"]["zeta_final_mode"] == expected["zeta_final_mode"]
+    assert report["params"]["zeta_local_search_time_limit_s"] == expected["zeta_local_search_time_limit_s"]
+
+    ls_val = 12.5 if "12.5" in argv else (0.0 if "0.0" in argv else None)
+    seq_args = SimpleNamespace(
+        input=inp,
+        out=tmp_path / "seq.json",
+        workers=2,
+        stop_after="prepare",
+        gurobi_threads=1,
+        options_file=None,
+        memory_limit_gib=48.0,
+        parent_reserve_gib=None,
+        count=1,
+        param=[],
+        zeta_option=[],
+        flight_records=False,
+        zeta_seed="default",
+        zeta_fcfs_leg_seconds=None,
+        zeta_parallel_init=None,
+        zeta_obstacle_mode=None,
+        zeta_final_mode=expected["zeta_final_mode"],
+        zeta_local_search_seconds=ls_val,
+    )
+    commands = []
+    monkeypatch.setattr(cohort.subprocess, "run", lambda command, **kw: commands.append(command))
+    cohort.run_sequence(seq_args, ["dp", "zeta"])
+    assert len(commands) == 2
+    assert "--zeta-final-mode" not in commands[0]
+    assert "--zeta-local-search-seconds" not in commands[0]
+    assert commands[1][commands[1].index("--zeta-final-mode") + 1] == expected["zeta_final_mode"]
+    if ls_val is not None:
+        assert float(commands[1][commands[1].index("--zeta-local-search-seconds") + 1]) == ls_val

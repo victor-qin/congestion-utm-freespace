@@ -2182,6 +2182,8 @@ def test_colgen_params_spatial_diversity_validation() -> None:
     assert defaults.zeta_br_overlap is True
     assert defaults.zeta_compact_obstacles is True
     assert defaults.zeta_br_conflicts_only is False
+    assert defaults.zeta_final_mode == "ip"
+    assert defaults.zeta_local_search_time_limit_s == 60.0
 
     for bad in (
         {"zeta_parallel_init": 1},
@@ -2192,6 +2194,11 @@ def test_colgen_params_spatial_diversity_validation() -> None:
         {"zeta_br_conflicts_only": 1},
         {"zeta_br_overlap": "yes"},
         {"zeta_compact_obstacles": 0},
+        {"zeta_final_mode": 1},
+        {"zeta_final_mode": "sat"},
+        {"zeta_local_search_time_limit_s": True},
+        {"zeta_local_search_time_limit_s": -1.0},
+        {"zeta_local_search_time_limit_s": float("inf")},
     ):
         with pytest.raises((TypeError, ValueError)):
             ColGenParams(**bad)
@@ -2205,6 +2212,8 @@ def test_colgen_params_spatial_diversity_validation() -> None:
                 zeta_br_conflicts_only=True,
                 zeta_br_overlap=False,
                 zeta_compact_obstacles=False,
+                zeta_final_mode="boolean_ls",
+                zeta_local_search_time_limit_s=15.0,
             )
         )
     )
@@ -2213,9 +2222,11 @@ def test_colgen_params_spatial_diversity_validation() -> None:
     assert restored.zeta_br_conflicts_only is True
     assert restored.zeta_br_overlap is False
     assert restored.zeta_compact_obstacles is False
+    assert restored.zeta_final_mode == "boolean_ls"
+    assert restored.zeta_local_search_time_limit_s == 15.0
 
-    # Simulate legacy pickle state truncated before the 5 spatial controls.
-    legacy_state = [getattr(defaults, f.name) for f in fields(ColGenParams)][:-5]
+    # Simulate legacy pickle state truncated before the 7 spatial and Boolean/LS controls.
+    legacy_state = [getattr(defaults, f.name) for f in fields(ColGenParams)][:-7]
     legacy_obj = ColGenParams.__new__(ColGenParams)
     legacy_obj.__setstate__(legacy_state)
     assert legacy_obj == defaults
@@ -2446,3 +2457,119 @@ def test_solve_zeta_round_trip_spatial_diversity_parity(obstacle_mode: str) -> N
     assert serial.stats["init_rounds_run"] >= 1
     assert serial.stats["init_initial_conflicts"] > 0
     assert serial.stats["cg_obstacle_columns"] > 0
+
+
+@pytest.mark.parametrize("final_mode", ["boolean_ls", "boolean_ip"])
+def test_solve_zeta_boolean_final_modes_one_way_and_round_trip(final_mode: str) -> None:
+    """Zeta boolean_ls and boolean_ip serve one-way and round-trip cohorts with valid audits."""
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+
+    cfg = SimConfig(
+        planner="colgen",
+        dt_s=5.0,
+        max_ground_delay_s=40.0,
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    statics = ()
+    requests = [
+        FlightRequest(1, _point((0, 0), cfg), _point((5, 0), cfg), 0.0),
+        FlightRequest(2, _point((2, -3), cfg), _point((2, 3), cfg), 0.0),
+        FlightRequest(3, _point((0, 1), cfg), _point((5, 1), cfg), 0.0),
+    ]
+    rt_requests = [
+        FlightRequest(1, _point((0, 0), cfg), _point((5, 0), cfg), 0.0, return_to_origin=True),
+        FlightRequest(2, _point((2, -3), cfg), _point((2, 3), cfg), 5.0),
+    ]
+    opts = ZetaOptions(max_labels=5_000, compiled_loop=False)
+    for is_rt, reqs in ((False, requests), (True, rt_requests)):
+        params = ColGenParams(
+            solver="highs",
+            n_pricing_workers=0,
+            time_limit_s=20.0,
+            ip_time_limit_s=5.0,
+            zeta_final_mode=final_mode,
+            zeta_local_search_time_limit_s=3.0,
+            max_air_overrun_hops=3,
+            seed_ladder_steps=4,
+            zeta_parallel_init=True,
+        )
+        res = solve_zeta(reqs, cfg, statics, params, options=opts)
+        assert res.stats["served"] == len(reqs)
+        assert res.stats["collision_pair"] is None
+        assert res.stats["violated_rows"] == 0
+        assert res.stats["global_bound_valid"]
+        assert res.stats["global_cost_lower_bound"] <= res.stats["objective_cost"] + 1e-5
+        assert res.stats["zeta_final_mode"] == final_mode
+        assert res.stats["boolean_served"] == len(reqs)
+        assert res.stats["boolean_status"] == "full_sat"
+        if is_rt:
+            assert res.columns[1].is_round_trip
+        if final_mode == "boolean_ls":
+            assert res.stats["final_ip_wall_s"] == 0.0
+            assert str(res.master.last_ip_status).startswith("boolean_ls:full_sat:")
+        else:
+            assert res.stats["final_ip_wall_s"] >= 0.0
+
+
+def test_boolean_local_respects_general_capacity_fixed_loads_and_infeasible_pools() -> None:
+    """Boolean local search honors cap > 1, fixed_loads, and infeasible partial-service pools."""
+    from freespace_sim.planner.colgen.boolean_local import solve_boolean_local, solve_csr_arrays
+    from freespace_sim.planner.colgen.master import RestrictedMaster
+    from freespace_sim.planner.colgen.network import RowIndex, RowKey
+    from freespace_sim.planner.colgen.translate import Column
+
+    row_index = RowIndex({"hub": 3})
+    shared = RowKey("term", "hub", 0)
+    other = RowKey("cell", 1, 1, 1, 0)
+
+    master = RestrictedMaster(
+        (1, 2, 3),
+        row_index,
+        ColGenParams(solver="highs", M=100.0),
+        fixed_loads={shared: 1},  # remaining capacity on `shared` is 2
+    )
+    cols = [
+        Column(1, 0, 0, None, None, ((0, 0), (0, 1)), 0.0, frozenset({shared})),
+        Column(1, 1, 0, None, None, ((0, 0), (1, 1)), 3.0, frozenset({other})),
+        Column(2, 0, 0, None, None, ((0, 0), (0, 1)), 0.0, frozenset({shared})),
+        Column(2, 1, 0, None, None, ((0, 0), (1, 1)), 2.0, frozenset({other})),
+        Column(3, 0, 0, None, None, ((0, 0), (0, 1)), 1.0, frozenset({shared})),
+        Column(3, 1, 0, None, None, ((0, 0), (0, 2)), 5.0, frozenset()),
+    ]
+    master.add_columns(cols)
+    res = solve_boolean_local(master, {}, None, lp_cost=None, budget_s=1.0, run_local_search=True, seed=0)
+    assert res.served == 3
+    assert master.is_claim_feasible(res.selection)
+    assert abs(res.objective_cost - 3.0) <= 1e-6
+
+    # Synthetic 3-flight infeasible partial-service pool: 3 flights share 1 cap=2 bottleneck.
+    csr_off = np.array([0, 1, 2, 3], dtype=np.int32)
+    csr_idx = np.array([0, 0, 0], dtype=np.int32)
+    col_flt = np.array([0, 1, 2], dtype=np.int32)
+    rem_cap = np.array([2], dtype=np.int32)
+    col_dly = np.array([1.0, 2.0, 4.0], dtype=np.float64)
+    col_use = np.array([1, 1, 1], dtype=np.uint8)
+    col_warm = np.array([0, 0, 0], dtype=np.uint8)
+    col_lp = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    infeas = solve_csr_arrays(
+        n_flights=3,
+        csr_offsets=csr_off,
+        csr_indices=csr_idx,
+        col_flight=col_flt,
+        rem_cap=rem_cap,
+        col_delay=col_dly,
+        col_usable=col_use,
+        col_warm=col_warm,
+        col_lp_x=col_lp,
+        M_penalty=100.0,
+        boolean_budget_s=0.5,
+        ls_budget_s=0.5,
+    )
+    assert infeas["served"] == 2
+    assert infeas["boolean_status"] != "full_sat"
+    chosen = [int(c) for c in infeas["flight_col"] if c >= 0]
+    assert len(chosen) == 2

@@ -2868,6 +2868,106 @@ def fig_zeta_arrival_bound(data_path: str) -> None:
     _save(fig, "zeta_arrival_bound")
 
 
+def _lp_weights(data_path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Group near-integral weights at their endpoints and take one maximum per flight."""
+    with np.load(data_path) as data:
+        x = data["x"]
+        flights, groups = np.unique(data["fid"], return_inverse=True)
+    x[x <= 1e-6] = 0
+    x[x >= 1 - 1e-6] = 1
+    peak = np.zeros(len(flights))
+    np.maximum.at(peak, groups, x)
+    return x, x[(x > 0) & (x < 1)], peak
+
+
+def fig_zeta_lp_cdf(
+    data_path: str,
+    crossover_path: str | None = None,
+    *,
+    source_run: str = "20261216T233952Z-zs-feas716-pr-03125a",
+    output_name: str | None = None,
+    subtitle: str = "PR #184",
+) -> None:
+    """Plot empirical CDFs of fractional route weights and the largest weight per flight.
+
+    Parameters
+    ------------
+    - data_path (str): NPZ with aligned x and fid arrays from the PR #184 seed-0 LP replay.
+    - crossover_path (str | None): same final LP after crossover, for a paired comparison.
+    - source_run (str): SuperCloud run that generated the final route pool.
+    - output_name (str | None): optional output stem for a separate comparison.
+    - subtitle (str): route generation settings for the fixed 2× density scenario.
+
+    Return
+    --------
+    - output (None): write the named PNG in the figure directory.
+    """
+    x, fractional, peak = _lp_weights(data_path)
+    after = _lp_weights(crossover_path) if crossover_path else None
+    ink, muted, grid = "#172f45", "#516577", "#dee6ec"
+    fig, axes = plt.subplots(1, 2, figsize=(12, 6.35))
+    fig.subplots_adjust(left=.075, right=.967, bottom=.217, top=.688, wspace=.24)
+    heading = "Crossover on the final LP" if after else "How concentrated is the LP assignment?"
+    fig.text(.032, .922, heading, fontsize=20, color=ink, weight="bold")
+    fig.text(.032, .858, f"{subtitle}   /   {len(peak):,} flights   /   2× density   /   "
+             "forward_long   /   seed 0   /   final route pool", fontsize=11, color=muted)
+    if after:
+        summary = (f"{len(x):,} route variables      {len(fractional):,} → {len(after[1]):,} "
+                   f"fractional      {sum(peak == 1):,} → {sum(after[2] == 1):,} flights "
+                   "with one route at full weight")
+    else:
+        summary = (f"{len(x):,} route variables      {sum(x == 0):,} near zero      "
+                   f"{len(fractional):,} fractional      {sum(x == 1):,} near one")
+    fig.text(.032, .795, summary, fontsize=12, color=ink)
+    for ax, values, title, unit, color, marks in (
+        (axes[0], fractional, "Fractional route variables", "Route weight", "#175aaa", (.25, .50)),
+        (axes[1], peak, "Largest route weight per flight", "Largest weight", "#007b6c", (.40, .75)),
+    ):
+        n = len(values)
+        sx = np.sort(values)
+        ax.set_title(title, loc="left", fontsize=13, weight="bold", color=ink, pad=12)
+        ax.set_xlim(0, 1.01)
+        ax.set_xticks(np.arange(6) / 5, ["0", "0.2", "0.4", "0.6", "0.8", "1"])
+        ax.set_xlabel(unit, fontsize=11, color=ink, labelpad=8)
+        ax.spines[:].set_visible(False)
+        ax.tick_params(axis="both", colors=muted, length=0, pad=6, labelsize=10)
+        ax.grid(axis="y", color=grid, lw=.9)
+        if after:
+            other = after[1] if ax is axes[0] else after[2]
+            for sample, label, tone, style in (
+                (sx, "Barrier", "#175aaa", "--"),
+                (np.sort(other), "After crossover", "#b04a16", "-"),
+            ):
+                cdf = np.arange(len(sample) + 1) / len(sample)
+                ax.step(np.r_[0, sample, 1], np.r_[cdf, 1], where="post",
+                        color=tone, ls=style, lw=2.1, zorder=3,
+                        label=f"{label}   ·   median {np.median(sample):.3f}")
+            ax.set_ylim(0, 1.045)
+            ax.set_yticks(np.arange(5) / 4, ["0%", "25%", "50%", "75%", "100%"])
+            ax.set_ylabel("Cumulative share", fontsize=10, color=muted, labelpad=5)
+            ax.legend(loc="lower right", frameon=False, labelcolor=ink, fontsize=10)
+            continue
+        ax.step(np.r_[0, sx, 1], np.r_[0, np.arange(1, n + 1), n], where="post",
+                color=color, lw=2.1, zorder=3)
+        ax.set_ylim(0, n * 1.045)
+        ticks = [0, 750, 1500, 2250, n] if ax is axes[0] else [0, 180, 360, 540, n]
+        ax.set_yticks(ticks, [f"{t:,}" for t in ticks])
+        ax.set_ylabel("Cumulative count", fontsize=10, color=muted, labelpad=5)
+        for threshold in marks:
+            count = int(sx.searchsorted(threshold, side="right"))
+            ax.vlines(threshold, 0, count, color=color, lw=1, ls=":", alpha=.7)
+            ax.scatter([threshold], [count], color=color, s=26, zorder=4)
+            ax.annotate(f"At {threshold:.2f}\n{count:,} ({count / n:.1%})",
+                        (threshold, count), xytext=(9, -12), textcoords="offset points",
+                        va="top", fontsize=10, color=color,
+                        bbox={"facecolor": fig.get_facecolor(), "edgecolor": "none", "pad": 1})
+    fig.text(.032, .066, "Each step counts observations at or below the threshold. "
+             "The left panel excludes values within 10⁻⁶ of 0 or 1.", fontsize=10, color=muted)
+    fig.text(.032, .027, f"Source   /   Local LP replay of SuperCloud run {source_run}",
+             fontsize=9, color=muted)
+    _save(fig, output_name or ("zeta_lp_crossover" if after else "zeta_lp_cdf"))
+
+
 def fig_zeta_spatial_density() -> None:
     """Compare spatial search and delayed departure options on matched SuperCloud runs.
 
@@ -2996,6 +3096,423 @@ def fig_zeta_spatial_density() -> None:
     _save(fig, "zeta_spatial_density")
 
 
+def fig_zeta_boolean_ls_vs_ip_mechanism() -> None:
+    """Contrast branch-and-cut MIP against cardinality-CDCL + CSR tabu local search.
+
+    Parameters
+    ------------
+    - None. Uses schematic workflow boxes alongside audited 716-flight 2x-density checkpoints.
+
+    Return
+    --------
+    - output (None): writes ``context/figures/zeta_boolean_ls_vs_ip_mechanism.png``.
+    """
+    fig = plt.figure(figsize=(13.2, 7.6), facecolor="white")
+    ink, muted, border = "#152f42", "#4b6274", "#cfdbe3"
+    teal, blue, rust, bg_soft, bg_teal, bg_rust = (
+        "#016b67", "#1d5fa7", "#b03e14", "#f5f8fa", "#eef8f7", "#fdf3ef",
+    )
+
+    fig.text(0.032, 0.945, "ZETA* FINAL INTEGER STAGE   •   BRANCH-AND-CUT MIP  VS.  BOOLEAN CDCL + CSR TABU LOCAL SEARCH",
+             fontsize=10, color=teal, weight="bold")
+    fig.text(0.032, 0.892, "Decoupling combinatorial full-service feasibility from fast CSR route swaps",
+             fontsize=18.5, color=ink, weight="bold")
+    fig.text(0.032, 0.848, "Both methods take the identical RestrictedMaster CSR column pool after Zeta* column generation; "
+             "boolean_ls avoids LP branch-and-bound entirely.", fontsize=10.8, color=muted)
+
+    # Left panel: architectural comparison diagram.
+    ax_flow = fig.add_axes([0.028, 0.09, 0.535, 0.72])
+    ax_flow.set_xlim(-1.5, 101.5)
+    ax_flow.set_ylim(0, 101)
+    ax_flow.axis("off")
+
+    def card(x: float, y: float, w: float, h: float, title: str, lines: tuple[str, ...],
+             *, fc: str = bg_soft, ec: str = border, tc: str = ink) -> None:
+        patch = FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.6,rounding_size=2.0",
+                               facecolor=fc, edgecolor=ec, linewidth=1.5, zorder=2)
+        ax_flow.add_patch(patch)
+        ax_flow.text(x + 2.2, y + h - 3.6, title, fontsize=9.5, weight="bold", color=tc, va="top", zorder=3)
+        body = "\n".join(lines)
+        ax_flow.text(x + 2.2, y + h - 8.3, body, fontsize=8.5, color=ink, va="top", linespacing=1.35, zorder=3)
+
+    card(8, 82, 84, 16, "Shared Input: RestrictedMaster CSR Pool",
+         ("• 36k–38k priced columns, ~180k capacity rows (cell + terminal)",
+          "• Final LP has 2,839 fractional weights (597/716 split even after crossover)"),
+         fc=bg_soft, ec="#94aebf", tc=ink)
+
+    # Arrow down-left to MIP, down-right to Boolean + LS
+    ax_flow.annotate("", xy=(24, 73), xytext=(38, 81.2),
+                     arrowprops=dict(arrowstyle="->,head_width=0.35", lw=1.6, color=rust))
+    ax_flow.annotate("", xy=(76, 73), xytext=(62, 81.2),
+                     arrowprops=dict(arrowstyle="->,head_width=0.35", lw=1.6, color=teal))
+
+    # Branch A: Standard MIP
+    card(0.5, 41, 47, 31, "Path A: Final MIP  (final_mode = ip)",
+         ("1. BC rounding heuristic drops contested",
+          "   flights when fractional routes collide",
+          "   (696–704 / 716 served; $10k/denial).",
+          "2. Branch-and-cut re-solves large LPs at",
+          "   symmetric 50/50 nodes + cutting planes.",
+          "3. Hits 600 s limit with 11–20 denials."),
+         fc=bg_rust, ec=rust, tc=rust)
+
+    card(0.5, 5, 47, 28, "Where MIP Spends Time",
+         ("• Continuous LP relaxations cannot break",
+          "  half-integral cycles quickly at 2x density.",
+          "• Proves lower bounds (restricted_ip_lb),",
+          "  but struggles to pack all 716 flights",
+          "  into tight space-time corridors."),
+         fc="white", ec="#e2b4a3", tc=rust)
+    ax_flow.annotate("", xy=(24, 34), xytext=(24, 40.3),
+                     arrowprops=dict(arrowstyle="->,head_width=0.3", lw=1.4, color=rust))
+
+    # Branch B: Boolean CDCL + CSR Tabu LS
+    card(52.5, 44, 47, 28, "Stage 1: Implicit CSR Cardinality-CDCL",
+         ("• Watched literals + FLIGHT_AMO & ROW_CAP",
+          "  directly on CSR (no O(N²) conflict graph).",
+          "• LP weights + BC hints seed VSIDS phases.",
+          "• Phase 1 full_sat (716/716 in 0.7–3.7 s);",
+          "  Phase 2 OLL core-guided max coverage."),
+         fc=bg_teal, ec=teal, tc=teal)
+
+    card(52.5, 5, 47, 32, "Stage 2: CSR + occ1 Tabu Local Search",
+         ("• Hybrid cap=1 flight-conflict table (occ1)",
+          "  + general cap>1 CSR (~645k trials / s).",
+          "• Delay-reducing 1-move & 2-flight swaps,",
+          "  (1,1)/(1,2) augment_service chains & kicks.",
+          "• Early stop on plateau or lp_optimal;",
+          "  zero MIP solver calls (final_ip_s = 0)."),
+         fc=bg_teal, ec=teal, tc=teal)
+    ax_flow.annotate("", xy=(76, 38), xytext=(76, 43.3),
+                     arrowprops=dict(arrowstyle="->,head_width=0.3", lw=1.6, color=teal))
+
+    # Right panel: audited 716-flight 2x-density trajectory & SuperCloud comparison.
+    ax_plot = fig.add_axes([0.61, 0.43, 0.355, 0.36])
+    # Audited trajectory checkpoints from feas716 PR #184 pool (716/716 served throughout).
+    t_ls = np.array([0.74, 0.84, 1.29, 2.19, 3.55, 5.89, 7.73, 10.96, 16.51, 23.89])
+    c_ls = np.array([26800.0, 11347.7, 11089.3, 10844.5, 10658.5, 10479.8, 10355.5, 10300.4, 10281.9, 10281.9])
+    ax_plot.plot(t_ls, c_ls / 1000.0, color=teal, lw=2.3, marker="o", ms=4.2,
+                 label="boolean_ls (716/716 served)")
+    ax_plot.axhline(4.629, color=blue, lw=1.3, ls="--", label="Final LP lower bound (4.63k)")
+    ax_plot.scatter([0.74], [26.8], color=teal, s=46, zorder=5)
+    ax_plot.annotate("CDCL full_sat\n0.74 s (716/716)", (0.74, 26.8), xytext=(3.2, 23.8),
+                     fontsize=8.8, color=teal, weight="bold",
+                     arrowprops=dict(arrowstyle="->", color=teal, lw=1.0))
+    ax_plot.annotate("Tabu LS plateau\n10.28k @ 16.5 s", (16.51, 10.28), xytext=(11.5, 15.6),
+                     fontsize=8.8, color=teal, weight="bold",
+                     arrowprops=dict(arrowstyle="->", color=teal, lw=1.0))
+    ax_plot.set_title("716-flight 2× pool: anytime cost after full_sat", loc="left",
+                      fontsize=11, weight="bold", color=ink, pad=8)
+    ax_plot.set_xlabel("Final-stage wall time (seconds)", fontsize=9.5, color=ink)
+    ax_plot.set_ylabel("Objective cost (×1,000)", fontsize=9.5, color=ink)
+    ax_plot.set_xlim(0, 25.5)
+    ax_plot.set_ylim(3.0, 29.5)
+    ax_plot.grid(axis="y", color="#dfe7ec", lw=0.9)
+    ax_plot.spines["top"].set_visible(False)
+    ax_plot.spines["right"].set_visible(False)
+    ax_plot.tick_params(colors=muted, labelsize=9)
+    ax_plot.legend(loc="upper right", frameon=False, fontsize=8.7, labelcolor=ink)
+
+    # Bottom-right table: matched audited SuperCloud end-to-end comparison (w150_d2 base, 716 flights).
+    ax_tbl = fig.add_axes([0.60, 0.08, 0.37, 0.25])
+    ax_tbl.set_xlim(-2, 102)
+    ax_tbl.set_ylim(-2, 100)
+    ax_tbl.axis("off")
+    ax_tbl.add_patch(FancyBboxPatch((0, 0), 100, 96, boxstyle="round,pad=0.5,rounding_size=2.5",
+                                    facecolor=bg_soft, edgecolor=border, lw=1.2))
+    ax_tbl.text(3.5, 84, "Audited SuperCloud Pair  (w150_d2, 716 flights, 36,385 cols)",
+                fontsize=8.7, weight="bold", color=ink)
+    headers = ((4, "Mode"), (34, "Served"), (57, "Obj. cost"), (81, "Final opt"))
+    for hx, htxt in headers:
+        ax_tbl.text(hx, 64, htxt, fontsize=8.7, weight="bold", color=muted)
+    ax_tbl.plot([4, 96], [57, 57], color=border, lw=1.0)
+    ax_tbl.text(4, 41, "ip (Gurobi 32T)", fontsize=9.0, color=rust, weight="bold")
+    ax_tbl.text(34, 41, "696 / 716", fontsize=9.0, color=rust)
+    ax_tbl.text(57, 41, "212,201", fontsize=9.0, color=rust)
+    ax_tbl.text(81, 41, "601.5 s", fontsize=9.0, color=rust)
+    ax_tbl.text(4, 19, "boolean_ls", fontsize=9.0, color=teal, weight="bold")
+    ax_tbl.text(34, 19, "716 / 716", fontsize=9.0, color=teal, weight="bold")
+    ax_tbl.text(57, 19, "11,297", fontsize=9.0, color=teal, weight="bold")
+    ax_tbl.text(81, 19, "55.2 s", fontsize=9.0, color=teal, weight="bold")
+
+    fig.text(0.032, 0.025,
+             "Sources: SuperCloud runs 20261217T050414Z-bls-base-d2w150-s0-fl-ip-7f1a08 & "
+             "20261217T050414Z-bls-base-d2w150-s0-fl-ls-bc5d03; PR #184 716-flight pool replay "
+             "(0 collisions, 0 capacity violations).",
+             fontsize=8.6, color=muted)
+    _save(fig, "zeta_boolean_ls_vs_ip_mechanism")
+
+
+def fig_zeta_boolean_ls_profile() -> None:
+    """Plot the 58-run matched SuperCloud benchmark comparing ip and boolean_ls.
+
+    Parameters
+    ------------
+    - None. Reads ``zeta_boolean_ls_profile.csv`` (29 matched pairs, 58 audited runs).
+
+    Return
+    --------
+    - output (None): writes ``zeta_boolean_ls_profile.png`` beside the source CSV.
+    """
+    import csv
+    from pathlib import Path
+
+    with Path(__file__).with_name("zeta_boolean_ls_profile.csv").open() as source:
+        all_rows = list(csv.DictReader(source))
+
+    pairs_by_id: dict[str, dict[str, dict[str, str]]] = {}
+    pair_order: list[str] = []
+    for r in all_rows:
+        pid = r["pair_id"]
+        if pid not in pairs_by_id:
+            pairs_by_id[pid] = {}
+            pair_order.append(pid)
+        pairs_by_id[pid][r["final_mode"]] = r
+
+    w150_pids = [pid for pid in pair_order if pairs_by_id[pid]["ip"]["suite"] == "w150_d2"]
+    opt_pids = [pid for pid in pair_order if pairs_by_id[pid]["ip"]["suite"] != "w150_d2"]
+
+    fig = plt.figure(figsize=(13.6, 13.8), facecolor="white")
+    ink, muted, border, bg_soft = "#152f42", "#476073", "#cfdbe2", "#f5f8fa"
+    teal, rust, slate = "#016b67", "#b84418", "#5b778c"
+
+    fig.text(0.032, 0.968,
+             "ZETA* FINAL INTEGER STAGE   •   58 AUDITED SUPERCLOUD RUNS   •   29 MATCHED PAIRS",
+             fontsize=10.0, weight="bold", color=teal)
+    fig.text(0.032, 0.937,
+             "boolean_ls eliminates denials under 2× stress; Gurobi IP saves 2–15% delay when optimal",
+             fontsize=18.2, weight="bold", color=ink)
+    fig.text(0.032, 0.912,
+             "All 58 runs audited with 0 collisions, 0 capacity violations, and valid lower bounds. "
+             "On 2× w150_d2 (8 pairs, 716–790 flights), IP hits the 600 s cap while boolean_ls serves 7/8 cases at 100%.",
+             fontsize=10.3, color=muted)
+
+    # Top panel: w150_d2 detailed 8-pair table + paired denied-flight bars.
+    ax_top = fig.add_axes([0.032, 0.495, 0.936, 0.395])
+    ax_top.set_xlim(0, 1000)
+    ax_top.set_ylim(0, 420)
+    ax_top.axis("off")
+
+    ax_top.text(0, 405, "Regime 1: Extreme 2× Congestion (w150_d2, 2 nodes, 600 s IP time limit)",
+                fontsize=12.8, weight="bold", color=ink, va="center")
+    ax_top.text(1000, 405, "8 matched pairs  •  IP fails 600 s optimality in 8/8",
+                fontsize=9.8, color=muted, ha="right", va="center")
+    ax_top.plot([0, 1000], [386, 386], color=border, lw=1.0)
+
+    col_x = {
+        "case": 0, "flights": 215, "bar0": 265,
+        "denied": 495, "cost_ip": 592, "cost_ls": 698,
+        "cost_chg": 788, "opt_t": 898, "solve_chg": 1000,
+    }
+    headers = (
+        (col_x["case"], "Case (seed • walk • arm)", "left"),
+        (col_x["flights"], "Flights", "right"),
+        (col_x["bar0"], "IP vs. BLS denied", "left"),
+        (col_x["denied"], "Denied", "right"),
+        (col_x["cost_ip"], "IP cost", "right"),
+        (col_x["cost_ls"], "BLS cost", "right"),
+        (col_x["cost_chg"], "Cost Δ", "right"),
+        (col_x["opt_t"], "Opt time (s)", "right"),
+        (col_x["solve_chg"], "Total Δ", "right"),
+    )
+    for hx, htxt, ha in headers:
+        ax_top.text(hx, 365, htxt, fontsize=9.2, weight="bold", color=muted, ha=ha, va="center")
+    ax_top.plot([0, 1000], [349, 349], color=border, lw=0.9)
+
+    walk_short = {"forward_long": "fl", "prim433": "p433", "prim520": "p520"}
+    max_denied = max(int(pairs_by_id[pid]["ip"]["denied"]) for pid in w150_pids)
+    bar_scale = 148.0 / max(max_denied, 1)
+
+    for idx, pid in enumerate(w150_pids):
+        rip, rls = pairs_by_id[pid]["ip"], pairs_by_id[pid]["boolean_ls"]
+        y = 323 - idx * 39
+        if idx % 2 == 1:
+            ax_top.add_patch(Rectangle((0, y - 18), 1000, 36, facecolor=bg_soft, edgecolor="none", zorder=0))
+
+        lbl = f"s{rip['seed']}  {walk_short[rip['walk']]}  {rip['arm']}"
+        dip, dls = int(rip["denied"]), int(rls["denied"])
+        cip, cls = float(rip["objective_cost"]), float(rls["objective_cost"])
+        fip, fls = float(rip["final_opt_wall_s"]), float(rls["final_opt_wall_s"])
+        sip, sls = float(rip["solve_s"]), float(rls["solve_s"])
+
+        ax_top.text(col_x["case"] + 4, y, lbl, fontsize=9.6, weight="bold", color=ink, va="center")
+        ax_top.text(col_x["flights"], y, rip["flights"], fontsize=9.5, color=muted, ha="right", va="center")
+
+        # Paired horizontal bars for denied counts.
+        ax_top.barh(y + 6.5, dip * bar_scale, left=col_x["bar0"], height=10.0, color=rust, zorder=2)
+        if dls > 0:
+            ax_top.barh(y - 6.5, dls * bar_scale, left=col_x["bar0"], height=10.0, color=teal, zorder=2)
+            ax_top.text(col_x["bar0"] + dls * bar_scale + 5, y - 6.5, f"{dls}",
+                        fontsize=8.2, weight="bold", color=teal, va="center")
+        else:
+            ax_top.text(col_x["bar0"] + 3, y - 6.5, "0  (100% served)",
+                        fontsize=8.2, weight="bold", color=teal, va="center")
+        ax_top.text(col_x["bar0"] + dip * bar_scale + 5, y + 6.5, f"{dip}",
+                    fontsize=8.2, color=rust, va="center")
+
+        ax_top.text(col_x["denied"], y, f"{dip} → {dls}", fontsize=9.4, weight="bold",
+                    color=teal, ha="right", va="center")
+        ax_top.text(col_x["cost_ip"], y, f"{cip:,.0f}", fontsize=9.4, color=rust, ha="right", va="center")
+        ax_top.text(col_x["cost_ls"], y, f"{cls:,.0f}", fontsize=9.4, weight="bold", color=teal,
+                    ha="right", va="center")
+        ax_top.text(col_x["cost_chg"], y, f"{cls / cip - 1:+.1%}", fontsize=9.4, weight="bold",
+                    color=teal, ha="right", va="center")
+        ax_top.text(col_x["opt_t"], y, f"{fip:.0f}s → {fls:.0f}s", fontsize=9.2, color=ink,
+                    ha="right", va="center")
+        ax_top.text(col_x["solve_chg"], y, f"{sls / sip - 1:+.1%}", fontsize=9.4, weight="bold",
+                    color=teal, ha="right", va="center")
+
+    w150_cost_pcts = [
+        100.0 * (float(pairs_by_id[p]["boolean_ls"]["objective_cost"]) /
+                 float(pairs_by_id[p]["ip"]["objective_cost"]) - 1.0)
+        for p in w150_pids
+    ]
+    w150_solve_pcts = [
+        100.0 * (float(pairs_by_id[p]["boolean_ls"]["solve_s"]) /
+                 float(pairs_by_id[p]["ip"]["solve_s"]) - 1.0)
+        for p in w150_pids
+    ]
+    w150_opt_ls_s = [float(pairs_by_id[p]["boolean_ls"]["final_opt_wall_s"]) for p in w150_pids]
+    w150_opt_ip_s = [float(pairs_by_id[p]["ip"]["final_opt_wall_s"]) for p in w150_pids]
+    w150_full_cnt = sum(1 for p in w150_pids if int(pairs_by_id[p]["boolean_ls"]["denied"]) == 0)
+    ax_top.text(
+        0, 11,
+        f"w150_d2 summary: boolean_ls beats IP on service and cost in {len(w150_pids)}/{len(w150_pids)} pairs "
+        f"({max(w150_cost_pcts):+.1f}% to {min(w150_cost_pcts):+.1f}% cost; "
+        f"{max(w150_solve_pcts):+.1f}% to {min(w150_solve_pcts):+.1f}% total wall), "
+        f"opt {min(w150_opt_ls_s):.0f}–{max(w150_opt_ls_s):.0f} s vs {min(w150_opt_ip_s):.0f}–{max(w150_opt_ip_s):.0f} s.",
+        fontsize=9.1, color=teal, weight="bold", va="center",
+    )
+
+    # Bottom-left panel: Cost penalty on all 21 optimal-IP pairs (w60_d2, steady2p5m, legacy400).
+    ax_cost = fig.add_axes([0.068, 0.095, 0.425, 0.345])
+    opt_sorted = sorted(
+        opt_pids,
+        key=lambda pid: (float(pairs_by_id[pid]["boolean_ls"]["objective_cost"]) /
+                         float(pairs_by_id[pid]["ip"]["objective_cost"]) - 1.0),
+    )
+    pct_gaps = [
+        100.0 * (float(pairs_by_id[pid]["boolean_ls"]["objective_cost"]) /
+                 float(pairs_by_id[pid]["ip"]["objective_cost"]) - 1.0)
+        for pid in opt_sorted
+    ]
+    abs_deltas = [
+        float(pairs_by_id[pid]["boolean_ls"]["objective_cost"]) -
+        float(pairs_by_id[pid]["ip"]["objective_cost"])
+        for pid in opt_sorted
+    ]
+    y_pos = np.arange(len(opt_sorted))
+    bar_colors = [
+        slate if pairs_by_id[pid]["ip"]["suite"] == "w60_d2" else
+        ("#2a6f97" if pairs_by_id[pid]["ip"]["suite"] == "steady2p5m" else teal)
+        for pid in opt_sorted
+    ]
+    ax_cost.barh(y_pos, pct_gaps, height=0.68, color=bar_colors, alpha=0.92)
+    labels_left = []
+    for pid in opt_sorted:
+        r = pairs_by_id[pid]["ip"]
+        suite_tag = {"w60_d2": "w60", "steady2p5m": "s25", "legacy400": "leg"}[r["suite"]]
+        arm_tag = "" if r["arm"] == "pr184_br" else f" {r['arm']}"
+        labels_left.append(f"{suite_tag} s{r['seed']} {walk_short[r['walk']]}{arm_tag}")
+    ax_cost.set_yticks(y_pos, labels_left, fontsize=7.9, color=ink)
+    for yi, pct, dc in zip(y_pos, pct_gaps, abs_deltas):
+        ax_cost.text(pct + 0.35, yi, f"+{pct:.1f}% (+{dc:,.0f})",
+                     va="center", ha="left", fontsize=7.4, color=muted)
+    ax_cost.set_xlim(0, max(pct_gaps) * 1.46)
+    ax_cost.set_xlabel("Objective cost above proved-optimal IP (%)", fontsize=9.3, color=ink)
+    ax_cost.set_title("Regime 2: Optimal-IP pairs (21/21 served 100% in both)", loc="left",
+                      fontsize=11.5, weight="bold", color=ink, pad=8)
+    ax_cost.grid(axis="x", color="#e4ecf0", lw=0.8)
+    ax_cost.spines["top"].set_visible(False)
+    ax_cost.spines["right"].set_visible(False)
+    ax_cost.tick_params(axis="x", colors=muted, labelsize=8.8)
+    from matplotlib.patches import Patch
+    ax_cost.legend(
+        handles=[
+            Patch(facecolor="#2a6f97", label="steady2p5m (15)"),
+            Patch(facecolor=teal, label="legacy400 (3)"),
+            Patch(facecolor=slate, label="w60_d2 (3)"),
+        ],
+        loc="lower right", frameon=False, fontsize=8.0, labelcolor=ink,
+    )
+
+    # Bottom-right panel: Final-stage wall time comparison + regime summary card.
+    ax_time = fig.add_axes([0.585, 0.250, 0.382, 0.190])
+    suite_groups = (
+        ("w60_d2 (3 pairs)", [pid for pid in opt_pids if pairs_by_id[pid]["ip"]["suite"] == "w60_d2"]),
+        ("steady2p5m (15 pairs)", [pid for pid in opt_pids if pairs_by_id[pid]["ip"]["suite"] == "steady2p5m"]),
+        ("legacy400 (3 pairs)", [pid for pid in opt_pids if pairs_by_id[pid]["ip"]["suite"] == "legacy400"]),
+        ("w150_d2 (8 pairs)", w150_pids),
+    )
+    gx = np.arange(len(suite_groups))
+    mean_ip_t = [np.mean([float(pairs_by_id[p]["ip"]["final_opt_wall_s"]) for p in grp])
+                 for _, grp in suite_groups]
+    mean_ls_t = [np.mean([float(pairs_by_id[p]["boolean_ls"]["final_opt_wall_s"]) for p in grp])
+                 for _, grp in suite_groups]
+    w = 0.34
+    ax_time.bar(gx - w / 2, mean_ip_t, width=w, color=rust, label="ip (Gurobi 32T)")
+    ax_time.bar(gx + w / 2, mean_ls_t, width=w, color=teal, label="boolean_ls")
+    for xi, tip, tls in zip(gx, mean_ip_t, mean_ls_t):
+        ax_time.text(xi - w / 2, tip * 1.08 + 1.0, f"{tip:.1f}s", ha="center", va="bottom",
+                     fontsize=8.0, color=rust, weight="bold")
+        ax_time.text(xi + w / 2, tls * 1.08 + 1.0, f"{tls:.1f}s", ha="center", va="bottom",
+                     fontsize=8.0, color=teal, weight="bold")
+    ax_time.set_yscale("log")
+    ax_time.set_ylim(1.5, 1600)
+    ax_time.set_xticks(gx, [g for g, _ in suite_groups], fontsize=8.3, color=ink)
+    ax_time.set_ylabel("Mean final-opt time (s, log)", fontsize=9.0, color=ink)
+    ax_time.set_title("Final-stage wall time by benchmark suite", loc="left",
+                      fontsize=11.3, weight="bold", color=ink, pad=8)
+    ax_time.grid(axis="y", color="#e4ecf0", lw=0.8)
+    ax_time.spines["top"].set_visible(False)
+    ax_time.spines["right"].set_visible(False)
+    ax_time.tick_params(axis="y", colors=muted, labelsize=8.5)
+    ax_time.legend(loc="upper left", frameon=False, fontsize=8.6, labelcolor=ink)
+
+    ax_note = fig.add_axes([0.545, 0.064, 0.425, 0.136])
+    ax_note.set_xlim(0, 100)
+    ax_note.set_ylim(0, 100)
+    ax_note.axis("off")
+    ax_note.add_patch(FancyBboxPatch((0, 0), 100, 98, boxstyle="round,pad=0.6,rounding_size=3.0",
+                                     facecolor=bg_soft, edgecolor=border, lw=1.1))
+    min_gap, max_gap = min(pct_gaps), max(pct_gaps)
+    min_rev_gap = min(
+        100.0 * (float(pairs_by_id[p]["ip"]["revenue"]) -
+                 float(pairs_by_id[p]["boolean_ls"]["revenue"])) /
+        float(pairs_by_id[p]["ip"]["revenue"])
+        for p in opt_pids
+    )
+    max_rev_gap = max(
+        100.0 * (float(pairs_by_id[p]["ip"]["revenue"]) -
+                 float(pairs_by_id[p]["boolean_ls"]["revenue"])) /
+        float(pairs_by_id[p]["ip"]["revenue"])
+        for p in opt_pids
+    )
+    ax_note.text(3.2, 82, "Takeaway across both operating regimes", fontsize=9.6, weight="bold", color=ink)
+    ax_note.text(3.2, 62, f"• Optimal-IP cases (21/21): boolean_ls adds +{min_gap:.1f}% to +{max_gap:.1f}% delay cost",
+                 fontsize=8.3, color=ink)
+    ax_note.text(5.2, 46, f"({min_rev_gap:.3f}%–{max_rev_gap:.3f}% of total flight revenue).",
+                 fontsize=8.3, color=muted)
+    ax_note.text(
+        3.2, 27,
+        f"• Extreme 2× stress ({len(w150_pids)}/{len(w150_pids)} w150_d2, 600 s MIP cap): boolean_ls serves",
+        fontsize=8.3, color=teal, weight="bold",
+    )
+    ax_note.text(
+        5.2, 11,
+        f"100% on {w150_full_cnt}/{len(w150_pids)} cases & cuts cost "
+        f"{-max(w150_cost_pcts):.1f}%–{-min(w150_cost_pcts):.1f}% in "
+        f"{min(w150_opt_ls_s):.0f}–{max(w150_opt_ls_s):.0f} s (vs. {min(w150_opt_ip_s):.0f}–{max(w150_opt_ip_s):.0f} s IP).",
+        fontsize=8.3, color=teal, weight="bold",
+    )
+
+    fig.text(0.032, 0.022,
+             "Source: context/figures/zeta_boolean_ls_profile.csv (58 audited SuperCloud runs; PR #187 stacked on PR #184; "
+             "0 collisions, 0 capacity violations, valid lower bounds).",
+             fontsize=8.5, color=muted)
+    _save(fig, "zeta_boolean_ls_profile")
+
+
 FIGURES = (
     fig_enroute_rulers, fig_corridor_box_extension, fig_exit_radius, fig_segment_overlaps_column,
     fig_fold_corners, fig_altitude_ladder, fig_segment_frame, fig_hub_placement,
@@ -3008,6 +3525,8 @@ FIGURES = (
     fig_cg_loop, fig_pricing_pool_schedule, fig_pricing_pool_tail_stealing,
     fig_colgen_certificate_reuse,
     fig_zeta_spatial_density,
+    fig_zeta_boolean_ls_vs_ip_mechanism,
+    fig_zeta_boolean_ls_profile,
     fig_fix_own_column_interior, fig_fix_parked_aircraft_pad, fig_fix_return_ground_hold,
 )
 

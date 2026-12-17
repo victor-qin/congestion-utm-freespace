@@ -52,6 +52,7 @@ from .spatial_diversity import (
     run_cg_obstacle_round,
     run_parallel_init_rounds,
 )
+from .boolean_local import BooleanLocalResult, solve_boolean_local
 
 
 @dataclass(frozen=True)
@@ -1021,15 +1022,69 @@ def _solve_zeta(
             incumbent = _keep_incumbent(master, incumbent, bc_selection)
     pre_ip_incumbent_cost = len(flight_ids) * params.M - master.objective_of(incumbent)
     final_started = time.monotonic()
-    master.backend.time_limit_s = params.time_limit_s
-    total_benefit = len(flight_ids) * params.M
-    revenue_scale = max(1.0, total_benefit)
-    master.backend.ip_gap = params.ip_gap * max(pre_ip_incumbent_cost, 1.0) / revenue_scale
-    if time.monotonic() < deadline:
-        incumbent = master.solve_ip(
-            incumbent, deadline=deadline, budget_s=params.ip_time_limit_s, eager=True
-        )
-    final_ip_s = time.monotonic() - final_started
+    final_ip_s = 0.0
+    bool_res: BooleanLocalResult | None = None
+    lp_cost_for_ls = (
+        len(flight_ids) * params.M - lp_objective
+        if (lp_current and lp_objective is not None)
+        else None
+    )
+    if params.zeta_final_mode in ("boolean_ls", "boolean_ip") and time.monotonic() < deadline:
+        ls_rem = max(0.0, min(params.zeta_local_search_time_limit_s, deadline - time.monotonic()))
+        if params.zeta_final_mode == "boolean_ls":
+            if ls_rem > 0.0:
+                bool_res = solve_boolean_local(
+                    master,
+                    incumbent,
+                    x_final,
+                    lp_cost=lp_cost_for_ls,
+                    budget_s=ls_rem,
+                    run_local_search=True,
+                    seed=cfg.seed,
+                )
+                incumbent = _keep_incumbent(master, incumbent, bool_res.selection)
+                master.last_ip_status = (
+                    f"boolean_ls:{bool_res.boolean_status}:{bool_res.local_search_stop_reason}"
+                )
+                master.last_ip_optimal = bool(
+                    lp_cost_for_ls is not None
+                    and bool_res.served == len(flight_ids)
+                    and bool_res.objective_cost <= lp_cost_for_ls + 1e-6
+                )
+                master.last_ip_setup_s = bool_res.setup_s
+                master.last_ip_trajectory = tuple(
+                    (float(t), float(len(flight_ids) * params.M - c))
+                    for t, c in bool_res.trajectory
+                )
+                master.last_ip_bound = None
+        else:
+            bool_budget = (
+                min(20.0, ls_rem) if ls_rem > 0.0 else min(20.0, max(0.0, deadline - time.monotonic()))
+            )
+            if bool_budget > 0.0:
+                bool_res = solve_boolean_local(
+                    master,
+                    incumbent,
+                    x_final,
+                    lp_cost=lp_cost_for_ls,
+                    budget_s=bool_budget,
+                    run_local_search=False,
+                    seed=cfg.seed,
+                )
+                incumbent = _keep_incumbent(master, incumbent, bool_res.selection)
+                pre_ip_incumbent_cost = len(flight_ids) * params.M - master.objective_of(incumbent)
+    if params.zeta_final_mode in ("ip", "boolean_ip"):
+        ip_started = time.monotonic()
+        master.backend.time_limit_s = params.time_limit_s
+        total_benefit = len(flight_ids) * params.M
+        revenue_scale = max(1.0, total_benefit)
+        master.backend.ip_gap = params.ip_gap * max(pre_ip_incumbent_cost, 1.0) / revenue_scale
+        if time.monotonic() < deadline:
+            incumbent = master.solve_ip(
+                incumbent, deadline=deadline, budget_s=params.ip_time_limit_s, eager=True
+            )
+        final_ip_s = time.monotonic() - ip_started
+    final_opt_wall_s = time.monotonic() - final_started
     audit_started = time.monotonic()
     if not master.is_claim_feasible(incumbent):
         raise RuntimeError("selected Zeta schedule overloads a reservation row")
@@ -1177,6 +1232,19 @@ def _solve_zeta(
         "pricing_worker_peak_rss_bytes": {} if workers is None else workers.worker_peak_rss_bytes,
         "insertion_wall_s": insertion_s,
         "final_ip_wall_s": final_ip_s,
+        "zeta_final_mode": params.zeta_final_mode,
+        "zeta_local_search_time_limit_s": params.zeta_local_search_time_limit_s,
+        "final_opt_wall_s": final_opt_wall_s,
+        "boolean_wall_s": 0.0 if bool_res is None else bool_res.boolean_wall_s,
+        "boolean_search_s": 0.0 if bool_res is None else bool_res.boolean_search_s,
+        "boolean_status": None if bool_res is None else bool_res.boolean_status,
+        "boolean_served": None if bool_res is None else bool_res.boolean_served,
+        "boolean_cost": None if bool_res is None else bool_res.boolean_cost,
+        "boolean_conflicts": 0 if bool_res is None else bool_res.boolean_conflicts,
+        "local_search_wall_s": 0.0 if bool_res is None else bool_res.local_search_wall_s,
+        "local_search_batches": 0 if bool_res is None else bool_res.local_search_batches,
+        "local_search_trials": 0 if bool_res is None else bool_res.local_search_trials,
+        "local_search_stop_reason": None if bool_res is None else bool_res.local_search_stop_reason,
         "audit_wall_s": audit_s,
         "elapsed_s": time.monotonic() - started,
         "ip_status": master.last_ip_status,

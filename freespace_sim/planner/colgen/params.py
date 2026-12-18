@@ -335,6 +335,12 @@ class ColGenParams:
     zeta_br_overlap: bool = True
     # Send one compressed, pre-indexed reservation snapshot per worker sweep.
     zeta_compact_obstacles: bool = True
+    # Final integer optimization mode on the restricted column pool:
+    # "ip" runs the existing MIP solver, "boolean_ls" runs CDCL Boolean search + CSR tabu LS
+    # without invoking the IP solver, and "boolean_ip" seeds IP with CDCL full-service start.
+    zeta_final_mode: str = "ip"
+    # Total time budget (s) for CDCL + tabu local search when zeta_final_mode != "ip".
+    zeta_local_search_time_limit_s: float = 60.0
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -785,3 +791,18 @@ class ColGenParams:
         for name in ("zeta_br_conflicts_only", "zeta_br_overlap", "zeta_compact_obstacles"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a boolean")
+        if not isinstance(self.zeta_final_mode, str):
+            raise TypeError("zeta_final_mode must be a string")
+        final_mode = self.zeta_final_mode.strip().lower()
+        if final_mode not in {"ip", "boolean_ls", "boolean_ip"}:
+            raise ValueError("zeta_final_mode must be 'ip', 'boolean_ls', or 'boolean_ip'")
+        object.__setattr__(self, "zeta_final_mode", final_mode)
+        if isinstance(self.zeta_local_search_time_limit_s, bool) or not isinstance(
+            self.zeta_local_search_time_limit_s, int | float
+        ):
+            raise TypeError("zeta_local_search_time_limit_s must be a number")
+        if (
+            not math.isfinite(self.zeta_local_search_time_limit_s)
+            or self.zeta_local_search_time_limit_s < 0
+        ):
+            raise ValueError("zeta_local_search_time_limit_s must be finite and non-negative")

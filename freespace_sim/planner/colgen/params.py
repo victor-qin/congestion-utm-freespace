@@ -325,6 +325,16 @@ class ColGenParams:
     # `columns_per_flight != 1` was explicitly set) while leaving `columns_per_flight = 1`
     # untouched for DP/GPU solvers and direct `price_zeta` unit calls.
     zeta_columns_per_flight: int | None = None
+    # Replan conflicting seed routes in parallel before column generation.
+    zeta_parallel_init: bool = True
+    # Supplement dual pricing with best responses ("br"), hotspot detours ("hs"), or "off".
+    zeta_obstacle_mode: str = "br"
+    # Restrict best responses to holders of overloaded tentative rows; False keeps broad selection.
+    zeta_br_conflicts_only: bool = False
+    # Pipeline per-flight best responses onto the dual-pricing worker visit.
+    zeta_br_overlap: bool = True
+    # Send one compressed, pre-indexed reservation snapshot per worker sweep.
+    zeta_compact_obstacles: bool = True
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -764,3 +774,14 @@ class ColGenParams:
             if z_cols < 1:
                 raise ValueError("zeta_columns_per_flight must be positive")
             object.__setattr__(self, "zeta_columns_per_flight", z_cols)
+        if not isinstance(self.zeta_parallel_init, bool):
+            raise TypeError("zeta_parallel_init must be a boolean")
+        if not isinstance(self.zeta_obstacle_mode, str):
+            raise TypeError("zeta_obstacle_mode must be a string")
+        obstacle_mode = self.zeta_obstacle_mode.lower()
+        if obstacle_mode not in {"off", "br", "hs"}:
+            raise ValueError("zeta_obstacle_mode must be 'off', 'br', or 'hs'")
+        object.__setattr__(self, "zeta_obstacle_mode", obstacle_mode)
+        for name in ("zeta_br_conflicts_only", "zeta_br_overlap", "zeta_compact_obstacles"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be a boolean")

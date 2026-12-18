@@ -256,6 +256,12 @@ def resolve_overrides(args: argparse.Namespace) -> tuple[dict, dict, dict | None
                   "sha256": hashlib.sha256(text.encode()).hexdigest()}
     params = {**file_overrides(sections.get("params", {}), ColGenParams, "params"),
               **parse_overrides(args.param, ColGenParams, "--param")}
+    zeta_parallel_init = getattr(args, "zeta_parallel_init", None)
+    if zeta_parallel_init is not None:
+        params["zeta_parallel_init"] = zeta_parallel_init
+    zeta_obstacle_mode = getattr(args, "zeta_obstacle_mode", None)
+    if zeta_obstacle_mode is not None:
+        params["zeta_obstacle_mode"] = zeta_obstacle_mode
     zeta = {**file_overrides(sections.get("zeta_options", {}), ZetaOptions, "zeta_options"),
             **parse_overrides(args.zeta_option, ZetaOptions, "--zeta-option")}
     if "turn_below_90" in zeta:
@@ -751,6 +757,8 @@ def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
         shared.append("--flight-records")
     zeta_seed = getattr(args, "zeta_seed", "default")
     fcfs_leg_seconds = getattr(args, "zeta_fcfs_leg_seconds", None)
+    zeta_parallel_init = getattr(args, "zeta_parallel_init", None)
+    zeta_obstacle_mode = getattr(args, "zeta_obstacle_mode", None)
     for arm, out in zip(arms, outputs):
         command = [sys.executable, "-m", "experiments.colgen_full_cohort", *shared,
                    "--pricing", arm, "--out", str(out)]
@@ -761,6 +769,12 @@ def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
                 command += ["--zeta-seed", zeta_seed]
             if fcfs_leg_seconds is not None:
                 command += ["--zeta-fcfs-leg-seconds", str(fcfs_leg_seconds)]
+            if zeta_parallel_init is True:
+                command.append("--zeta-parallel-init")
+            elif zeta_parallel_init is False:
+                command.append("--no-zeta-parallel-init")
+            if zeta_obstacle_mode is not None:
+                command += ["--zeta-obstacle-mode", zeta_obstacle_mode]
         subprocess.run(command, check=True)
 
 
@@ -800,6 +814,10 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
                         help="Zeta initial-column seeding strategy (zeta arm only)")
     parser.add_argument("--zeta-fcfs-leg-seconds", type=float, default=None,
                         help="per-leg timeout for --zeta-seed zeta_fcfs (default 10.0)")
+    parser.add_argument("--zeta-parallel-init", action=argparse.BooleanOptionalAction, default=None,
+                        help="replan conflicting seed routes in parallel before Zeta pricing")
+    parser.add_argument("--zeta-obstacle-mode", choices=("off", "br", "hs"), default=None,
+                        help="add Zeta detours via best response (br) or conflict hotspots (hs)")
     parser.add_argument("--flight-records", action="store_true",
                         help="keep per-flight pricing records in each round's history")
     parser.add_argument("--options-file", type=Path, default=None,
@@ -815,6 +833,8 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         raise SystemExit("--pricing takes dp, zeta, or a comma-separated sequence of them")
     if (args.zeta_seed != "default" or args.zeta_fcfs_leg_seconds is not None) and "zeta" not in arms:
         raise SystemExit("--zeta-seed applies only to --pricing zeta")
+    if (args.zeta_parallel_init is not None or args.zeta_obstacle_mode is not None) and "zeta" not in arms:
+        raise SystemExit("--zeta-parallel-init and --zeta-obstacle-mode apply only to --pricing zeta")
     if args.zeta_fcfs_leg_seconds is not None:
         if args.zeta_seed != "zeta_fcfs":
             raise SystemExit("--zeta-fcfs-leg-seconds applies only with --zeta-seed zeta_fcfs")

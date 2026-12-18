@@ -24,6 +24,7 @@ import sys
 import time
 import traceback
 import uuid
+import zlib
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from multiprocessing.connection import Connection
@@ -46,6 +47,13 @@ from .worker_hosts import (
     mark_process_dead,
     split_workers_across_hosts,
     workers_per_host_counts,
+)
+from .spatial_diversity import (
+    ObstacleView,
+    SweepObstacleIndex,
+    ZetaObstacleResult,
+    _col_identity_key,
+    price_obstacle_views,
 )
 from .zeta import (
     ZetaGraph,
@@ -252,6 +260,158 @@ def _rebuild_shifted_column(
         anchor.cell_path,
         delay_s,
         claims,
+    )
+
+
+def _unpack_column_manifest(
+    base_columns: Sequence[Column],
+    manifest: Sequence[int | tuple[int, int, float, int]],
+) -> list[Column]:
+    """Reconstruct shifted ``Column`` instances from compact ``(base_idx, dep, delay, delta)`` tuples."""
+    columns: list[Column] = []
+    shifted_claims_cache: dict[tuple[int, int], frozenset[RowKey]] = {}
+    for item in manifest:
+        if isinstance(item, int):
+            columns.append(base_columns[item])
+            continue
+        base_idx, departure_step, delay_s, delta_steps = item
+        columns.append(
+            _rebuild_shifted_column(
+                base_columns, base_idx, departure_step, delay_s, delta_steps, shifted_claims_cache,
+            )
+        )
+    return columns
+
+
+@dataclass(frozen=True, slots=True)
+class _WireObstacleResult:
+    """Compact IPC wire form of ``ZetaObstacleResult`` avoiding repeated shifted RowKeys.
+
+    Attributes
+    ------------
+    - primary_refs (tuple[tuple[str, int] | Column | None, ...]): references into
+      newly unpacked columns ``("new", idx)``, caller ``known_columns`` ``("known", idx)``,
+      or literal ``Column``/``None`` fallbacks.
+    - base_columns (tuple[Column, ...]): unshifted base columns constructed on worker.
+    - manifest (tuple[int | tuple[int, int, float, int], ...]): packed column manifest.
+    - complete (bool): whether all views completed without cap or deadline exit.
+    - reason (str): completion status code.
+    - expanded (int): summed search expansions.
+    - generated (int): summed generated labels.
+    - wall_s (float): elapsed search seconds.
+    """
+
+    primary_refs: tuple[tuple[str, int] | Column | None, ...]
+    base_columns: tuple[Column, ...]
+    manifest: tuple[int | tuple[int, int, float, int], ...]
+    complete: bool
+    reason: str
+    expanded: int
+    generated: int
+    wall_s: float
+
+    def unpack(self, known_columns: Sequence[Column]) -> ZetaObstacleResult:
+        """Reconstruct ``ZetaObstacleResult`` with full ``Column`` claims on parent."""
+        unpacked = tuple(_unpack_column_manifest(self.base_columns, self.manifest))
+        primaries: list[Column | None] = []
+        for ref in self.primary_refs:
+            if ref is None or isinstance(ref, Column):
+                primaries.append(ref)
+            else:
+                kind, idx = ref
+                primaries.append(unpacked[idx] if kind == "new" else known_columns[idx])
+        return ZetaObstacleResult(
+            primary_columns=tuple(primaries),
+            columns=unpacked,
+            complete=self.complete,
+            reason=self.reason,
+            expanded=self.expanded,
+            generated=self.generated,
+            wall_s=self.wall_s,
+        )
+
+
+def _pack_wire_obstacle_result(
+    result: ZetaObstacleResult,
+    known_columns: Sequence[Column],
+) -> ZetaObstacleResult | _WireObstacleResult:
+    """Compress newly discovered shifted columns and known primary references for IPC.
+
+    Parameters
+    ------------
+    - result (ZetaObstacleResult): worker obstacle search result with new and primary columns.
+    - known_columns (Sequence[Column]): flight's frozen known columns shared by worker and parent.
+
+    Return
+    --------
+    - output (ZetaObstacleResult | _WireObstacleResult): compact wire wrapper referencing known or
+      manifest-shifted columns, or ``result`` unchanged when empty.
+    """
+    if not result.columns and not result.primary_columns:
+        return result
+    known_lookup: dict[tuple[object, ...], int] = {}
+    for idx, col in enumerate(known_columns):
+        known_lookup.setdefault(_col_identity_key(col), idx)
+
+    base_columns: list[Column] = []
+    anchor_lookup: dict[tuple[int, int | None, int | None, tuple[tuple[int, int], ...]], int] = {}
+    shifted_claims_cache: dict[tuple[int, int], frozenset[RowKey]] = {}
+    manifest: list[int | tuple[int, int, float, int]] = []
+    new_pos: dict[tuple[object, ...], int] = {}
+
+    for col_idx, col in enumerate(result.columns):
+        new_pos[_col_identity_key(col)] = col_idx
+        if not col.is_round_trip:
+            geom_key = (col.level, col.origin_lane_idx, col.dest_lane_idx, col.cell_path)
+            anchor_idx = anchor_lookup.get(geom_key)
+            if anchor_idx is not None:
+                anchor = base_columns[anchor_idx]
+                delta_steps = col.departure_step - anchor.departure_step
+                cache_key = (anchor_idx, delta_steps)
+                expected_claims = shifted_claims_cache.get(cache_key)
+                if expected_claims is None:
+                    expected_claims = shift_claims_fast(anchor.claims, delta_steps)
+                    shifted_claims_cache[cache_key] = expected_claims
+                if expected_claims == col.claims:
+                    manifest.append((anchor_idx, col.departure_step, col.delay_s, delta_steps))
+                    continue
+            base_idx = len(base_columns)
+            base_columns.append(col)
+            anchor_lookup.setdefault(geom_key, base_idx)
+            manifest.append(base_idx)
+            continue
+        base_idx = len(base_columns)
+        base_columns.append(col)
+        manifest.append(base_idx)
+
+    primary_refs: list[tuple[str, int] | Column | None] = []
+    for pcol in result.primary_columns:
+        if pcol is None:
+            primary_refs.append(None)
+            continue
+        pkey = _col_identity_key(pcol)
+        if pkey in new_pos:
+            primary_refs.append(("new", new_pos[pkey]))
+            continue
+        k_idx = known_lookup.get(pkey)
+        if (
+            k_idx is not None
+            and known_columns[k_idx].claims == pcol.claims
+            and known_columns[k_idx].delay_s == pcol.delay_s
+        ):
+            primary_refs.append(("known", k_idx))
+            continue
+        primary_refs.append(pcol)
+
+    return _WireObstacleResult(
+        primary_refs=tuple(primary_refs),
+        base_columns=tuple(base_columns),
+        manifest=tuple(manifest),
+        complete=result.complete,
+        reason=result.reason,
+        expanded=result.expanded,
+        generated=result.generated,
+        wall_s=result.wall_s,
     )
 
 
@@ -492,6 +652,7 @@ class ZetaSweepResult:
     - flight_records (tuple[dict[str, Any], ...]): per-flight time, worker and search evidence.
     - worker_peak_rss_bytes (dict[int, int]): process lifetime high-water RSS by worker.
     - failure_detail (str | None): diagnostic text accompanying a failure.
+    - obstacle_results (tuple): optional best responses, separate from pricing certificates.
     """
 
     results: tuple[tuple[int, ZetaPricingResult], ...]
@@ -503,6 +664,7 @@ class ZetaSweepResult:
     flight_records: tuple[dict[str, Any], ...] = ()
     worker_peak_rss_bytes: dict[int, int] = field(default_factory=dict)
     failure_detail: str | None = None
+    obstacle_results: tuple[tuple[int, ZetaObstacleResult], ...] = ()
 
     @property
     def termination_reason(self) -> str | None:
@@ -520,6 +682,18 @@ class ZetaSeedSweepResult(ZetaSweepResult):
     """
 
     results: tuple[tuple[int, ZetaSeedResult], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ZetaObstacleSweepResult(ZetaSweepResult):
+    """Collected obstacle-avoiding route discoveries and transport diagnostics.
+
+    Attributes
+    ------------
+    - results (tuple[tuple[int, ZetaObstacleResult], ...]): received obstacle results in flight order.
+    """
+
+    results: tuple[tuple[int, ZetaObstacleResult], ...]
 
 
 @dataclass(slots=True)
@@ -758,6 +932,42 @@ def _load_known_columns(
     return list(columns)
 
 
+def _pack_obstacles(rows: AbstractSet[RowKey]) -> bytes:
+    """Compress repeated cell coordinates once and avoid revalidating every row per worker.
+
+    Parameters
+    ------------
+    - rows (AbstractSet[RowKey]): validated, temporary reservations for this round.
+
+    Return
+    --------
+    - output (bytes): compressed cell and terminal buckets with tuple-compatible keys.
+    """
+    index = SweepObstacleIndex(rows)
+    # Only membership and equality matter for temporary obstacles. Plain tuples preserve
+    # both, and unpickling them avoids running RowKey.__new__ for every reservation.
+    payload = tuple(
+        {key: [tuple(row) for row in bucket] for key, bucket in buckets.items()}
+        for buckets in (index.base_by_cell, index.base_by_term)
+    )
+    return zlib.compress(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL), level=1)
+
+
+def _unpack_sweep(
+    blob: bytes, fixed: AbstractSet[RowKey],
+) -> tuple[dict[RowKey, float], SweepObstacleIndex | None]:
+    """Decode the shared prices and optional obstacle index once per worker per sweep."""
+    duals, base = pickle.loads(blob)
+    if base is None:
+        return duals, None
+    if isinstance(base, bytes):
+        index = SweepObstacleIndex(frozenset(), fixed)
+        index.base_by_cell, index.base_by_term = pickle.loads(zlib.decompress(base))
+    else:
+        index = SweepObstacleIndex(base, fixed)
+    return duals, index
+
+
 def _worker_main(
     conn: Connection, worker: int, params: ColGenParams,
     native_artifact: tuple[str, str] | None = None,
@@ -807,7 +1017,7 @@ def _worker_main(
             op: str,
             cur_epoch: tuple[str, int],
             flight_id: int,
-            flight_dual: float,
+            task_arg: Any,
             columns: Any,
             extend: bool,
             definition: Any,
@@ -817,8 +1027,9 @@ def _worker_main(
             keep_fids: AbstractSet[int],
             full_settle: bool,
             step_params: ColGenParams,
+            obs_index: SweepObstacleIndex | None = None,
         ) -> tuple[bool, bool]:
-            """Run one seed or pricing task, apply LRU cache eviction, and reply over IPC."""
+            """Run one seed, pricing, or obstacle task, apply LRU cache eviction, and reply over IPC."""
             nonlocal cached_model
             measure_cache = budget.limit is not None and budget.limit > 0
             rss_before = _current_rss_bytes() if measure_cache else 0
@@ -846,6 +1057,22 @@ def _worker_main(
                 known_by_flight[flight_id] = list(seed_result.columns)
                 wire_or_result: Any = wire_result
                 hit_deadline = seed_result.reason == "deadline"
+            elif op == "obstacle":
+                known_by_flight[flight_id] = _load_known_columns(
+                    graph_obj, columns, extend, cached_model, known_by_flight.get(flight_id),
+                )
+                obs_res = price_obstacle_views(
+                    graph_obj,
+                    task_arg,
+                    step_params,
+                    known_columns=known_by_flight[flight_id],
+                    base_forbidden=frozenset(),
+                    fixed_forbidden=forbidden,
+                    obs_index=obs_index,
+                    deadline=deadline,
+                )
+                hit_deadline = obs_res.reason == "deadline"
+                wire_or_result = _pack_wire_obstacle_result(obs_res, known_by_flight[flight_id])
             else:
                 had_topology = hasattr(graph_obj, "_forward_topology") or bool(
                     getattr(graph_obj, "_rt_topology_built", False)
@@ -856,6 +1083,7 @@ def _worker_main(
                 )
                 if was_cold:
                     build_s += time.perf_counter() - load_started
+                flight_dual, views = task_arg if isinstance(task_arg, tuple) else (task_arg, ())
                 priced = price_zeta(
                     graph_obj, duals, flight_dual, step_params,
                     known_columns=known_by_flight[flight_id], forbidden_rows=forbidden,
@@ -871,6 +1099,17 @@ def _worker_main(
                         build_s += float(priced.incumbent_setup_s)
                 hit_deadline = priced.reason == "deadline"
                 wire_or_result = _pack_wire_pricing_result(priced)
+                if views and not hit_deadline:
+                    assert obs_index is not None
+                    obs_res = price_obstacle_views(
+                        graph_obj, views, step_params, known_columns=known_by_flight[flight_id],
+                        base_forbidden=frozenset(), fixed_forbidden=forbidden,
+                        obs_index=obs_index, deadline=deadline,
+                    )
+                    wire_or_result = (
+                        wire_or_result, _pack_wire_obstacle_result(obs_res, known_by_flight[flight_id]),
+                    )
+                    hit_deadline = obs_res.reason == "deadline"
             task_s = time.perf_counter() - started
             build_s = min(max(0.0, build_s), task_s)
             released: tuple[int, ...] = ()
@@ -898,7 +1137,7 @@ def _worker_main(
                 deadline = (
                     None if remaining_s is None else time.perf_counter() + float(remaining_s)
                 )
-                if op not in ("sweep", "seed"):
+                if op not in ("sweep", "seed", "obstacle"):
                     raise RuntimeError("worker received invalid ws_start operation")
                 if previous_epoch is not None and (
                     epoch[0] != previous_epoch[0] or epoch[1] <= previous_epoch[1]
@@ -910,16 +1149,17 @@ def _worker_main(
                     graphs.pop(flight_id, None)
                     known_by_flight.pop(flight_id, None)
                     budget.forget(flight_id)
-                duals = pickle.loads(duals_blob) if op == "sweep" else {}
+                duals, obs_index = _unpack_sweep(duals_blob, forbidden)
                 step_params = (
                     params if gain_stop is None else replace(params, zeta_pricing_gain_stop=gain_stop)
                 )
                 extra_drops: tuple[int, ...] = ()
                 if first_item is not None:
-                    fid, f_dual, cols, ext, defn, keep_fids = first_item
+                    fid, f_arg, cols, ext, defn, keep_fids = first_item
                     stop_now, full_settle = _execute_task(
-                        op, epoch, fid, f_dual, cols, ext, defn, duals,
+                        op, epoch, fid, f_arg, cols, ext, defn, duals,
                         forbidden, deadline, keep_fids, full_settle, step_params,
+                        obs_index,
                     )
                     if stop_now:
                         return
@@ -931,10 +1171,11 @@ def _worker_main(
                         if ntag == "ws_more":
                             if len(next_msg) != 3 or next_msg[1] != epoch:
                                 raise RuntimeError("worker received invalid ws_more message")
-                            fid, f_dual, cols, ext, defn, keep_fids = next_msg[2]
+                            fid, f_arg, cols, ext, defn, keep_fids = next_msg[2]
                             stop_now, full_settle = _execute_task(
-                                op, epoch, fid, f_dual, cols, ext, defn, duals,
+                                op, epoch, fid, f_arg, cols, ext, defn, duals,
                                 forbidden, deadline, keep_fids, full_settle, step_params,
+                                obs_index,
                             )
                             if stop_now:
                                 return
@@ -966,7 +1207,7 @@ def _worker_main(
                 raise RuntimeError("worker received an invalid message tuple")
             tag, epoch, duals_blob, tasks, definitions, forbidden, remaining_s, drops, gain_stop = message
             deadline = None if remaining_s is None else time.perf_counter() + float(remaining_s)
-            if tag not in ("sweep", "seed") or any(
+            if tag not in ("sweep", "seed", "obstacle") or any(
                 task[0] not in graphs and task[0] not in definitions for task in tasks
             ):
                 raise RuntimeError("worker received an invalid sweep assignment")
@@ -980,15 +1221,16 @@ def _worker_main(
                 graphs.pop(flight_id, None)
                 known_by_flight.pop(flight_id, None)
                 budget.forget(flight_id)
-            duals = pickle.loads(duals_blob) if tag == "sweep" else {}
+            duals, obs_index = _unpack_sweep(duals_blob, forbidden)
             step_params = (
                 params if gain_stop is None else replace(params, zeta_pricing_gain_stop=gain_stop)
             )
-            for position, (flight_id, flight_dual, columns, extend) in enumerate(tasks):
+            for position, (flight_id, f_arg, columns, extend) in enumerate(tasks):
                 stop_now, full_settle = _execute_task(
-                    tag, epoch, flight_id, flight_dual, columns, extend,
+                    tag, epoch, flight_id, f_arg, columns, extend,
                     definitions.get(flight_id), duals, forbidden, deadline,
                     {task[0] for task in tasks[position + 1:]}, full_settle, step_params,
+                    obs_index,
                 )
                 if stop_now:
                     return
@@ -1535,6 +1777,8 @@ class ZetaPricingPool:
         known_columns: Mapping[int, Sequence[Column]],
         forbidden_rows: AbstractSet[RowKey] = frozenset(), deadline: float | None = None,
         *, gain_stop: float | None = None,
+        obstacle_specs: Mapping[int, tuple[ObstacleView, ...]] | None = None,
+        obstacle_base: AbstractSet[RowKey] = frozenset(),
     ) -> ZetaSweepResult:
         """Price every flight once in its persistent worker using one frozen dual snapshot.
 
@@ -1546,6 +1790,8 @@ class ZetaPricingPool:
         - forbidden_rows (AbstractSet[RowKey]): all saturated rows, even at zero price.
         - deadline (float | None): absolute monotonic cutoff including startup and transport.
         - gain_stop (float | None): optional per-sweep ``zeta_pricing_gain_stop`` override.
+        - obstacle_specs (Mapping | None): views to search after pricing the same flight.
+        - obstacle_base (AbstractSet[RowKey]): temporary reservations for those views only.
 
         Return
         --------
@@ -1553,8 +1799,10 @@ class ZetaPricingPool:
           a complete sweep certificate. Deadline or worker failure closes the pool; ordinary
           search caps leave it reusable. Invalid caller inputs raise after cleanup.
         """
-        return self._run_tasks("sweep", duals, flight_duals, known_columns,
-                               forbidden_rows, deadline, gain_stop=gain_stop)
+        return self._run_tasks(
+            "sweep", duals, flight_duals, known_columns, forbidden_rows, deadline,
+            gain_stop=gain_stop, obstacle_specs=obstacle_specs, obstacle_base=obstacle_base,
+        )
 
     def run_seed_sweep(
         self, seed_columns: Mapping[int, Sequence[Column]],
@@ -1581,6 +1829,52 @@ class ZetaPricingPool:
                                seed_columns, forbidden_rows, deadline,
                                on_ordered_seed=on_ordered_seed)
 
+    def run_obstacle_sweep(
+        self,
+        specs: Mapping[int, Sequence[ObstacleView]],
+        base_forbidden: AbstractSet[RowKey],
+        fixed_forbidden: AbstractSet[RowKey],
+        known_columns: Mapping[int, Sequence[Column]],
+        deadline: float | None = None,
+    ) -> ZetaObstacleSweepResult:
+        """Run parallel obstacle-avoiding searches on requested flights using cached graphs.
+
+        Parameters
+        ------------
+        - specs (Mapping[int, Sequence[ObstacleView]]): flight IDs mapped to obstacle views.
+        - base_forbidden (AbstractSet[RowKey]): sweep-wide committed obstacle rows.
+        - fixed_forbidden (AbstractSet[RowKey]): permanently saturated fixed-load rows.
+        - known_columns (Mapping[int, Sequence[Column]]): append-only known columns per flight.
+        - deadline (float | None): absolute ``time.perf_counter()`` cutoff.
+
+        Return
+        --------
+        - output (ZetaObstacleSweepResult): discovered columns and per-view primary routes.
+        """
+        normalized_specs: dict[int, tuple[ObstacleView, ...]] = {}
+        for fid, views in specs.items():
+            if fid not in self._definitions:
+                raise KeyError(f"unknown flight id {fid}")
+            vtuple = tuple(views)
+            if vtuple:
+                normalized_specs[fid] = vtuple
+        if not normalized_specs:
+            if self._poisoned is not None:
+                raise RuntimeError(f"Zeta pricing pool is unavailable: {self._poisoned}")
+            return ZetaObstacleSweepResult(
+                (), True, None, 0.0, 0.0, 0.0, (), dict(self._rss), None,
+            )
+        return self._run_tasks(
+            "obstacle",
+            {},
+            {},
+            known_columns,
+            fixed_forbidden,
+            deadline,
+            obstacle_specs=normalized_specs,
+            obstacle_base=base_forbidden,
+        )
+
     def _run_tasks(
         self, operation: str, duals: Mapping[RowKey, float],
         flight_duals: Mapping[int, float], columns: Mapping[int, Sequence[Column]],
@@ -1588,33 +1882,46 @@ class ZetaPricingPool:
         *,
         on_ordered_seed: Callable[[int, ZetaSeedResult], None] | None = None,
         gain_stop: float | None = None,
-    ) -> ZetaSweepResult | ZetaSeedSweepResult:
-        """Share bounded transport and ownership checks between seed and pricing work.
+        obstacle_specs: Mapping[int, tuple[ObstacleView, ...]] | None = None,
+        obstacle_base: AbstractSet[RowKey] = frozenset(),
+    ) -> ZetaSweepResult | ZetaSeedSweepResult | ZetaObstacleSweepResult:
+        """Share bounded transport and ownership checks between seed, obstacle, and pricing work.
 
         Parameters
         ------------
-        - operation (str): ``seed`` or ``sweep`` selects the worker operation.
+        - operation (str): ``seed``, ``obstacle``, or ``sweep`` selects the worker operation.
         - duals (Mapping[RowKey, float]): frozen row prices for a pricing sweep.
         - flight_duals (Mapping[int, float]): one flight dual per dispatched task.
         - columns (Mapping[int, Sequence[Column]]): supplied seeds or known pool columns.
-        - forbidden_rows (AbstractSet[RowKey]): unavailable reservations for either operation.
+        - forbidden_rows (AbstractSet[RowKey]): non-exemptible reservations for all searches.
         - deadline (float | None): absolute cutoff including worker startup and transport.
         - on_ordered_seed (Callable | None): optional streaming seed callback in flight order.
         - gain_stop (float | None): optional override for ``zeta_pricing_gain_stop``.
+        - obstacle_specs (Mapping | None): standalone or overlapping obstacle tasks.
+        - obstacle_base (AbstractSet[RowKey]): sweep-wide temporary reservations.
 
         Return
         --------
-        - output (ZetaSweepResult | ZetaSeedSweepResult): received results and failure evidence.
+        - output (ZetaSweepResult | ZetaSeedSweepResult | ZetaObstacleSweepResult): received
+          results and failure evidence.
         """
         if self._poisoned is not None:
             raise RuntimeError(f"Zeta pricing pool is unavailable: {self._poisoned}")
         started = time.perf_counter()
         setup_s = 0.0
-        results: dict[int, ZetaPricingResult | ZetaSeedResult] = {}
+        results: dict[int, ZetaPricingResult | ZetaSeedResult | ZetaObstacleResult] = {}
+        responses: dict[int, ZetaObstacleResult] = {}
         records: dict[int, dict[str, Any]] = {}
         failure: str | None = None
         detail: str | None = None
         gc_was_enabled = gc.isenabled()
+        active_fids = (
+            self._flight_ids
+            if operation != "obstacle" or obstacle_specs is None
+            else tuple(sorted(obstacle_specs))
+        )
+        active_set = set(active_fids)
+        known_snapshots: dict[int, tuple[Column, ...]] = {}
         try:
             if deadline is not None and not math.isfinite(deadline):
                 raise ValueError("deadline must be finite")
@@ -1630,7 +1937,11 @@ class ZetaPricingPool:
                 self.await_settle(deadline)
             except _PoolFailure as exc:
                 failure, detail = exc.code, str(exc)
-                result_type = ZetaSeedSweepResult if operation == "seed" else ZetaSweepResult
+                result_type = (
+                    ZetaSeedSweepResult
+                    if operation == "seed"
+                    else (ZetaObstacleSweepResult if operation == "obstacle" else ZetaSweepResult)
+                )
                 return result_type(
                     (), False, failure, setup_s, time.perf_counter() - started,
                     0.0, (), dict(self._rss), detail,
@@ -1639,21 +1950,35 @@ class ZetaPricingPool:
                 self._rebalance()
             if gc_was_enabled:
                 gc.disable()
-            duals_blob = pickle.dumps(dict(duals), protocol=pickle.HIGHEST_PROTOCOL)
+            base = None
+            if obstacle_specs:
+                if not obstacle_specs.keys() <= self._definitions.keys():
+                    raise ValueError("unknown obstacle flight")
+                base = (_pack_obstacles(obstacle_base) if self._params.zeta_compact_obstacles
+                        else frozenset(obstacle_base))
+            duals_blob = pickle.dumps((dict(duals), base), protocol=pickle.HIGHEST_PROTOCOL)
             forbidden = frozenset(forbidden_rows)
             epoch = (self._uid, next(self._epochs))
-            pending = set(self._flight_ids)
+            pending = set(active_fids)
             unsettled = set(range(self._n_workers))
             cold_dispatched: set[int] = set()
             self._busy = True
             ordered_idx = 0
-            ordered_fids = self._flight_ids
+            ordered_fids = active_fids
             deferred_drops: list[set[int]] = [set() for _ in range(self._n_workers)]
             worker_ended: set[int] = set()
 
+            def _task_arg(fid: int) -> Any:
+                """Keep optional views attached to their flight even when stolen."""
+                if obstacle_specs and fid in obstacle_specs:
+                    if operation == "obstacle":
+                        return obstacle_specs[fid]
+                    return flight_duals[fid], obstacle_specs[fid]
+                return flight_duals[fid]
+
             if self._work_stealing:
                 queues: list[deque[int]] = [
-                    deque(self._owned[w])
+                    deque(fid for fid in self._owned[w] if fid in active_set)
                     for w in range(self._n_workers)
                 ]
                 default_cost = (
@@ -1675,7 +2000,7 @@ class ZetaPricingPool:
                     non_empty = [v for v in range(self._n_workers) if queues[v]]
                     if not non_empty:
                         return None
-                    if operation == "sweep" and self._cost:
+                    if operation in ("sweep", "obstacle") and self._cost:
                         victim = max(non_empty, key=lambda v: (queue_loads[v], len(queues[v]), -v))
                         next_fid = queues[victim].popleft()
                     else:
@@ -1694,9 +2019,12 @@ class ZetaPricingPool:
 
                 def _make_item(worker_idx: int, fid_val: int) -> tuple[Any, ...]:
                     """Pack one work-stealing flight task including local queue eviction hints."""
-                    if operation == "sweep":
+                    if operation in ("sweep", "obstacle"):
+                        cur_cols = tuple(columns.get(fid_val, ()))
+                        if operation == "obstacle" or (obstacle_specs and fid_val in obstacle_specs):
+                            known_snapshots[fid_val] = cur_cols
                         col_payload, extend = self._ws_column_payload(
-                            worker_idx, fid_val, columns.get(fid_val, ()),
+                            worker_idx, fid_val, cur_cols,
                         )
                     else:
                         col_payload, extend = (
@@ -1712,7 +2040,7 @@ class ZetaPricingPool:
                         if self._params.zeta_worker_cache_bytes is not None
                         else ()
                     )
-                    return (fid_val, flight_duals[fid_val], col_payload, extend, defn, keep_fids)
+                    return (fid_val, _task_arg(fid_val), col_payload, extend, defn, keep_fids)
 
                 for channel in self._channels or ():
                     if deadline is not None and time.perf_counter() >= deadline:
@@ -1742,13 +2070,26 @@ class ZetaPricingPool:
                     if deadline is not None and time.perf_counter() >= deadline:
                         raise _PoolFailure("deadline", "deadline expired dispatching pricing tasks")
                     worker = channel.index
-                    owned = self._owned[worker]
+                    owned = tuple(fid for fid in self._owned[worker] if fid in active_set)
                     if operation == "sweep":
-                        tasks = tuple(
-                            (fid, flight_duals[fid],
-                             *self._column_payload(worker, fid, columns.get(fid, ())))
-                            for fid in owned
-                        )
+                        task_list = []
+                        for fid in owned:
+                            cur_cols = tuple(columns.get(fid, ()))
+                            if obstacle_specs and fid in obstacle_specs:
+                                known_snapshots[fid] = cur_cols
+                            task_list.append(
+                                (fid, _task_arg(fid), *self._column_payload(worker, fid, cur_cols))
+                            )
+                        tasks = tuple(task_list)
+                    elif operation == "obstacle" and obstacle_specs is not None:
+                        task_list = []
+                        for fid in owned:
+                            cur_cols = tuple(columns.get(fid, ()))
+                            known_snapshots[fid] = cur_cols
+                            task_list.append(
+                                (fid, obstacle_specs[fid], *self._column_payload(worker, fid, cur_cols))
+                            )
+                        tasks = tuple(task_list)
                     else:
                         tasks = tuple(
                             (
@@ -1812,6 +2153,15 @@ class ZetaPricingPool:
                     if tag != "result" or len(message) != 9:
                         raise _PoolFailure("protocol_error", "invalid pricing result message")
                     _, _, _, fid, raw_result, task_s, build_s, rss, released = message
+                    response = None
+                    if operation == "sweep" and isinstance(raw_result, tuple):
+                        raw_result, response = raw_result
+                        if isinstance(response, _WireObstacleResult):
+                            response = response.unpack(known_snapshots.get(fid, ()))
+                        if (not isinstance(response, ZetaObstacleResult)
+                                or not obstacle_specs or fid not in obstacle_specs
+                                or any(col.flight_id != fid for col in response.columns)):
+                            raise _PoolFailure("protocol_error", "misrouted obstacle response")
                     if self._work_stealing:
                         if any(
                             victim not in self._loaded[worker]
@@ -1825,11 +2175,14 @@ class ZetaPricingPool:
                     # Released graphs get their definitions resent on their next sweep.
                     self._loaded[worker].difference_update(released)
                     self.graphs_released += len(released)
-                    hit_deadline_res = (
+                    hit_deadline_res = (response is not None and response.reason == "deadline") or (
                         getattr(raw_result.base_result, "reason", None) == "deadline"
                         if isinstance(raw_result, _WirePricingResult)
                         else getattr(raw_result, "reason", None) == "deadline"
                     )
+                    if (operation == "sweep" and obstacle_specs and obstacle_specs.get(fid)
+                            and response is None and not hit_deadline_res):
+                        raise _PoolFailure("protocol_error", "missing obstacle response")
                     if (
                         self._work_stealing
                         and worker not in worker_ended
@@ -1858,9 +2211,15 @@ class ZetaPricingPool:
                                 self._worker_canonical_columns.add(col)
                     elif operation == "sweep" and isinstance(raw_result, _WirePricingResult):
                         result = raw_result.unpack()
+                    elif operation == "obstacle" and isinstance(raw_result, _WireObstacleResult):
+                        result = raw_result.unpack(known_snapshots.get(fid, ()))
                     else:
                         result = raw_result
-                    expected_type = ZetaSeedResult if operation == "seed" else ZetaPricingResult
+                    expected_type = (
+                        ZetaSeedResult
+                        if operation == "seed"
+                        else (ZetaObstacleResult if operation == "obstacle" else ZetaPricingResult)
+                    )
                     if (fid not in pending or self._worker_of[fid] != worker
                             or not isinstance(result, expected_type)):
                         raise _PoolFailure("protocol_error", "duplicate or misrouted flight result")
@@ -1882,8 +2241,24 @@ class ZetaPricingPool:
                                 ready_fid = ordered_fids[ordered_idx]
                                 on_ordered_seed(ready_fid, results[ready_fid])  # type: ignore[arg-type]
                                 ordered_idx += 1
+                    elif operation == "obstacle":
+                        cold_s = float(build_s)
+                        if fid in cold_dispatched and cold_s > 0.0:
+                            self._move_cost[fid] = cold_s
+                        if result.columns:
+                            self._worker_canonical_columns.update(result.columns)
+                        for pcol in result.primary_columns:
+                            if pcol is not None and pcol.claims:
+                                self._worker_canonical_columns.add(pcol)
                     elif operation == "sweep":
                         measured_s = float(task_s)
+                        if response is not None:
+                            responses[fid] = response
+                            self._worker_canonical_columns.update(response.columns)
+                            for pcol in response.primary_columns:
+                                if pcol is not None and pcol.claims:
+                                    self._worker_canonical_columns.add(pcol)
+                            measured_s = max(0.0, measured_s - response.wall_s)
                         cold_s = float(build_s)
                         if fid in cold_dispatched and cold_s > 0.0:
                             self._move_cost[fid] = cold_s
@@ -1906,6 +2281,13 @@ class ZetaPricingPool:
                     }
                     if isinstance(result, ZetaSeedResult):
                         records[fid]["columns"] = len(result.columns)
+                    elif isinstance(result, ZetaObstacleResult):
+                        records[fid].update({
+                            "expanded": result.expanded,
+                            "generated": result.generated,
+                            "new_columns": len(result.columns),
+                            "views": len(result.primary_columns),
+                        })
                     else:
                         records[fid].update({
                             name: getattr(result, name) for name in (
@@ -1918,7 +2300,7 @@ class ZetaPricingPool:
                             )
                         })
                     self._rss[worker] = max(self._rss.get(worker, 0), int(rss))
-                    if result.reason == "deadline":
+                    if hit_deadline_res:
                         failure, detail = "deadline", "pricing search reached its deadline"
                 if dead and failure is None:
                     failure, detail = "worker_lost", f"workers exited: {sorted(dead)}"
@@ -1930,11 +2312,12 @@ class ZetaPricingPool:
                     raise _PoolFailure("deadline", "deadline expired waiting for pricing or cleanup")
             if self._work_stealing:
                 assert len(worker_ended) == self._n_workers
-                if operation == "seed":
-                    self._owned = tuple(
-                        tuple(fid for fid in self._flight_ids if self._worker_of[fid] == w)
-                        for w in range(self._n_workers)
-                    )
+                # A partial obstacle sweep can follow any operation without a rebalance.
+                # Include idle flights while refreshing the queues after steals.
+                by_worker: list[list[int]] = [[] for _ in range(self._n_workers)]
+                for fid in self._flight_ids:
+                    by_worker[self._worker_of[fid]].append(fid)
+                self._owned = tuple(tuple(fids) for fids in by_worker)
             if self._async_settle and unsettled:
                 self._pending_settle = (epoch, unsettled)
             self._busy = False
@@ -1953,17 +2336,26 @@ class ZetaPricingPool:
         if operation == "seed":
             return ZetaSeedSweepResult(
                 tuple((fid, results[fid]) for fid in ordered),  # type: ignore[misc]
-                len(results) == len(self._flight_ids), failure, setup_s,
+                len(results) == len(active_fids), failure, setup_s,
+                time.perf_counter() - started,
+                math.fsum(records[fid]["task_s"] for fid in ordered),
+                tuple(records[fid] for fid in ordered), dict(self._rss), detail,
+            )
+        if operation == "obstacle":
+            return ZetaObstacleSweepResult(
+                tuple((fid, results[fid]) for fid in ordered),  # type: ignore[misc]
+                len(results) == len(active_fids), failure, setup_s,
                 time.perf_counter() - started,
                 math.fsum(records[fid]["task_s"] for fid in ordered),
                 tuple(records[fid] for fid in ordered), dict(self._rss), detail,
             )
         return ZetaSweepResult(
             tuple((fid, results[fid]) for fid in ordered),  # type: ignore[misc]
-            len(results) == len(self._flight_ids), failure, setup_s,
+            len(results) == len(active_fids), failure, setup_s,
             time.perf_counter() - started,
             math.fsum(records[fid]["task_s"] for fid in ordered),
             tuple(records[fid] for fid in ordered), dict(self._rss), detail,
+            obstacle_results=tuple(sorted(responses.items())),
         )
 
     def close(self) -> None:

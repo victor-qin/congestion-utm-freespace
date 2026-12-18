@@ -447,3 +447,65 @@ def test_zeta_seed_modes_solve_and_audit_cleanly(tmp_path, monkeypatch, mode):
             )
             assert len(seen_leg_limits) == 1
             assert seen_leg_limits[0] is not None and 0.0 < seen_leg_limits[0] <= 0.45
+
+
+@pytest.mark.parametrize(
+    ("flag_pair", "expected"),
+    [
+        (["--zeta-parallel-init", "--zeta-obstacle-mode", "br"], {"zeta_parallel_init": True, "zeta_obstacle_mode": "br"}),
+        (["--no-zeta-parallel-init", "--zeta-obstacle-mode", "hs"], {"zeta_parallel_init": False, "zeta_obstacle_mode": "hs"}),
+    ],
+)
+def test_spatial_diversity_cli_flags(tmp_path, monkeypatch, flag_pair, expected):
+    """The initialization and obstacle flags apply only to Zeta pricing."""
+    inp = Path(cohort.__file__).with_name("worker_seed_full_input.json")
+    out_dp = tmp_path / "dp.json"
+    with pytest.raises(SystemExit, match="--zeta-parallel-init and --zeta-obstacle-mode"):
+        cohort.main(["--input", str(inp), "--out", str(out_dp), "--pricing", "dp", *flag_pair])
+
+    import freespace_sim.planner.zeta.native as zeta_native
+
+    monkeypatch.setattr(zeta_native, "prepare_compiled_loop", lambda: ("mod", "bin"))
+    out_z = tmp_path / "zeta.json"
+    cohort.main([
+        "--input", str(inp),
+        "--out", str(out_z),
+        "--pricing", "zeta",
+        "--count", "3",
+        "--workers", "1",
+        "--memory-limit-gib", "48",
+        "--stop-after", "prepare",
+        "--param", "solver=highs",
+        *flag_pair,
+    ])
+    report = json.loads(out_z.read_text())
+    for key, val in expected.items():
+        assert report["params"][key] == val
+
+    # Verify dp,zeta sequence forwards spatial diversity flags only to the zeta child command.
+    seq_args = argparse.Namespace(
+        out=tmp_path / "seq.json",
+        input=inp,
+        workers=4,
+        gurobi_threads=None,
+        options_file=None,
+        memory_limit_gib=48.0,
+        parent_reserve_gib=None,
+        count=3,
+        param=[],
+        zeta_option=[],
+        flight_records=False,
+        stop_after="prepare",
+        zeta_parallel_init=expected["zeta_parallel_init"],
+        zeta_obstacle_mode=expected["zeta_obstacle_mode"],
+    )
+    commands = []
+    monkeypatch.setattr(cohort.subprocess, "run", lambda command, **kw: commands.append(command))
+    cohort.run_sequence(seq_args, ["dp", "zeta"])
+    assert len(commands) == 2
+    assert "--zeta-obstacle-mode" not in commands[0]
+    assert "--zeta-parallel-init" not in commands[0]
+    assert "--no-zeta-parallel-init" not in commands[0]
+    assert commands[1][commands[1].index("--zeta-obstacle-mode") + 1] == expected["zeta_obstacle_mode"]
+    expected_init_flag = "--zeta-parallel-init" if expected["zeta_parallel_init"] else "--no-zeta-parallel-init"
+    assert expected_init_flag in commands[1]

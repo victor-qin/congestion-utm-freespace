@@ -1665,6 +1665,7 @@ def test_graph_claimable_scope_and_obstacle_sweep_parity(work_stealing: bool, co
         connection_radius_m=525.0,
         arrival_snap_s=1.0,
         turn_below_90=True,
+        seed_ladder_steps=2,
     )
     params = replace(params, turn_below_90=True)
     catalog = StaticTerminalCatalog(((hub_vec, hub),), cfg)
@@ -1789,6 +1790,16 @@ def test_graph_claimable_scope_and_obstacle_sweep_parity(work_stealing: bool, co
             assert obs_by_fid[fid].primary_columns == serial_obs[fid].primary_columns
             assert obs_by_fid[fid].columns == serial_obs[fid].columns
             pool_known[fid].extend(obs_by_fid[fid].columns)
+        detour_3 = obs_by_fid[3].primary_columns[0]
+        assert detour_3 is not None and detour_3.claims
+        claimless_obs = pool.run_obstacle_sweep(
+            {3: (ObstacleView(),)},
+            base_forbidden,
+            fixed_forbidden,
+            {3: [replace(detour_3, claims=frozenset())]},
+        )
+        assert claimless_obs.complete and claimless_obs.failure is None
+        assert claimless_obs.results[0][1].primary_columns == (detour_3,)
         # Subsequent dual-priced sweep remains clean and consistent with updated pool_known.
         follow_sweep = pool.run_sweep({}, {fid: 0.0 for fid in graphs}, pool_known, fixed_forbidden)
         assert follow_sweep.complete and follow_sweep.failure is None

@@ -335,7 +335,18 @@ def _pack_wire_obstacle_result(
     result: ZetaObstacleResult,
     known_columns: Sequence[Column],
 ) -> ZetaObstacleResult | _WireObstacleResult:
-    """Compress newly discovered shifted columns and known primary references for IPC."""
+    """Compress newly discovered shifted columns and known primary references for IPC.
+
+    Parameters
+    ------------
+    - result (ZetaObstacleResult): worker obstacle search result with new and primary columns.
+    - known_columns (Sequence[Column]): flight's frozen known columns shared by worker and parent.
+
+    Return
+    --------
+    - output (ZetaObstacleResult | _WireObstacleResult): compact wire wrapper referencing known or
+      manifest-shifted columns, or ``result`` unchanged when empty.
+    """
     if not result.columns and not result.primary_columns:
         return result
     known_lookup: dict[tuple[object, ...], int] = {}
@@ -385,7 +396,7 @@ def _pack_wire_obstacle_result(
         k_idx = known_lookup.get(pkey)
         if (
             k_idx is not None
-            and (not known_columns[k_idx].claims or known_columns[k_idx].claims == pcol.claims)
+            and known_columns[k_idx].claims == pcol.claims
             and known_columns[k_idx].delay_s == pcol.delay_s
         ):
             primary_refs.append(("known", k_idx))
@@ -2010,7 +2021,7 @@ class ZetaPricingPool:
                     """Pack one work-stealing flight task including local queue eviction hints."""
                     if operation in ("sweep", "obstacle"):
                         cur_cols = tuple(columns.get(fid_val, ()))
-                        if operation == "obstacle":
+                        if operation == "obstacle" or (obstacle_specs and fid_val in obstacle_specs):
                             known_snapshots[fid_val] = cur_cols
                         col_payload, extend = self._ws_column_payload(
                             worker_idx, fid_val, cur_cols,
@@ -2061,11 +2072,15 @@ class ZetaPricingPool:
                     worker = channel.index
                     owned = tuple(fid for fid in self._owned[worker] if fid in active_set)
                     if operation == "sweep":
-                        tasks = tuple(
-                            (fid, _task_arg(fid),
-                             *self._column_payload(worker, fid, columns.get(fid, ())))
-                            for fid in owned
-                        )
+                        task_list = []
+                        for fid in owned:
+                            cur_cols = tuple(columns.get(fid, ()))
+                            if obstacle_specs and fid in obstacle_specs:
+                                known_snapshots[fid] = cur_cols
+                            task_list.append(
+                                (fid, _task_arg(fid), *self._column_payload(worker, fid, cur_cols))
+                            )
+                        tasks = tuple(task_list)
                     elif operation == "obstacle" and obstacle_specs is not None:
                         task_list = []
                         for fid in owned:
@@ -2142,7 +2157,7 @@ class ZetaPricingPool:
                     if operation == "sweep" and isinstance(raw_result, tuple):
                         raw_result, response = raw_result
                         if isinstance(response, _WireObstacleResult):
-                            response = response.unpack(columns.get(fid, ()))
+                            response = response.unpack(known_snapshots.get(fid, ()))
                         if (not isinstance(response, ZetaObstacleResult)
                                 or not obstacle_specs or fid not in obstacle_specs
                                 or any(col.flight_id != fid for col in response.columns)):
@@ -2240,6 +2255,9 @@ class ZetaPricingPool:
                         if response is not None:
                             responses[fid] = response
                             self._worker_canonical_columns.update(response.columns)
+                            for pcol in response.primary_columns:
+                                if pcol is not None and pcol.claims:
+                                    self._worker_canonical_columns.add(pcol)
                             measured_s = max(0.0, measured_s - response.wall_s)
                         cold_s = float(build_s)
                         if fid in cold_dispatched and cold_s > 0.0:

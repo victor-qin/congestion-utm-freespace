@@ -259,15 +259,6 @@ class FlightRowTracker:
         row_cap = self._row_cap
         return frozenset(row for row in claims if row_load[row] == row_cap[row])
 
-    def forbidden_rows_excluding(self, flight_id: int) -> frozenset[RowKey]:
-        """Return saturated obstacle rows excluding ``flight_id``'s own active contribution."""
-        exempt = self.exempt_rows_for(flight_id)
-        return (
-            frozenset(self._saturated_rows)
-            if not exempt
-            else frozenset(self._saturated_rows - exempt)
-        )
-
     def conflicted_flights(self) -> frozenset[int]:
         """Return all flight IDs participating in at least one overloaded capacity row."""
         if not self._overloaded_rows:
@@ -279,19 +270,6 @@ class FlightRowTracker:
             if holders:
                 out.update(holders)
         return frozenset(out)
-
-    def flight_conflict_counts(self) -> dict[int, int]:
-        """Map each conflicted flight ID to its count of overloaded capacity rows."""
-        if not self._overloaded_rows:
-            return {}
-        counts: Counter[int] = Counter()
-        row_flights = self._row_flights
-        for row in self._overloaded_rows:
-            holders = row_flights.get(row)
-            if holders:
-                for fid in holders:
-                    counts[fid] += 1
-        return dict(counts)
 
     def conflict_pairs(self) -> dict[tuple[int, int], int]:
         """Map ``(min_fid, max_fid)`` flight pairs to their count of shared overloaded rows."""

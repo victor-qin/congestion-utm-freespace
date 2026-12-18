@@ -2129,16 +2129,15 @@ def test_flight_row_tracker_invariants() -> None:
     assert tracker.overloaded_rows() == frozenset({c1})
     assert tracker.saturated_rows() == frozenset({c1, c2, c3, t1, fixed_row})
     assert tracker.conflicted_flights() == frozenset({1, 2})
-    assert tracker.flight_conflict_counts() == {1: 1, 2: 1}
     assert tracker.conflict_pairs() == {(1, 2): 1}
 
-    # Verify forbidden_rows_excluding(f) matches a freshly built tracker excluding f.
+    # Verify saturated_rows() - exempt_rows_for(f) matches a freshly built tracker excluding f.
     for fid in (1, 2):
         fresh = FlightRowTracker(row_index, fixed_loads={fixed_row: 1})
         for other_fid, other_col in tracker.columns().items():
             if other_fid != fid:
                 fresh.set_flight(other_fid, other_col)
-        assert tracker.forbidden_rows_excluding(fid) == fresh.saturated_rows()
+        assert tracker.saturated_rows() - tracker.exempt_rows_for(fid) == fresh.saturated_rows()
 
     # Overloading cap=2 terminal row with flight 3 keeps t1 forbidden when excluding only 1 flight.
     tracker.set_flight(3, col3)
@@ -2243,6 +2242,8 @@ def test_zeta_parallel_init_includes_denials_without_a_flight_graph() -> None:
     (True, "deadline", False, "time_limit"),
     (False, "worker_lost", False, "obstacle_worker_lost"),
     (False, "deadline", False, "time_limit"),
+    (False, "worker_lost", True, "obstacle_worker_lost"),
+    (False, "deadline", True, "time_limit"),
     (False, None, False, "max_iterations"),
     (False, None, True, "max_iterations"),
 ])

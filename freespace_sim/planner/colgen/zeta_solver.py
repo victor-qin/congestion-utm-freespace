@@ -126,6 +126,129 @@ def _keep_incumbent(
     return incumbent
 
 
+def _run_day_raghavan_pricing_step(
+    master: RestrictedMaster,
+    incumbent: dict[int, Column],
+    flight_ids: Sequence[int],
+    params: ColGenParams,
+    pricing_deadline: float,
+) -> tuple[
+    dict[int, Column],
+    dict[RowKey, float],
+    dict[int, float],
+    float,
+    np.ndarray,
+    float,
+    dict[str, Any],
+]:
+    """Run one bounded RMP MIP, Day-Raghavan CCG (``reference="zero"``), and Separation-LP step.
+
+    Parameters
+    ------------
+    - master (RestrictedMaster): restricted master holding the current column pool.
+    - incumbent (dict[int, Column]): current best claim-feasible integer schedule.
+    - flight_ids (Sequence[int]): ordered flight IDs in the cohort.
+    - params (ColGenParams): solver tolerances and inner-loop Day-Raghavan budgets.
+    - pricing_deadline (float): absolute monotonic deadline for pricing work.
+
+    Return
+    --------
+    - output (tuple): ``(incumbent, row_duals, flight_duals, rmp_dual_objective,
+      obstacle_weights, w_hat, dr_meta)``.
+    """
+    from .day_raghavan import compute_day_raghavan_prices, solve_day_raghavan_separation_lp
+    from .drift_pricing import extract_rmp_matrix, resolve_selection_indices
+
+    rem_ip = pricing_deadline - time.monotonic()
+    if rem_ip <= 0.0:
+        raise BackendTimeout("pricing deadline reached before Day-Raghavan RMP MIP")
+
+    total_benefit = len(flight_ids) * params.M
+    revenue_scale = max(1.0, total_benefit)
+    cur_inc_cost = total_benefit - master.objective_of(incumbent)
+    master.backend.ip_gap = params.ip_gap * max(cur_inc_cost, 1.0) / revenue_scale
+
+    ip_started = time.monotonic()
+    try:
+        ip_cand = master.solve_ip(
+            incumbent,
+            deadline=pricing_deadline,
+            budget_s=min(params.zeta_dr_ip_time_limit_s, max(1e-3, rem_ip)),
+            eager=True,
+        )
+        incumbent = _keep_incumbent(master, incumbent, ip_cand)
+    except BackendTimeout:
+        pass
+    ip_s = time.monotonic() - ip_started
+
+    rmp = extract_rmp_matrix(master, materialize_bindable=True)
+    sel_cols = resolve_selection_indices(master, incumbent)
+    rem_dr = max(0.0, pricing_deadline - time.monotonic())
+    dr_budget = min(params.zeta_dr_time_limit_s, rem_dr)
+    dr_backend = "gurobi" if master.backend_name == "gurobi" else "scipy"
+
+    dr_started = time.monotonic()
+    dr_res = compute_day_raghavan_prices(
+        rmp,
+        sel_cols,
+        reference="zero",
+        on_better_schedule="upgrade",
+        max_iters=params.zeta_dr_max_iters if dr_budget > 0.02 else 0,
+        time_limit_s=dr_budget if dr_budget > 0.02 else 0.0,
+        sep_time_limit_s=max(0.05, dr_budget),
+        backend=dr_backend,
+    )
+    dr_ccg_s = time.monotonic() - dr_started
+
+    if dr_res.schedule_upgrades > 0:
+        upgraded_sel = {
+            master._columns[c].flight_id: master._columns[c] for c in dr_res.selected_col_indices
+        }
+        prev_ip_obj = master.last_ip_objective
+        incumbent = _keep_incumbent(master, incumbent, upgraded_sel)
+        new_w = master.objective_of(incumbent)
+        if prev_ip_obj is not None and new_w > prev_ip_obj + 1e-9:
+            master.last_ip_optimal = False
+            master.last_ip_objective = new_w
+
+    rem_sep = pricing_deadline - time.monotonic()
+    if rem_sep <= 0.0:
+        raise BackendTimeout("pricing deadline reached before Day-Raghavan separation LP")
+    sep_lp = solve_day_raghavan_separation_lp(
+        rmp,
+        dr_res,
+        time_limit_s=rem_sep,
+        backend=dr_backend,
+    )
+    w_hat = master.objective_of(incumbent)
+    dr_meta: dict[str, Any] = {
+        "dr_ip_welfare": w_hat,
+        "dr_ip_cost": total_benefit - w_hat,
+        "dr_ip_s": ip_s,
+        "dr_ccg_s": dr_ccg_s,
+        "dr_sep_lp_s": sep_lp.solve_s,
+        "dr_rounds": dr_res.rounds_run,
+        "dr_converged": dr_res.converged,
+        "dr_termination_reason": dr_res.termination_reason,
+        "dr_core_revenue": dr_res.total_core_revenue,
+        "dr_epsilon": dr_res.epsilon,
+        "dr_schedule_upgrades": dr_res.schedule_upgrades,
+        "dr_sep_lp_objective": sep_lp.dual_sep_objective,
+        "dr_sep_lp_status": sep_lp.status,
+        "dr_active_columns": sep_lp.active_cols,
+        "dr_bindable_rows": sep_lp.bindable_rows,
+    }
+    return (
+        incumbent,
+        sep_lp.row_duals,
+        sep_lp.flight_duals,
+        sep_lp.rmp_dual_objective,
+        sep_lp.obstacle_weights,
+        w_hat,
+        dr_meta,
+    )
+
+
 def _settled(result: ZetaPricingResult, epsilon: float) -> bool:
     """Accept a completed search or a proof left open only by its merge allowance.
 
@@ -429,13 +552,17 @@ def _solve_zeta(
         row_index.register_terminal(terminal)
     fixed_loads = Counter(row for claims in fixed_claims for row in frozenset(claims))
     master = RestrictedMaster(flight_ids, row_index, params, fixed_loads=fixed_loads)
-    use_min_norm = (
-        master.backend_name == "gurobi" and not params.min_price_duals
-        if params.min_norm_duals is None
-        else params.min_norm_duals
-    )
-    dual_rule = "min_norm" if use_min_norm else None
-    _check_dual_rule_backend(dual_rule, master.backend_name)
+    is_dr_pricing = params.zeta_pricing_mode == "day_raghavan"
+    if is_dr_pricing:
+        dual_rule: str | None = None
+    else:
+        use_min_norm = (
+            master.backend_name == "gurobi" and not params.min_price_duals
+            if params.min_norm_duals is None
+            else params.min_norm_duals
+        )
+        dual_rule = "min_norm" if use_min_norm else None
+        _check_dual_rule_backend(dual_rule, master.backend_name)
     forbidden = frozenset(row for row, load in fixed_loads.items() if load >= row_index.cap(row))
     use_ground_pad_rows = any(req.return_to_origin for req in ordered) or any(
         row[0] == "cell" and row[3] == -1 for row in fixed_loads
@@ -471,6 +598,10 @@ def _solve_zeta(
     history: list[dict[str, Any]] = []
     obstacle_ranges: list[tuple[int, int, int]] = []
     lp_s = pricing_s = insertion_s = 0.0
+    dr_ip_s = dr_ccg_s = dr_sep_lp_s = 0.0
+    dr_rounds_total = dr_upgrades_total = 0
+    round_w_hat = 0.0
+    round_dr_meta: dict[str, Any] = {}
     global_upper = len(flight_ids) * params.M
     lp_objective: float | None = None
     real_dual_lp: BackendLpResult | None = None
@@ -625,34 +756,80 @@ def _solve_zeta(
                 break
             if not lp_current:
                 lp_started = time.monotonic()
-                master.materialize_bindable_rows()
-                master.backend.time_limit_s = max(1e-6, pricing_deadline - time.monotonic())
-                try:
-                    lp_objective, duals, x = master.solve_lp()
-                except BackendTimeout:
-                    termination = "lp_time_limit"
+                if is_dr_pricing:
+                    try:
+                        (
+                            incumbent,
+                            duals,
+                            flight_duals,
+                            dual_objective,
+                            x,
+                            round_w_hat,
+                            round_dr_meta,
+                        ) = _run_day_raghavan_pricing_step(
+                            master, incumbent, flight_ids, params, pricing_deadline
+                        )
+                    except BackendTimeout:
+                        termination = "dr_time_limit"
+                        lp_s += time.monotonic() - lp_started
+                        break
+                    lp_current = True
+                    dual_selection = "day_raghavan"
+                    dual_selection_status = round_dr_meta["dr_termination_reason"]
+                    dual_selection_s = 0.0
+                    dr_ip_s += round_dr_meta["dr_ip_s"]
+                    dr_ccg_s += round_dr_meta["dr_ccg_s"]
+                    dr_sep_lp_s += round_dr_meta["dr_sep_lp_s"]
+                    dr_rounds_total += round_dr_meta["dr_rounds"]
+                    dr_upgrades_total += round_dr_meta["dr_schedule_upgrades"]
+                    step_dr_meta = round_dr_meta
                     lp_s += time.monotonic() - lp_started
-                    break
-                lp_current = True
-                if dual_rule:
-                    # Zeta materializes all bindable rows before solving. This ordinary LP is
-                    # already the final-pool LP if no further column is inserted.
-                    real_dual_lp = BackendLpResult(lp_objective, master.flight_duals, duals, x)
-                chosen_duals = _select_pricing_duals(
-                    master, dual_rule, lp_objective, duals, pricing_deadline,
-                )
-                duals, flight_duals = chosen_duals.row_duals, chosen_duals.flight_duals
-                dual_objective = chosen_duals.dual_objective
-                dual_selection, dual_selection_status = chosen_duals.selection, chosen_duals.status
-                dual_selection_s = chosen_duals.elapsed_s
-                dual_selection_fallbacks += int(chosen_duals.fell_back)
-                lp_s += time.monotonic() - lp_started
-                if params.zeta_rounding_mode == "legacy":
-                    last_legacy_selection = master.round_heuristic(x, rng)
-                    incumbent = _keep_incumbent(master, incumbent, last_legacy_selection)
+                else:
+                    master.materialize_bindable_rows()
+                    master.backend.time_limit_s = max(1e-6, pricing_deadline - time.monotonic())
+                    try:
+                        lp_objective, duals, x = master.solve_lp()
+                    except BackendTimeout:
+                        termination = "lp_time_limit"
+                        lp_s += time.monotonic() - lp_started
+                        break
+                    lp_current = True
+                    if dual_rule:
+                        # Zeta materializes all bindable rows before solving. This ordinary LP is
+                        # already the final-pool LP if no further column is inserted.
+                        real_dual_lp = BackendLpResult(lp_objective, master.flight_duals, duals, x)
+                    chosen_duals = _select_pricing_duals(
+                        master, dual_rule, lp_objective, duals, pricing_deadline,
+                    )
+                    duals, flight_duals = chosen_duals.row_duals, chosen_duals.flight_duals
+                    dual_objective = chosen_duals.dual_objective
+                    dual_selection, dual_selection_status = (
+                        chosen_duals.selection,
+                        chosen_duals.status,
+                    )
+                    dual_selection_s = chosen_duals.elapsed_s
+                    dual_selection_fallbacks += int(chosen_duals.fell_back)
+                    step_dr_meta = {}
+                    lp_s += time.monotonic() - lp_started
+                    if params.zeta_rounding_mode == "legacy":
+                        last_legacy_selection = master.round_heuristic(x, rng)
+                        incumbent = _keep_incumbent(master, incumbent, last_legacy_selection)
             else:
                 dual_selection_s = 0.0
-            assert lp_objective is not None
+                step_dr_meta = (
+                    {
+                        **round_dr_meta,
+                        "dr_ip_s": 0.0,
+                        "dr_ccg_s": 0.0,
+                        "dr_sep_lp_s": 0.0,
+                        "dr_rounds": 0,
+                        "dr_schedule_upgrades": 0,
+                    }
+                    if is_dr_pricing
+                    else {}
+                )
+            anchor_objective = round_w_hat if is_dr_pricing else lp_objective
+            assert anchor_objective is not None
             round_gain_stop = _round_gain_stop(params, iteration)
             if (
                 prev_no_proposal_gain_stop is not None
@@ -786,7 +963,7 @@ def _solve_zeta(
             if (all_priced and math.isfinite(dual_objective)
                     and all(not math.isnan(value) and value != math.inf for value in bounds)):
                 raw_upper_bound = dual_objective + math.fsum(max(0.0, value) for value in bounds)
-                global_upper = min(global_upper, max(lp_objective, raw_upper_bound))
+                global_upper = min(global_upper, max(anchor_objective, raw_upper_bound))
                 pricing_bound_certified = True
             insert_started = time.monotonic()
             if proposals:
@@ -802,13 +979,14 @@ def _solve_zeta(
             # Use the same scales and selected metric as DP, preserving incomplete-search bounds.
             lp_gap_cost = lp_gap_revenue = math.inf
             if pricing_bound_certified:
-                lp_cost = len(flight_ids) * params.M - lp_objective
+                anchor_cost = len(flight_ids) * params.M - anchor_objective
                 lower_cost = len(flight_ids) * params.M - global_upper
-                lp_gap_cost = _relative_cost_gap(lp_cost, lower_cost)
-                lp_gap_revenue = _relative_revenue_gap(global_upper, lp_objective)
+                lp_gap_cost = _relative_cost_gap(anchor_cost, lower_cost)
+                lp_gap_revenue = _relative_revenue_gap(global_upper, anchor_objective)
             lp_gap = lp_gap_revenue if params.gap_metric == "revenue" else lp_gap_cost
             history_entry = {
                 "iteration": iteration,
+                "pricing_mode": params.zeta_pricing_mode,
                 "lp_objective": lp_objective,
                 "dual_selection": dual_selection,
                 "dual_selection_status": dual_selection_status,
@@ -816,7 +994,9 @@ def _solve_zeta(
                 "dual_objective": dual_objective,
                 "raw_upper_bound": raw_upper_bound,
                 "upper_bound": global_upper,
-                "lp_cost": len(flight_ids) * params.M - lp_objective,
+                "lp_cost": (
+                    None if lp_objective is None else len(flight_ids) * params.M - lp_objective
+                ),
                 "global_cost_lower_bound": len(flight_ids) * params.M - global_upper,
                 "pricing_s": sweep_s,
                 "new_columns": len(proposals),
@@ -863,6 +1043,7 @@ def _solve_zeta(
                 "cg_obstacle_columns": 0,
                 "cg_obstacle_expanded": 0,
                 "cg_obstacle_failure": None,
+                **step_dr_meta,
             }
             history.append(history_entry)
             if sweep_failure is not None:
@@ -935,7 +1116,7 @@ def _solve_zeta(
         # LP consistently whether this pool needed a fresh LP or kept its last one.
         master.last_row_duals = dict(real_dual_lp.row_duals)
         master.last_flight_duals = dict(real_dual_lp.flight_duals)
-    if not lp_current and time.monotonic() < pricing_deadline:
+    if not is_dr_pricing and not lp_current and time.monotonic() < pricing_deadline:
         lp_started = time.monotonic()
         master.materialize_bindable_rows()
         master.backend.time_limit_s = max(1e-6, pricing_deadline - time.monotonic())
@@ -1001,11 +1182,16 @@ def _solve_zeta(
     total_benefit = len(flight_ids) * params.M
     revenue_scale = max(1.0, total_benefit)
     master.backend.ip_gap = params.ip_gap * max(pre_ip_incumbent_cost, 1.0) / revenue_scale
-    if time.monotonic() < deadline:
+    if is_dr_pricing and lp_current and bool(master.last_ip_optimal):
+        master.set_heuristic(incumbent)
+        final_ip_s = 0.0
+    elif time.monotonic() < deadline:
         incumbent = master.solve_ip(
             incumbent, deadline=deadline, budget_s=params.ip_time_limit_s, eager=True
         )
-    final_ip_s = time.monotonic() - final_started
+        final_ip_s = time.monotonic() - final_started
+    else:
+        final_ip_s = time.monotonic() - final_started
     audit_started = time.monotonic()
     if not master.is_claim_feasible(incumbent):
         raise RuntimeError("selected Zeta schedule overloads a reservation row")
@@ -1106,6 +1292,15 @@ def _solve_zeta(
         "zeta_br_conflicts_only": params.zeta_br_conflicts_only,
         "zeta_br_overlap": params.zeta_br_overlap,
         "zeta_compact_obstacles": params.zeta_compact_obstacles,
+        "zeta_pricing_mode": params.zeta_pricing_mode,
+        "zeta_dr_ip_time_limit_s": params.zeta_dr_ip_time_limit_s,
+        "zeta_dr_time_limit_s": params.zeta_dr_time_limit_s,
+        "zeta_dr_max_iters": params.zeta_dr_max_iters,
+        "dr_ip_wall_s": dr_ip_s,
+        "dr_ccg_wall_s": dr_ccg_s,
+        "dr_sep_lp_wall_s": dr_sep_lp_s,
+        "dr_rounds_total": dr_rounds_total,
+        "dr_schedule_upgrades_total": dr_upgrades_total,
         "cg_obstacle_wall_s": cg_obstacle_wall_s,
         "cg_obstacle_columns": cg_obstacle_columns_total,
         "cg_obstacle_expanded": cg_obstacle_expanded_total,

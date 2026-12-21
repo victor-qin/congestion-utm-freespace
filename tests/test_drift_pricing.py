@@ -13,6 +13,7 @@ from freespace_sim.planner import hexgrid as hg
 from freespace_sim.planner.colgen.day_raghavan import (
     compute_day_raghavan_prices,
     compute_day_raghavan_prices_from_master,
+    solve_day_raghavan_separation_lp,
 )
 from freespace_sim.planner.colgen.drift_pricing import (
     RmpMatrix,
@@ -761,3 +762,280 @@ def test_day_raghavan_suboptimal_baseline_least_core_guard(
     prices_b = {fid: rec.core_price for fid, rec in dr_b.records.items()}
     excess_b, _ = _brute_force_max_coalition_excess(rmp_deny, subopt_deny, prices_b)
     assert math.isclose(excess_b, dr_b.epsilon, abs_tol=1e-5)
+
+
+def test_colgen_params_zeta_dr_validation_and_pickle_backcompat() -> None:
+    """Validate new ColGenParams Day-Raghavan controls and pre-Phase-2 __setstate__ defaults."""
+    import dataclasses
+
+    default_p = ColGenParams()
+    assert default_p.zeta_pricing_mode == "lp"
+    assert default_p.zeta_dr_ip_time_limit_s == 5.0
+    assert default_p.zeta_dr_time_limit_s == 10.0
+    assert default_p.zeta_dr_max_iters == 25
+
+    norm_p = ColGenParams(zeta_pricing_mode="DAY_RAGHAVAN", zeta_dr_ip_time_limit_s=2, zeta_dr_max_iters=10)
+    assert norm_p.zeta_pricing_mode == "day_raghavan"
+    assert isinstance(norm_p.zeta_dr_ip_time_limit_s, float) and norm_p.zeta_dr_ip_time_limit_s == 2.0
+    assert norm_p.zeta_dr_max_iters == 10
+
+    with pytest.raises(TypeError, match="zeta_pricing_mode"):
+        ColGenParams(zeta_pricing_mode=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="zeta_pricing_mode"):
+        ColGenParams(zeta_pricing_mode="unknown")
+    for name in ("zeta_dr_ip_time_limit_s", "zeta_dr_time_limit_s"):
+        with pytest.raises(TypeError, match=name):
+            ColGenParams(**{name: True})
+        with pytest.raises(ValueError, match=name):
+            ColGenParams(**{name: 0.0})
+        with pytest.raises(ValueError, match=name):
+            ColGenParams(**{name: math.inf})
+    with pytest.raises(TypeError, match="zeta_dr_max_iters"):
+        ColGenParams(zeta_dr_max_iters=True)
+    with pytest.raises(ValueError, match="zeta_dr_max_iters"):
+        ColGenParams(zeta_dr_max_iters=-1)
+
+    # Positional slot unpickling from a snapshot lacking the 4 appended fields.
+    all_fields = dataclasses.fields(ColGenParams)
+    old_state = [getattr(default_p, f.name) for f in all_fields[:-4]]
+    restored = object.__new__(ColGenParams)
+    restored.__setstate__(old_state)
+    assert restored.zeta_pricing_mode == "lp"
+    assert restored.zeta_dr_ip_time_limit_s == 5.0
+    assert restored.zeta_dr_time_limit_s == 10.0
+    assert restored.zeta_dr_max_iters == 25
+
+
+@pytest.mark.parametrize("backend", ["gurobi", "scipy"])
+def test_day_raghavan_on_better_schedule_upgrade(backend: str) -> None:
+    """Verify on_better_schedule='upgrade' promotes strictly better full-pool schedules,
+    including local reference='zero' improvements where untouched flights are pruned.
+    """
+    _require_backend(backend)
+    m_val = 10_000.0
+    rmp_pkg = _make_rmp(
+        (1, 2, 3, 4),
+        [
+            (1, m_val, (0,)),
+            (1, m_val - 50.0, ()),
+            (2, m_val, (1,)),
+            (2, m_val - 50.0, ()),
+            (3, m_val, (0, 1)),
+            (3, m_val - 30.0, ()),
+            (4, m_val, (2,)),
+        ],
+        [1.0, 1.0, 1.0],
+        benefit=m_val,
+    )
+    subopt_all = [1, 3, 4, 6]  # w_hat = 39900 vs w* = 39970
+    dr_pkg = compute_day_raghavan_prices(
+        rmp_pkg,
+        subopt_all,
+        reference="zero",
+        on_better_schedule="upgrade",
+        backend=backend,
+    )
+    assert dr_pkg.converged
+    assert dr_pkg.schedule_upgrades >= 1
+    assert set(dr_pkg.selected_col_indices) == {0, 2, 5, 6}
+    assert math.isclose(dr_pkg.baseline_welfare, 39_970.0, abs_tol=1e-5)
+    assert math.isclose(dr_pkg.epsilon, 0.0, abs_tol=1e-6)
+    assert math.isclose(dr_pkg.records[1].core_price, 15.0, abs_tol=1e-4)
+    assert math.isclose(dr_pkg.records[2].core_price, 15.0, abs_tol=1e-4)
+    assert math.isclose(dr_pkg.records[3].core_price, 0.0, abs_tol=1e-4)
+    assert math.isclose(dr_pkg.records[4].core_price, 0.0, abs_tol=1e-4)
+    pkg_prices = {fid: rec.core_price for fid, rec in dr_pkg.records.items()}
+    pkg_excess, _ = _brute_force_max_coalition_excess(
+        rmp_pkg, list(dr_pkg.selected_col_indices), pkg_prices
+    )
+    assert pkg_excess <= 1e-6
+
+    # Local improvement where untouched Flight 3 has v_tilde == 0 at p=0 and is pruned.
+    rmp_local = _make_rmp(
+        (1, 2, 3),
+        [
+            (1, 100.0, (0,)),  # 0
+            (1, 95.0, (1,)),   # 1 (suboptimal baseline)
+            (2, 90.0, (1,)),   # 2
+            (2, 60.0, (2,)),   # 3 (suboptimal baseline)
+            (3, 100.0, (3,)),  # 4 (untouched, pruned at p=0)
+        ],
+        [1.0, 1.0, 1.0, 1.0],
+        benefit=100.0,
+    )
+    dr_local = compute_day_raghavan_prices(
+        rmp_local,
+        [1, 3, 4],
+        reference="zero",
+        on_better_schedule="upgrade",
+        backend=backend,
+    )
+    assert dr_local.converged
+    assert dr_local.schedule_upgrades >= 1
+    assert set(dr_local.selected_col_indices) == {0, 2, 4}
+    assert math.isclose(dr_local.baseline_welfare, 290.0, abs_tol=1e-6)
+    assert math.isclose(dr_local.epsilon, 0.0, abs_tol=1e-6)
+
+
+@pytest.mark.parametrize("backend", ["gurobi", "scipy"])
+def test_day_raghavan_separation_lp_duals_and_global_bound(backend: str) -> None:
+    """Verify Separation-LP dual non-negativity, exact reduced-cost identity, Lagrangian
+    bound validity (even under partial CCG), and contested obstacle weights.
+    """
+    from freespace_sim.planner.route_domain import RowKey
+
+    _require_backend(backend)
+    rmp_base = _make_rmp(
+        (1, 2, 3, 4, 5, 6, 7, 8),
+        [
+            (1, 100.0, (0,)),
+            (1, 100.0, (1,)),
+            (1, 80.0, ()),
+            (2, 100.0, (2, 3)),
+            (2, 100.0, (0, 3)),
+            (2, 90.0, ()),
+            (3, 100.0, (2, 4)),
+            (3, 90.0, ()),
+            (4, 100.0, (3, 4)),
+            (4, 90.0, ()),
+            (5, 100.0, (5, 6)),
+            (5, 100.0, (1, 6)),
+            (5, 90.0, ()),
+            (6, 100.0, (5, 7)),
+            (6, 90.0, ()),
+            (7, 100.0, (6, 7)),
+            (7, 90.0, ()),
+            (8, 100.0, (8,)),  # isolated uncontested flight
+        ],
+        [1.0] * 9,
+    )
+    row_keys = tuple(RowKey.cell(i, 0, 0, 0) for i in range(9))
+    rmp_tri = RmpMatrix(
+        a_cap=rmp_base.a_cap,
+        cap_rhs=rmp_base.cap_rhs,
+        cap_row_keys=row_keys,
+        flight_ids=rmp_base.flight_ids,
+        col_flight_idx=rmp_base.col_flight_idx,
+        objectives=rmp_base.objectives,
+        benefit=rmp_base.benefit,
+    )
+    sel_tri = _optimal_ip_cols(rmp_tri)
+    opt_welfare = float(np.sum(rmp_tri.objectives[sel_tri]))
+
+    for max_iters in (1, 100):
+        dr_res = compute_day_raghavan_prices(
+            rmp_tri,
+            sel_tri,
+            reference="zero",
+            max_iters=max_iters,
+            backend=backend,
+        )
+        sep = solve_day_raghavan_separation_lp(rmp_tri, dr_res, backend=backend)
+        assert all(isinstance(k, RowKey) for k in sep.row_duals)
+        assert all(v >= 0.0 for v in sep.row_duals.values())
+        assert all(v >= 0.0 for v in sep.residual_flight_duals.values())
+        assert math.isclose(
+            sep.rmp_dual_objective,
+            dr_res.baseline_welfare - dr_res.total_core_revenue + sep.dual_sep_objective,
+            abs_tol=1e-7,
+        )
+        assert sep.rmp_dual_objective >= opt_welfare - 1e-7
+        col_charge = np.asarray(rmp_tri.a_cap.T @ sep.cap_duals, dtype=np.float64).ravel()
+        for j in range(int(rmp_tri.objectives.size)):
+            fid = rmp_tri.flight_ids[int(rmp_tri.col_flight_idx[j])]
+            rc = float(rmp_tri.objectives[j] - col_charge[j] - sep.flight_duals[fid])
+            assert rc <= 1e-9
+        assert sep.obstacle_weights.shape == (int(rmp_tri.objectives.size),)
+        assert np.all(np.isfinite(sep.obstacle_weights)) and np.all(sep.obstacle_weights >= -1e-12)
+        flight_sums = np.bincount(
+            rmp_tri.col_flight_idx, weights=sep.obstacle_weights, minlength=len(rmp_tri.flight_ids)
+        )
+        assert np.all(flight_sums <= 1.0 + 1e-9)
+        assert math.isclose(float(sep.obstacle_weights[-1]), 1.0, abs_tol=1e-9)
+
+    # Package-complement at p=0 shifts F3's weight 0.55 onto the blocking route (col 4).
+    m_val = 10_000.0
+    rmp_pkg = _make_rmp(
+        (1, 2, 3, 4),
+        [
+            (1, m_val, (0,)),
+            (1, m_val - 50.0, ()),
+            (2, m_val, (1,)),
+            (2, m_val - 50.0, ()),
+            (3, m_val, (0, 1)),
+            (3, m_val - 30.0, ()),
+            (4, m_val, (2,)),
+        ],
+        [1.0, 1.0, 1.0],
+        benefit=m_val,
+    )
+    dr_zero0 = compute_day_raghavan_prices(
+        rmp_pkg, [0, 2, 5, 6], reference="zero", max_iters=0, backend=backend
+    )
+    sep_pkg = solve_day_raghavan_separation_lp(rmp_pkg, dr_zero0, backend=backend)
+    assert math.isclose(float(sep_pkg.obstacle_weights[4]), 0.55, abs_tol=1e-6)
+    assert math.isclose(float(sep_pkg.obstacle_weights[5]), 0.45, abs_tol=1e-6)
+    assert math.isclose(float(sep_pkg.obstacle_weights[6]), 1.0, abs_tol=1e-6)
+
+
+@pytest.mark.parametrize("lp_solver", ["gurobi", "highs"])
+@pytest.mark.parametrize("obstacle_mode", ["off", "br"])
+def test_solve_zeta_day_raghavan_pricing_modes_and_backends(
+    lp_solver: str,
+    obstacle_mode: str,
+) -> None:
+    """End-to-end solve_zeta with zeta_pricing_mode='day_raghavan' across solvers and
+    obstacle modes ('off' and 'br' with persistent worker pool), checking feasibility and bounds.
+    """
+    if lp_solver == "gurobi" and _import_gurobi() is None:
+        pytest.skip("Gurobi backend unavailable")
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(20_000.0, 20_000.0),
+        max_ground_delay_s=8.0,
+        cost_air_lateral_per_s=3.0,
+    )
+
+    def pt(cell: tuple[int, int]):
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x, y, cfg.ground_level_m)
+
+    requests = [
+        FlightRequest(idx + 1, pt(o), pt(d), 0.0, 0.0)
+        for idx, (o, d) in enumerate((
+            ((-3, 0), (3, 0)),
+            ((0, -3), (0, 3)),
+            ((3, 0), (-3, 0)),
+        ))
+    ]
+    params = ColGenParams(
+        solver=lp_solver,
+        max_air_overrun_hops=3,
+        time_limit_s=45.0,
+        n_pricing_workers=2 if obstacle_mode == "br" else 0,
+        ip_gap=1e-6,
+        lp_gap=0.0,
+        zeta_pricing_mode="day_raghavan",
+        zeta_obstacle_mode=obstacle_mode,
+        zeta_dr_ip_time_limit_s=5.0,
+        zeta_dr_time_limit_s=5.0,
+        zeta_dr_max_iters=15,
+    )
+    res = solve_zeta(requests, cfg, (), params, options=ZetaOptions(backend="compiled"))
+    assert res.master.is_claim_feasible(res.columns)
+    assert res.stats["violated_rows"] == 0
+    assert res.stats["collision_pair"] is None
+    assert res.stats["lp_objective"] is None
+    assert res.stats["zeta_pricing_mode"] == "day_raghavan"
+    assert res.stats["zeta_obstacle_mode"] == obstacle_mode
+    assert res.stats["pricing_bound_certified"] is True
+    assert res.stats["global_cost_lower_bound"] <= res.stats["objective_cost"] + 1e-5
+    assert res.stats["history"]
+    for entry in res.stats["history"]:
+        assert entry["pricing_mode"] == "day_raghavan"
+        assert entry["lp_objective"] is None
+        assert "dr_ip_cost" in entry
+        assert "dr_core_revenue" in entry
+        assert "dr_sep_lp_objective" in entry

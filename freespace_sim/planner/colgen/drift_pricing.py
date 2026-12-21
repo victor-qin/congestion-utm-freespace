@@ -32,9 +32,11 @@ if TYPE_CHECKING:
         CoreConstraintCut,
         DayRaghavanResult,
         DayRaghavanRoundRecord,
+        DayRaghavanSeparationLpResult,
         FlightCorePriceRecord,
         compute_day_raghavan_prices,
         compute_day_raghavan_prices_from_master,
+        solve_day_raghavan_separation_lp,
     )
 
 _TOL = 1e-7
@@ -2041,6 +2043,7 @@ __all__ = [
     "CutTightenedLpResult",
     "DayRaghavanResult",
     "DayRaghavanRoundRecord",
+    "DayRaghavanSeparationLpResult",
     "DriftPricingResult",
     "DualSolution",
     "FlightCorePriceRecord",
@@ -2057,6 +2060,7 @@ __all__ = [
     "extract_rmp_matrix",
     "resolve_selection_indices",
     "rmp_matrix_from_full_csr",
+    "solve_day_raghavan_separation_lp",
     "solve_rmp_lp_duals",
     "solve_surplus_maximizing_ip",
     "summarize_lp_fractionality",
@@ -2067,9 +2071,11 @@ _DAY_RAGHAVAN_EXPORTS = frozenset({
     "CoreConstraintCut",
     "DayRaghavanResult",
     "DayRaghavanRoundRecord",
+    "DayRaghavanSeparationLpResult",
     "FlightCorePriceRecord",
     "compute_day_raghavan_prices",
     "compute_day_raghavan_prices_from_master",
+    "solve_day_raghavan_separation_lp",
 })
 
 

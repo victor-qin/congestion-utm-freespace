@@ -36,11 +36,12 @@ from .drift_pricing import (
     extract_rmp_matrix,
     resolve_selection_indices,
 )
-from .master import RestrictedMaster, gurobi_threads
+from .master import BackendTimeout, RestrictedMaster, gurobi_threads
 from .translate import Column
 
 _VALID_REFERENCES = frozenset({"vcg", "zero"})
 _VALID_BACKENDS = frozenset({"auto", "gurobi", "scipy", "highs"})
+_VALID_ON_BETTER_SCHEDULE = frozenset({"keep", "upgrade"})
 _FEAS_TOL = 1e-6
 
 
@@ -161,6 +162,9 @@ class DayRaghavanResult:
       or ``reference="zero"``).
     - ccg_solve_s (float): wall seconds spent in the CCG separation + master loop.
     - total_solve_s (float): total wall seconds for :func:`compute_day_raghavan_prices`.
+    - selected_col_indices (tuple[int, ...]): final baseline column indices in ``rmp``
+      (reflecting any dynamic schedule upgrades).
+    - schedule_upgrades (int): number of times ``x_hat`` was upgraded during CCG.
     """
 
     records: dict[int, FlightCorePriceRecord]
@@ -185,6 +189,51 @@ class DayRaghavanResult:
     vcg_solve_s: float
     ccg_solve_s: float
     total_solve_s: float
+    selected_col_indices: tuple[int, ...] = ()
+    schedule_upgrades: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class DayRaghavanSeparationLpResult:
+    """Continuous Day-Raghavan Separation-LP duals, primal weights, and Lagrangian bound.
+
+    Attributes
+    ------------
+    - status (str): ``"optimal"``, ``"trivial_zero_active"``, ``"suboptimal_projected"``, or
+      ``"fallback_simplex"``.
+    - backend (str): ``"gurobi"`` or ``"scipy"``.
+    - active_cols (int): count of pool columns with ``v_tilde > active_col_tol``.
+    - bindable_rows (int): count of bindable capacity rows over active columns.
+    - primal_sep_objective (float): primal objective value of the active-column Separation LP.
+    - dual_sep_objective (float): dual-feasible objective
+      ``sum_f tilde_phi_f + sum_s B_s tilde_y_s`` after exact projection.
+    - rmp_dual_objective (float): Lagrangian RMP upper bound
+      ``sum_f (u_f^DR + tilde_phi_f) + sum_s B_s tilde_y_s``.
+    - row_duals (dict[Any, float]): positive capacity duals keyed by ``RowKey`` (when
+      ``rmp.cap_row_keys`` is populated) or dense row index.
+    - cap_duals (np.ndarray): full-length vector ``tilde_y_s >= 0`` aligned with ``rmp.a_cap``.
+    - residual_flight_duals (dict[int, float]): residual flight duals ``tilde_phi_f >= 0``.
+    - flight_duals (dict[int, float]): full pricing flight duals ``u_f^DR + tilde_phi_f >= 0``.
+    - primal_x (np.ndarray): Separation-LP primal weights embedded in ``0..n_cols-1``.
+    - obstacle_weights (np.ndarray): blended ``0.45 * x_hat + 0.55 * x_sep_completed`` weights
+      aligned with ``master._columns`` for obstacle-avoiding searches.
+    - solve_s (float): wall seconds spent building and solving the Separation LP.
+    """
+
+    status: str
+    backend: str
+    active_cols: int
+    bindable_rows: int
+    primal_sep_objective: float
+    dual_sep_objective: float
+    rmp_dual_objective: float
+    row_duals: dict[Any, float]
+    cap_duals: np.ndarray
+    residual_flight_duals: dict[int, float]
+    flight_duals: dict[int, float]
+    primal_x: np.ndarray
+    obstacle_weights: np.ndarray
+    solve_s: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -1149,6 +1198,98 @@ def _solve_master_scipy(
     return p_best, float(np.sum(p_best)), eps_star
 
 
+def _complete_schedule_from_coalition(
+    rmp: RmpMatrix,
+    a_cap_csc: Any,
+    chosen_cols: np.ndarray,
+    sel_idx: np.ndarray,
+    greedy_order: np.ndarray,
+) -> tuple[np.ndarray, float]:
+    """Complete a feasible coalition into a full-pool schedule retaining baseline routes first.
+
+    At ``reference="zero"`` Round 1, untouched baseline routes have ``v_tilde == 0`` and are
+    pruned from ``active_cols``. Retaining non-conflicting baseline columns and then greedily
+    filling remaining flights recovers strictly higher full-pool schedules even when
+    ``coalition_welfare < w_hat``.
+
+    Parameters
+    ------------
+    - rmp (RmpMatrix): extracted RMP matrix.
+    - a_cap_csc (Any): precomputed CSC view of ``rmp.a_cap``.
+    - chosen_cols (np.ndarray): capacity-feasible coalition column indices from separation.
+    - sel_idx (np.ndarray): current baseline schedule column indices.
+    - greedy_order (np.ndarray): pool column indices ordered by descending objective.
+
+    Return
+    --------
+    - output (tuple[np.ndarray, float]): sorted feasible column indices and summed welfare.
+    """
+    n_flights = len(rmp.flight_ids)
+    assigned = np.zeros(n_flights, dtype=bool)
+    rem_rhs = rmp.cap_rhs.astype(np.float64, copy=True)
+    indptr = a_cap_csc.indptr
+    indices = a_cap_csc.indices
+    data = a_cap_csc.data
+    cand_cols: list[int] = []
+
+    for c_raw in chosen_cols.tolist():
+        c_int = int(c_raw)
+        f_pos = int(rmp.col_flight_idx[c_int])
+        if f_pos < 0 or assigned[f_pos]:
+            continue
+        s_i = int(indptr[c_int])
+        e_i = int(indptr[c_int + 1])
+        if s_i < e_i:
+            rows = indices[s_i:e_i]
+            vals = data[s_i:e_i]
+            if not np.all(rem_rhs[rows] >= vals - 1e-9):
+                continue
+            rem_rhs[rows] -= vals
+        assigned[f_pos] = True
+        cand_cols.append(c_int)
+
+    for c_raw in sel_idx.tolist():
+        c_int = int(c_raw)
+        f_pos = int(rmp.col_flight_idx[c_int])
+        if f_pos < 0 or assigned[f_pos]:
+            continue
+        s_i = int(indptr[c_int])
+        e_i = int(indptr[c_int + 1])
+        if s_i < e_i:
+            rows = indices[s_i:e_i]
+            vals = data[s_i:e_i]
+            if not np.all(rem_rhs[rows] >= vals - 1e-9):
+                continue
+            rem_rhs[rows] -= vals
+        assigned[f_pos] = True
+        cand_cols.append(c_int)
+
+    if len(cand_cols) < n_flights:
+        for c_raw in greedy_order.tolist():
+            c_int = int(c_raw)
+            if rmp.objectives[c_int] < 0.0:
+                break
+            f_pos = int(rmp.col_flight_idx[c_int])
+            if f_pos < 0 or assigned[f_pos]:
+                continue
+            s_i = int(indptr[c_int])
+            e_i = int(indptr[c_int + 1])
+            if s_i < e_i:
+                rows = indices[s_i:e_i]
+                vals = data[s_i:e_i]
+                if not np.all(rem_rhs[rows] >= vals - 1e-9):
+                    continue
+                rem_rhs[rows] -= vals
+            assigned[f_pos] = True
+            cand_cols.append(c_int)
+            if len(cand_cols) == n_flights:
+                break
+
+    cand_arr = np.asarray(sorted(cand_cols), dtype=np.int64)
+    cand_w = float(np.sum(rmp.objectives[cand_arr])) if cand_arr.size > 0 else 0.0
+    return cand_arr, cand_w
+
+
 def compute_day_raghavan_prices(
     rmp: RmpMatrix,
     selected_col_indices: Sequence[int],
@@ -1156,6 +1297,7 @@ def compute_day_raghavan_prices(
     reference: str = "vcg",
     vcg_prices: Mapping[int, float] | None = None,
     baseline_ip_optimal: bool = False,
+    on_better_schedule: str = "keep",
     tol: float = 1e-5,
     active_col_tol: float = 1e-7,
     lazy_row_threshold: int = 5000,
@@ -1178,6 +1320,9 @@ def compute_day_raghavan_prices(
       ``flight_id`` when ``reference="vcg"``.
     - baseline_ip_optimal (bool): passed through to :func:`compute_rmp_vcg_prices` when VCG
       is computed on the fly.
+    - on_better_schedule (str): ``"keep"`` (default, keep baseline ``x_hat`` fixed) or
+      ``"upgrade"`` (replace ``x_hat`` whenever a separation MIP yields a strictly higher
+      full-pool feasible schedule).
     - tol (float): core-excess convergence tolerance ``ObjBound_sep - sum(p) <= epsilon + tol``.
     - active_col_tol (float): threshold ``v_tilde > active_col_tol`` for pruning separation cols.
     - lazy_row_threshold (int): bindable capacity row count above which LP-seeded single-tree
@@ -1197,6 +1342,10 @@ def compute_day_raghavan_prices(
         raise ValueError(f"unknown reference rule {reference!r}; expected 'vcg' or 'zero'")
     if backend not in _VALID_BACKENDS:
         raise ValueError(f"unknown backend {backend!r}")
+    if on_better_schedule not in _VALID_ON_BETTER_SCHEDULE:
+        raise ValueError(
+            f"unknown on_better_schedule {on_better_schedule!r}; expected 'keep' or 'upgrade'"
+        )
     if max_iters < 0:
         raise ValueError(f"max_iters must be non-negative, got {max_iters}")
     if np.any(rmp.cap_rhs < -1e-7):
@@ -1275,6 +1424,12 @@ def compute_day_raghavan_prices(
     cap_int = np.floor(rmp.cap_rhs + 1e-9).astype(np.int64)
     valid_col_mask = rmp.col_flight_idx >= 0
     safe_col_fidx = np.maximum(rmp.col_flight_idx, 0)
+    greedy_order = (
+        np.argsort(-rmp.objectives, kind="stable").astype(np.int64)
+        if on_better_schedule == "upgrade"
+        else np.empty(0, dtype=np.int64)
+    )
+    schedule_upgrades = 0
 
     t_ccg_start = time.monotonic()
     cuts: list[CoreConstraintCut] = []
@@ -1324,6 +1479,172 @@ def compute_day_raghavan_prices(
         excess_ub = float(sep.obj_bound - sum_p_cur)
         violation = float(excess_inc - eps_cur)
         needs_final_cert = False
+
+        if on_better_schedule == "upgrade" and sep.chosen_global_cols.size > 0:
+            cand_sel, cand_w = _complete_schedule_from_coalition(
+                rmp, a_cap_csc, sep.chosen_global_cols, sel_idx, greedy_order
+            )
+            if cand_w > w_hat + max(float(tol), 1e-6):
+                sel_idx = cand_sel
+                schedule_upgrades += 1
+                v_hat = np.zeros(n_flights, dtype=np.float64)
+                sel_col_by_fpos = np.full(n_flights, -1, dtype=np.int64)
+                for col_idx in sel_idx:
+                    c_int = int(col_idx)
+                    f_pos = int(rmp.col_flight_idx[c_int])
+                    v_hat[f_pos] = max(0.0, float(rmp.objectives[c_int]))
+                    sel_col_by_fpos[f_pos] = c_int
+                served_mask = sel_col_by_fpos >= 0
+                served_fpos = np.flatnonzero(served_mask).astype(np.int64)
+                n_served = int(served_fpos.size)
+                v_hat_w = v_hat[served_fpos]
+                w_hat = cand_w
+                served_fid_to_wpos = {
+                    int(rmp.flight_ids[int(f_pos)]): w_pos
+                    for w_pos, f_pos in enumerate(served_fpos.tolist())
+                }
+                unserved_mask = ~served_mask
+                if reference == "vcg":
+                    t_vcg = time.monotonic()
+                    vcg_eval = compute_rmp_vcg_prices(
+                        rmp,
+                        sel_idx,
+                        per_flight_time_limit_s=vcg_per_flight_time_limit_s,
+                        compute_lp_vcg=True,
+                        baseline_ip_optimal=False,
+                        backend="highs" if gp is None else "gurobi",
+                        threads=n_threads,
+                    )
+                    vcg_solve_s += time.monotonic() - t_vcg
+                    p_ref_all = np.zeros(n_flights, dtype=np.float64)
+                    for i, fid in enumerate(rmp.flight_ids):
+                        p_ref_all[i] = max(0.0, float(vcg_eval.records[fid].vcg_price_lb))
+                else:
+                    p_ref_all = np.zeros(n_flights, dtype=np.float64)
+                p_ref_w = p_ref_all[served_fpos]
+                base_eps_lb = 0.0
+                if np.any(unserved_mask):
+                    base_eps_lb = max(base_eps_lb, float(np.max(p_ref_all[unserved_mask])))
+                if n_served > 0:
+                    base_eps_lb = max(base_eps_lb, float(np.max(p_ref_w - v_hat_w)))
+
+                # Re-project stored cuts using each coalition's invariant unadjusted welfare.
+                v_by_fid = {int(rmp.flight_ids[i]): float(v_hat[i]) for i in range(n_flights)}
+                reprojected: list[CoreConstraintCut] = []
+                seen_cut_sigs.clear()
+                for old_cut in cuts:
+                    c_set = set(old_cut.coalition_flight_ids)
+                    ret = math.fsum(
+                        v_by_fid[fid]
+                        for fid in old_cut.coalition_flight_ids
+                        if fid in served_fid_to_wpos
+                    )
+                    new_rhs = float(old_cut.coalition_welfare - ret)
+                    new_excl = tuple(
+                        sorted(fid for fid in served_fid_to_wpos if fid not in c_set)
+                    )
+                    sig_r = (old_cut.coalition_flight_ids, round(new_rhs, 7))
+                    if sig_r not in seen_cut_sigs:
+                        seen_cut_sigs.add(sig_r)
+                        reprojected.append(
+                            CoreConstraintCut(
+                                round_idx=old_cut.round_idx,
+                                coalition_flight_ids=old_cut.coalition_flight_ids,
+                                excluded_served_flight_ids=new_excl,
+                                coalition_welfare=old_cut.coalition_welfare,
+                                retained_baseline_welfare=ret,
+                                rhs=new_rhs,
+                            )
+                        )
+                cuts = reprojected
+
+                chosen = sep.chosen_global_cols
+                coalition_fpos = sorted(
+                    {int(rmp.col_flight_idx[c]) for c in chosen if rmp.col_flight_idx[c] >= 0}
+                )
+                coalition_set = set(coalition_fpos)
+                coalition_fids = tuple(
+                    sorted(int(rmp.flight_ids[f_pos]) for f_pos in coalition_fpos)
+                )
+                excluded_fids = tuple(
+                    sorted(
+                        int(rmp.flight_ids[f_pos])
+                        for f_pos in served_fpos.tolist()
+                        if f_pos not in coalition_set
+                    )
+                )
+                coalition_welfare = (
+                    float(np.sum(rmp.objectives[chosen])) if chosen.size > 0 else 0.0
+                )
+                retained_welfare = math.fsum(
+                    float(v_hat[f_pos]) for f_pos in coalition_fpos if served_mask[f_pos]
+                )
+                cut_rhs = float(coalition_welfare - retained_welfare)
+                sig_new = (coalition_fids, round(cut_rhs, 7))
+                if cut_rhs > tol and sig_new not in seen_cut_sigs:
+                    seen_cut_sigs.add(sig_new)
+                    cuts.append(
+                        CoreConstraintCut(
+                            round_idx=round_idx,
+                            coalition_flight_ids=coalition_fids,
+                            excluded_served_flight_ids=excluded_fids,
+                            coalition_welfare=coalition_welfare,
+                            retained_baseline_welfare=retained_welfare,
+                            rhs=cut_rhs,
+                        )
+                    )
+
+                master_started = time.monotonic()
+                if any(c.rhs > 1e-9 for c in cuts) or base_eps_lb > 1e-11:
+                    a_cuts, b_cuts, eps_cut_lb = _build_master_cut_matrix(
+                        cuts, served_fid_to_wpos, n_served
+                    )
+                    eps_lb = max(base_eps_lb, eps_cut_lb)
+                    if gp is None:
+                        p_w_new, mu_new, eps_new = _solve_master_scipy(
+                            v_hat_w, p_ref_w, a_cuts, b_cuts, eps_lb
+                        )
+                    else:
+                        p_w_new, mu_new, eps_new = _solve_master_gurobi(
+                            gp, v_hat_w, p_ref_w, a_cuts, b_cuts, eps_lb, n_threads
+                        )
+                    p_cur = np.zeros(n_flights, dtype=np.float64)
+                    if n_served > 0:
+                        p_cur[served_fpos] = p_w_new
+                    eps_cur = float(eps_new)
+                    mu_after = float(mu_new)
+                else:
+                    p_cur = np.zeros(n_flights, dtype=np.float64)
+                    if n_served > 0:
+                        p_cur[served_fpos] = np.minimum(v_hat_w, np.maximum(0.0, p_ref_w))
+                    eps_cur = (
+                        float(np.max(np.maximum(0.0, p_ref_all - p_cur)))
+                        if n_flights > 0
+                        else 0.0
+                    )
+                    mu_after = float(np.sum(p_cur[served_fpos])) if n_served > 0 else 0.0
+                master_s = time.monotonic() - master_started
+                needs_final_cert = True
+                l2_now = (
+                    float(np.linalg.norm(p_cur[served_fpos] - p_ref_w)) if n_served > 0 else 0.0
+                )
+                trace.append(
+                    DayRaghavanRoundRecord(
+                        round_idx=round_idx,
+                        active_cols=int(sep.active_cols.size),
+                        bindable_rows=int(sep.bindable_rows.size),
+                        violation=violation,
+                        excess_incumbent=excess_inc,
+                        excess_ub=excess_ub,
+                        mu=mu_after,
+                        epsilon=eps_cur,
+                        l2_dist_to_ref=l2_now,
+                        sep_s=sep.sep_s,
+                        master_s=master_s,
+                        round_s=time.monotonic() - round_started,
+                    )
+                )
+                continue
 
         if excess_ub <= eps_cur + tol:
             l2_now = (
@@ -1562,6 +1883,313 @@ def compute_day_raghavan_prices(
         vcg_solve_s=vcg_solve_s,
         ccg_solve_s=ccg_solve_s,
         total_solve_s=total_solve_s,
+        selected_col_indices=tuple(int(c) for c in sel_idx.tolist()),
+        schedule_upgrades=schedule_upgrades,
+    )
+
+
+def solve_day_raghavan_separation_lp(
+    rmp: RmpMatrix,
+    dr_result: DayRaghavanResult,
+    *,
+    active_col_tol: float = 1e-7,
+    time_limit_s: float | None = None,
+    backend: str = "auto",
+    threads: int | None = None,
+) -> DayRaghavanSeparationLpResult:
+    """Solve the continuous Day-Raghavan Separation LP to obtain pricing duals and bounds.
+
+    Filters columns strictly to ``v_tilde_r = v_r - u_{f(r)}^DR > active_col_tol`` and keeps
+    an explicit flight-cover constraint ``sum_{r in R_F^act(f)} x_r <= 1`` for every flight
+    owning at least one active column (with no ``ub=1.0`` variable bound so flight duals
+    ``tilde_phi_f`` are never absorbed into variable reduced costs). Applies exact dual
+    feasibility projection ``tilde_phi_f = max(0, max_r (v_tilde_r - sum_{s in r} tilde_y_s))``
+    across the full pool so ``(u_f^DR + tilde_phi_f, tilde_y_s)`` is unconditionally
+    dual-feasible for Lagrangian global bounding.
+
+    Parameters
+    ------------
+    - rmp (RmpMatrix): extracted RMP matrix with optional ``cap_row_keys``.
+    - dr_result (DayRaghavanResult): Day-Raghavan core pricing result supplying ``u_f^DR``
+      and final baseline column indices.
+    - active_col_tol (float): positive threshold ``v_tilde_r > active_col_tol``.
+    - time_limit_s (float | None): optional wall-clock timeout in seconds.
+    - backend (str): ``"auto"``, ``"gurobi"``, ``"scipy"``, or ``"highs"``.
+    - threads (int | None): optional Gurobi thread count override.
+
+    Return
+    --------
+    - output (DayRaghavanSeparationLpResult): barrier/simplex duals, Lagrangian upper bound,
+      and blended obstacle weights.
+    """
+    if backend not in _VALID_BACKENDS:
+        raise ValueError(f"unknown backend {backend!r}")
+    if np.any(rmp.cap_rhs < -1e-7):
+        raise ValueError("rmp.cap_rhs contains negative capacities")
+
+    started = time.monotonic()
+    gp = None if backend in ("scipy", "highs") else _import_gurobi()
+    if backend == "gurobi" and gp is None:
+        raise RuntimeError("backend='gurobi' requested, but Gurobi is unavailable")
+    actual_backend = "scipy" if gp is None else "gurobi"
+    n_threads = gurobi_threads() if threads is None else int(threads)
+
+    n_flights = len(rmp.flight_ids)
+    n_cols = int(rmp.objectives.size)
+    n_cap_rows = rmp.a_cap.shape[0]
+    u_flight = np.zeros(n_flights, dtype=np.float64)
+    for i, fid in enumerate(rmp.flight_ids):
+        rec = dr_result.records.get(int(fid))
+        if rec is not None and rec.assigned:
+            u_flight[i] = max(0.0, float(rec.recognized_surplus))
+
+    valid_col_mask = rmp.col_flight_idx >= 0
+    safe_col_fidx = np.maximum(rmp.col_flight_idx, 0)
+    v_tilde = rmp.objectives - np.where(valid_col_mask, u_flight[safe_col_fidx], 0.0)
+
+    a_cap_csc = rmp.a_cap.tocsc()
+    cap_int = np.floor(rmp.cap_rhs + 1e-9).astype(np.int64)
+    active_cols, bindable_rows, a_bind, rhs_bind, _ = _filter_active_and_bindable(
+        rmp, a_cap_csc, cap_int, v_tilde, active_col_tol
+    )
+
+    sel_cols = list(dr_result.selected_col_indices)
+    x_hat_vec = np.zeros(n_cols, dtype=np.float64)
+    if sel_cols:
+        x_hat_vec[sel_cols] = 1.0
+
+    if active_cols.size == 0:
+        cap_duals = np.zeros(n_cap_rows, dtype=np.float64)
+        phi_vec = np.zeros(n_flights, dtype=np.float64)
+        if n_cols > 0 and np.any(valid_col_mask):
+            np.maximum.at(
+                phi_vec,
+                rmp.col_flight_idx[valid_col_mask],
+                np.maximum(0.0, v_tilde[valid_col_mask]),
+            )
+        dual_sep_obj = float(np.sum(phi_vec))
+        rmp_dual_obj = float(np.sum(u_flight + phi_vec))
+        return DayRaghavanSeparationLpResult(
+            status="trivial_zero_active",
+            backend=actual_backend,
+            active_cols=0,
+            bindable_rows=0,
+            primal_sep_objective=0.0,
+            dual_sep_objective=dual_sep_obj,
+            rmp_dual_objective=rmp_dual_obj,
+            row_duals={},
+            cap_duals=cap_duals,
+            residual_flight_duals={
+                int(fid): float(phi_vec[i]) for i, fid in enumerate(rmp.flight_ids)
+            },
+            flight_duals={
+                int(fid): float(u_flight[i] + phi_vec[i]) for i, fid in enumerate(rmp.flight_ids)
+            },
+            primal_x=np.zeros(n_cols, dtype=np.float64),
+            obstacle_weights=x_hat_vec.copy(),
+            solve_s=time.monotonic() - started,
+        )
+
+    # Explicit cover row for every flight with >= 1 active column so variable bounds never absorb phi.
+    n_act = int(active_cols.size)
+    act_f = rmp.col_flight_idx[active_cols]
+    valid_act = act_f >= 0
+    act_fpos_unique = (
+        np.unique(act_f[valid_act]).astype(np.int64)
+        if np.any(valid_act)
+        else np.empty(0, dtype=np.int64)
+    )
+    if act_fpos_unique.size > 0:
+        f_remap = np.full(n_flights, -1, dtype=np.int32)
+        f_remap[act_fpos_unique] = np.arange(act_fpos_unique.size, dtype=np.int32)
+        mapped = np.where(valid_act, f_remap[np.maximum(act_f, 0)], -1)
+        cols_f = np.flatnonzero(mapped >= 0)
+        f_mat_act = csr_matrix(
+            (np.ones(cols_f.size, dtype=np.float64), (mapped[cols_f], cols_f)),
+            shape=(int(act_fpos_unique.size), n_act),
+        )
+        f_mat_act.sort_indices()
+    else:
+        f_mat_act = csr_matrix((0, n_act), dtype=np.float64)
+
+    v_tilde_act = v_tilde[active_cols]
+    n_f_act = int(f_mat_act.shape[0])
+    n_b = int(a_bind.shape[0])
+    status = "optimal"
+    primal_sep_obj = 0.0
+    tilde_x_act = np.zeros(n_act, dtype=np.float64)
+    raw_y_bind = np.zeros(n_b, dtype=np.float64)
+
+    if gp is not None:
+        def _solve_gurobi_sep_lp(method: int, budget: float | None) -> tuple[int, float, np.ndarray, np.ndarray]:
+            m_lp = gp.Model("dr-sep-lp")
+            try:
+                m_lp.Params.OutputFlag = 0
+                m_lp.Params.Threads = n_threads
+                m_lp.Params.Seed = 0
+                m_lp.Params.Method = method
+                if method == 2:
+                    m_lp.Params.Crossover = 0
+                if budget is not None:
+                    m_lp.Params.TimeLimit = max(0.01, float(budget))
+                m_lp.ModelSense = gp.GRB.MAXIMIZE
+                x_var = m_lp.addMVar(n_act, lb=0.0, obj=v_tilde_act)
+                if n_f_act > 0:
+                    m_lp.addMConstr(
+                        f_mat_act, x_var, gp.GRB.LESS_EQUAL, np.ones(n_f_act, dtype=np.float64)
+                    )
+                c_cap = (
+                    m_lp.addMConstr(a_bind, x_var, gp.GRB.LESS_EQUAL, rhs_bind)
+                    if n_b > 0
+                    else None
+                )
+                m_lp.optimize()
+                st = int(m_lp.Status)
+                if st in (gp.GRB.OPTIMAL, gp.GRB.SUBOPTIMAL):
+                    x_val = np.maximum(0.0, np.asarray(x_var.X, dtype=np.float64))
+                    y_val = (
+                        np.maximum(0.0, np.asarray(c_cap.Pi, dtype=np.float64))
+                        if c_cap is not None
+                        else np.zeros(0, dtype=np.float64)
+                    )
+                    return st, float(m_lp.ObjVal), x_val, y_val
+                return st, 0.0, np.zeros(n_act, dtype=np.float64), np.zeros(n_b, dtype=np.float64)
+            finally:
+                m_lp.dispose()
+
+        rem_0 = (
+            float(time_limit_s) - (time.monotonic() - started)
+            if time_limit_s is not None
+            else None
+        )
+        if rem_0 is not None and rem_0 <= 0.0:
+            raise BackendTimeout("Day-Raghavan separation LP timed out")
+        st_lp, primal_sep_obj, tilde_x_act, raw_y_bind = _solve_gurobi_sep_lp(2, rem_0)
+        if st_lp == gp.GRB.TIME_LIMIT:
+            raise BackendTimeout("Day-Raghavan separation LP timed out")
+        if st_lp != gp.GRB.OPTIMAL:
+            rem_1 = (
+                float(time_limit_s) - (time.monotonic() - started)
+                if time_limit_s is not None
+                else None
+            )
+            if rem_1 is not None and rem_1 <= 0.01:
+                raise BackendTimeout("Day-Raghavan separation LP timed out")
+            st_retry, obj_retry, x_retry, y_retry = _solve_gurobi_sep_lp(1, rem_1)
+            if st_retry == gp.GRB.TIME_LIMIT:
+                raise BackendTimeout("Day-Raghavan separation LP timed out")
+            if st_retry in (gp.GRB.OPTIMAL, gp.GRB.SUBOPTIMAL):
+                primal_sep_obj, tilde_x_act, raw_y_bind = obj_retry, x_retry, y_retry
+                status = "fallback_simplex" if st_retry == gp.GRB.OPTIMAL else "suboptimal_projected"
+            elif st_lp == gp.GRB.SUBOPTIMAL:
+                status = "suboptimal_projected"
+            else:
+                raise RuntimeError(f"Gurobi Separation LP failed with status {st_lp}/{st_retry}")
+    else:
+        parts = [mat for mat in (f_mat_act, a_bind) if mat.shape[0] > 0]
+        rhs_parts = []
+        if n_f_act > 0:
+            rhs_parts.append(np.ones(n_f_act, dtype=np.float64))
+        if n_b > 0:
+            rhs_parts.append(rhs_bind)
+        a_ub = vstack(parts, format="csr") if parts else None
+        b_ub = np.concatenate(rhs_parts) if rhs_parts else None
+        opts: dict[str, Any] = {}
+        if time_limit_s is not None:
+            rem = float(time_limit_s) - (time.monotonic() - started)
+            if rem <= 0.0:
+                raise BackendTimeout("Day-Raghavan separation LP timed out")
+            opts["time_limit"] = max(0.01, rem)
+        res = linprog(
+            -v_tilde_act,
+            A_ub=a_ub,
+            b_ub=b_ub,
+            bounds=(0.0, None),
+            method="highs",
+            options=opts,
+        )
+        if not res.success:
+            if res.status == 1:
+                raise BackendTimeout("Day-Raghavan separation LP timed out")
+            raise RuntimeError(f"SciPy Separation LP failed: {res.message}")
+        primal_sep_obj = float(-res.fun)
+        tilde_x_act = np.maximum(0.0, np.asarray(res.x, dtype=np.float64))
+        if n_b > 0 and res.ineqlin is not None and res.ineqlin.marginals is not None:
+            marginals = np.asarray(res.ineqlin.marginals, dtype=np.float64)
+            raw_y_bind = np.maximum(0.0, -marginals[n_f_act:])
+
+    cap_duals = np.zeros(n_cap_rows, dtype=np.float64)
+    if n_b > 0 and raw_y_bind.size > 0:
+        cap_duals[bindable_rows] = np.maximum(0.0, raw_y_bind)
+
+    # Exact dual-feasibility projection guarantees u_f^DR + tilde_phi_f + y^T a_r >= v_r
+    # across every pool column (active or pruned), making the Lagrangian bound unconditional.
+    col_cap_charge = (
+        np.asarray(rmp.a_cap.T @ cap_duals, dtype=np.float64).ravel()
+        if n_cap_rows > 0 and n_cols > 0
+        else np.zeros(n_cols, dtype=np.float64)
+    )
+    g_col = v_tilde - col_cap_charge
+    phi_vec = np.zeros(n_flights, dtype=np.float64)
+    if n_cols > 0 and np.any(valid_col_mask):
+        np.maximum.at(
+            phi_vec,
+            rmp.col_flight_idx[valid_col_mask],
+            np.maximum(0.0, g_col[valid_col_mask]),
+        )
+    dual_sep_obj = float(np.sum(phi_vec) + np.dot(rmp.cap_rhs, cap_duals))
+    rmp_dual_obj = float(np.sum(u_flight + phi_vec) + np.dot(rmp.cap_rhs, cap_duals))
+
+    primal_x = np.zeros(n_cols, dtype=np.float64)
+    primal_x[active_cols] = tilde_x_act
+    if np.any(valid_col_mask):
+        flight_mass = np.bincount(
+            rmp.col_flight_idx[valid_col_mask],
+            weights=primal_x[valid_col_mask],
+            minlength=n_flights,
+        )
+        over_mask = flight_mass > 1.0 + 1e-12
+        if np.any(over_mask):
+            scale = np.where(over_mask, 1.0 / np.maximum(flight_mass, 1e-12), 1.0)
+            primal_x[valid_col_mask] *= scale[rmp.col_flight_idx[valid_col_mask]]
+            flight_mass = np.minimum(flight_mass, 1.0)
+    else:
+        flight_mass = np.zeros(n_flights, dtype=np.float64)
+
+    x_sep_completed = primal_x.copy()
+    for c_sel in sel_cols:
+        f_pos = int(rmp.col_flight_idx[c_sel])
+        if f_pos >= 0:
+            x_sep_completed[c_sel] += max(0.0, 1.0 - float(flight_mass[f_pos]))
+    obstacle_weights = 0.45 * x_hat_vec + 0.55 * x_sep_completed
+
+    pos_rows = np.flatnonzero(cap_duals > 0.0).tolist()
+    if rmp.cap_row_keys is not None:
+        row_duals: dict[Any, float] = {
+            rmp.cap_row_keys[r]: float(cap_duals[r]) for r in pos_rows
+        }
+    else:
+        row_duals = {int(r): float(cap_duals[r]) for r in pos_rows}
+
+    return DayRaghavanSeparationLpResult(
+        status=status,
+        backend=actual_backend,
+        active_cols=n_act,
+        bindable_rows=n_b,
+        primal_sep_objective=primal_sep_obj,
+        dual_sep_objective=dual_sep_obj,
+        rmp_dual_objective=rmp_dual_obj,
+        row_duals=row_duals,
+        cap_duals=cap_duals,
+        residual_flight_duals={
+            int(fid): float(phi_vec[i]) for i, fid in enumerate(rmp.flight_ids)
+        },
+        flight_duals={
+            int(fid): float(u_flight[i] + phi_vec[i]) for i, fid in enumerate(rmp.flight_ids)
+        },
+        primal_x=primal_x,
+        obstacle_weights=obstacle_weights,
+        solve_s=time.monotonic() - started,
     )
 
 
@@ -1595,7 +2223,9 @@ __all__ = [
     "CoreConstraintCut",
     "DayRaghavanResult",
     "DayRaghavanRoundRecord",
+    "DayRaghavanSeparationLpResult",
     "FlightCorePriceRecord",
     "compute_day_raghavan_prices",
     "compute_day_raghavan_prices_from_master",
+    "solve_day_raghavan_separation_lp",
 ]

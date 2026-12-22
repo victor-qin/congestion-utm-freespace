@@ -2,6 +2,18 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
+- 2026-12-22T20:00Z [CODE/TOOL] Two Phase-2 lexicographic / Day-Raghavan settlement pitfalls:
+  (1) Lazy-row Phase-2 `NoRel` MIPs must use single-tree `cbLazy` (`LazyConstraints=1`) seeded
+  with warm-start rows plus active-column conflict rows (`RestrictedMaster.solve_ip_lazy_lexicographic`),
+  not outer separation (`LazyConstraints=0`), because capacity-violating `NoRel` incumbents raise
+  Gurobi's internal cutoff and trigger expensive outer presolve restarts.
+  (2) On a suboptimal baseline `x_hat` with deficit `Delta_subopt`, raw VCG prices inflate by
+  `(|W| - 1) * Delta_subopt` across served flights; keep `on_better_schedule="keep"` so Stage 1a/1b
+  sets `eps* = Delta_subopt` and cancels the inflation, or polish first (`boolean_lex_ip` /
+  `on_better_schedule="upgrade"`) to settle at `eps* = 0`.
+  Files: `freespace_sim/planner/colgen/{master,day_raghavan,boolean_local,zeta_solver}.py`,
+  `tests/test_drift_pricing.py`.
+
 - 2026-12-22T02:45Z [CODE/TOOL] Two Day-Raghavan and gap-reporting pitfalls to preserve across PRs:
   (1) `ColGenSolver` must keep its `ip_skipped` gate pinned to `heuristic_gap_cost` even when
   `gap_metric="revenue"`, because revenue-normalized gaps scale as `O(1/(|F|*M))` and prematurely

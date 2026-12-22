@@ -262,6 +262,12 @@ def resolve_overrides(args: argparse.Namespace) -> tuple[dict, dict, dict | None
     zeta_obstacle_mode = getattr(args, "zeta_obstacle_mode", None)
     if zeta_obstacle_mode is not None:
         params["zeta_obstacle_mode"] = zeta_obstacle_mode
+    zeta_final_mode = getattr(args, "zeta_final_mode", None)
+    if zeta_final_mode is not None:
+        params["zeta_final_mode"] = zeta_final_mode
+    zeta_ls_seconds = getattr(args, "zeta_local_search_seconds", None)
+    if zeta_ls_seconds is not None:
+        params["zeta_local_search_time_limit_s"] = zeta_ls_seconds
     zeta = {**file_overrides(sections.get("zeta_options", {}), ZetaOptions, "zeta_options"),
             **parse_overrides(args.zeta_option, ZetaOptions, "--zeta-option")}
     if "turn_below_90" in zeta:
@@ -759,6 +765,8 @@ def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
     fcfs_leg_seconds = getattr(args, "zeta_fcfs_leg_seconds", None)
     zeta_parallel_init = getattr(args, "zeta_parallel_init", None)
     zeta_obstacle_mode = getattr(args, "zeta_obstacle_mode", None)
+    zeta_final_mode = getattr(args, "zeta_final_mode", None)
+    zeta_ls_seconds = getattr(args, "zeta_local_search_seconds", None)
     for arm, out in zip(arms, outputs):
         command = [sys.executable, "-m", "experiments.colgen_full_cohort", *shared,
                    "--pricing", arm, "--out", str(out)]
@@ -775,6 +783,10 @@ def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
                 command.append("--no-zeta-parallel-init")
             if zeta_obstacle_mode is not None:
                 command += ["--zeta-obstacle-mode", zeta_obstacle_mode]
+            if zeta_final_mode is not None:
+                command += ["--zeta-final-mode", zeta_final_mode]
+            if zeta_ls_seconds is not None:
+                command += ["--zeta-local-search-seconds", str(zeta_ls_seconds)]
         subprocess.run(command, check=True)
 
 
@@ -818,6 +830,15 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
                         help="replan conflicting seed routes in parallel before Zeta pricing")
     parser.add_argument("--zeta-obstacle-mode", choices=("off", "br", "hs"), default=None,
                         help="add Zeta detours via best response (br) or conflict hotspots (hs)")
+    parser.add_argument("--zeta-final-mode",
+                        choices=("ip", "boolean_ls", "boolean_ip", "boolean_lex_ip",
+                                 "boolean_lex_lazy_ip"),
+                        default=None,
+                        help="final integer optimization mode on the Zeta pool "
+                             "(ip, boolean_ls, boolean_ip, boolean_lex_ip, or "
+                             "boolean_lex_lazy_ip; default ip)")
+    parser.add_argument("--zeta-local-search-seconds", type=float, default=None,
+                        help="total time budget (s) for CDCL + tabu local search when final mode != ip")
     parser.add_argument("--flight-records", action="store_true",
                         help="keep per-flight pricing records in each round's history")
     parser.add_argument("--options-file", type=Path, default=None,
@@ -835,6 +856,12 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         raise SystemExit("--zeta-seed applies only to --pricing zeta")
     if (args.zeta_parallel_init is not None or args.zeta_obstacle_mode is not None) and "zeta" not in arms:
         raise SystemExit("--zeta-parallel-init and --zeta-obstacle-mode apply only to --pricing zeta")
+    if (args.zeta_final_mode is not None or args.zeta_local_search_seconds is not None) and "zeta" not in arms:
+        raise SystemExit("--zeta-final-mode and --zeta-local-search-seconds apply only to --pricing zeta")
+    if args.zeta_local_search_seconds is not None and not (
+        math.isfinite(args.zeta_local_search_seconds) and args.zeta_local_search_seconds >= 0.0
+    ):
+        raise SystemExit("--zeta-local-search-seconds must be finite and non-negative")
     if args.zeta_fcfs_leg_seconds is not None:
         if args.zeta_seed != "zeta_fcfs":
             raise SystemExit("--zeta-fcfs-leg-seconds applies only with --zeta-seed zeta_fcfs")
@@ -947,9 +974,21 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
             from analysis.colgen.cohort_phase_probe import install
             probes.callback(install(_mark))
         _mark("probe_ready")
-        if options is not None and options.compiled_loop:
+        if options is not None and (
+            options.compiled_loop
+            or params.zeta_final_mode in ("boolean_ls", "boolean_ip", "boolean_lex_ip")
+            or params.zeta_dr_ip_mode == "boolean_ls"
+        ):
             started = time.monotonic()
-            artifact = prepare_compiled_loop()
+            if options.compiled_loop:
+                artifact = prepare_compiled_loop()
+            if (
+                params.zeta_final_mode in ("boolean_ls", "boolean_ip", "boolean_lex_ip")
+                or params.zeta_dr_ip_mode == "boolean_ls"
+            ):
+                from freespace_sim.planner.colgen.boolean_local import load_boolean_local_lib
+
+                load_boolean_local_lib()
             native_prepare_s = time.monotonic() - started
         _mark("native_prepared")
 

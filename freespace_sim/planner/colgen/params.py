@@ -349,6 +349,29 @@ class ColGenParams:
     zeta_dr_persist_cuts: bool = True
     # Inner-loop Day-Raghavan reference rule ("zero", "lp_vcg", or "vcg").
     zeta_dr_reference: str = "zero"
+    # Per-round integer schedule solver in Day-Raghavan pricing modes:
+    # "mip" (default single-objective warm-started MIP), "bc" (dual-free bc_round_heuristic),
+    # "bc_final_lex" (bc_round_heuristic per CG round + two-phase lexicographic final IP),
+    # "lex_mip" (two-phase lexicographic max-served then min-cost MIP),
+    # "bc_lex_mip" (bc_round_heuristic warm-start followed by two-phase lexicographic MIP), or
+    # "boolean_ls" (cardinality-CDCL Boolean search + CSR tabu local search).
+    zeta_dr_ip_mode: str = "mip"
+    # Final integer optimization mode on the restricted column pool:
+    # "ip" runs the MIP solver, "boolean_ls" runs CDCL Boolean search + CSR tabu LS
+    # without invoking the IP solver, "boolean_ip" seeds IP with CDCL full-service start,
+    # "boolean_lex_ip" runs CDCL + CSR tabu LS then eager sparse-pinned lexicographic MIP,
+    # and "boolean_lex_lazy_ip" runs CDCL + CSR tabu LS then active-row seeded cbLazy
+    # sparse-pinned lexicographic MIP without materializing all bindable rows on master.
+    zeta_final_mode: str = "ip"
+    # Total time budget (s) for CDCL + tabu local search when zeta_final_mode != "ip".
+    zeta_local_search_time_limit_s: float = 60.0
+    # Optional post-solve Day-Raghavan core settlement pass on the final schedule:
+    # "off" (default), "zero", "lp_vcg", or "vcg".
+    zeta_post_dr_reference: str = "off"
+    # Wall-clock budget (s) for post-solve Day-Raghavan core settlement when enabled.
+    zeta_post_dr_time_limit_s: float = 120.0
+    # Schedule policy during post-solve Day-Raghavan settlement ("keep" or "upgrade").
+    zeta_post_dr_on_better_schedule: str = "upgrade"
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -833,3 +856,56 @@ class ColGenParams:
         if dr_ref not in {"zero", "lp_vcg", "vcg"}:
             raise ValueError("zeta_dr_reference must be 'zero', 'lp_vcg', or 'vcg'")
         object.__setattr__(self, "zeta_dr_reference", dr_ref)
+        if not isinstance(self.zeta_dr_ip_mode, str):
+            raise TypeError("zeta_dr_ip_mode must be a string")
+        dr_ip_mode = self.zeta_dr_ip_mode.lower()
+        if dr_ip_mode not in {"mip", "bc", "bc_final_lex", "lex_mip", "bc_lex_mip", "boolean_ls"}:
+            raise ValueError(
+                "zeta_dr_ip_mode must be 'mip', 'bc', 'bc_final_lex', 'lex_mip', "
+                "'bc_lex_mip', or 'boolean_ls'"
+            )
+        object.__setattr__(self, "zeta_dr_ip_mode", dr_ip_mode)
+        if not isinstance(self.zeta_final_mode, str):
+            raise TypeError("zeta_final_mode must be a string")
+        final_mode = self.zeta_final_mode.strip().lower()
+        if final_mode not in {
+            "ip",
+            "boolean_ls",
+            "boolean_ip",
+            "boolean_lex_ip",
+            "boolean_lex_lazy_ip",
+        }:
+            raise ValueError(
+                "zeta_final_mode must be 'ip', 'boolean_ls', 'boolean_ip', "
+                "'boolean_lex_ip', or 'boolean_lex_lazy_ip'"
+            )
+        object.__setattr__(self, "zeta_final_mode", final_mode)
+        if isinstance(self.zeta_local_search_time_limit_s, bool) or not isinstance(
+            self.zeta_local_search_time_limit_s, int | float
+        ):
+            raise TypeError("zeta_local_search_time_limit_s must be a number")
+        if (
+            not math.isfinite(self.zeta_local_search_time_limit_s)
+            or self.zeta_local_search_time_limit_s < 0.0
+        ):
+            raise ValueError("zeta_local_search_time_limit_s must be finite and non-negative")
+        if not isinstance(self.zeta_post_dr_reference, str):
+            raise TypeError("zeta_post_dr_reference must be a string")
+        post_dr_ref = self.zeta_post_dr_reference.strip().lower()
+        if post_dr_ref not in {"off", "zero", "lp_vcg", "vcg"}:
+            raise ValueError("zeta_post_dr_reference must be 'off', 'zero', 'lp_vcg', or 'vcg'")
+        object.__setattr__(self, "zeta_post_dr_reference", post_dr_ref)
+        if isinstance(self.zeta_post_dr_time_limit_s, bool) or not isinstance(
+            self.zeta_post_dr_time_limit_s, int | float
+        ):
+            raise TypeError("zeta_post_dr_time_limit_s must be a real number")
+        post_dr_tl = float(self.zeta_post_dr_time_limit_s)
+        if not math.isfinite(post_dr_tl) or post_dr_tl <= 0.0:
+            raise ValueError("zeta_post_dr_time_limit_s must be finite and positive")
+        object.__setattr__(self, "zeta_post_dr_time_limit_s", post_dr_tl)
+        if not isinstance(self.zeta_post_dr_on_better_schedule, str):
+            raise TypeError("zeta_post_dr_on_better_schedule must be a string")
+        post_dr_obs = self.zeta_post_dr_on_better_schedule.strip().lower()
+        if post_dr_obs not in {"keep", "upgrade"}:
+            raise ValueError("zeta_post_dr_on_better_schedule must be 'keep' or 'upgrade'")
+        object.__setattr__(self, "zeta_post_dr_on_better_schedule", post_dr_obs)

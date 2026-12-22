@@ -26,7 +26,7 @@ from .gaps import (
     native_backend_ip_gap,
     restricted_ip_gap_stats,
 )
-from .master import BackendLpResult, BackendTimeout, RestrictedMaster
+from .master import BackendLpResult, BackendTimeout, RestrictedMaster, gurobi_final_ip_threads
 from .network import FlightGraphInfeasible, RowIndex, RowKey, StaticTerminalCatalog, build_flight_graph
 from .objective import cost_model
 from .params import ColGenParams
@@ -135,6 +135,167 @@ def _keep_incumbent(
     return incumbent
 
 
+def _count_usable_flights(master: RestrictedMaster) -> int:
+    """Count flights with at least one positive-objective column in ``master``."""
+    return sum(
+        1
+        for fid in master.flight_ids
+        if any(master._objectives[c] > 0.0 for c in master._columns_by_flight.get(fid, ()))
+    )
+
+
+def _run_bc_schedule_passes(
+    master: RestrictedMaster,
+    incumbent: dict[int, Column],
+    budget_s: float,
+    seed: int,
+    round_tag: int,
+    n_usable: int,
+) -> tuple[dict[int, Column], int]:
+    """Run iterated dual-free ``bc_round_heuristic`` passes until full coverage or stagnation.
+
+    Parameters
+    ------------
+    - master (RestrictedMaster): restricted master owning the column pool.
+    - incumbent (dict[int, Column]): current claim-feasible schedule.
+    - budget_s (float): total wall-clock budget (seconds) across passes.
+    - seed (int): base RNG seed.
+    - round_tag (int): deterministic discriminator per CG round (e.g. pool size).
+    - n_usable (int): count of flights having at least one positive-objective column.
+
+    Return
+    --------
+    - output (tuple[dict[int, Column], int]): ``(updated_incumbent, passes_run)``.
+    """
+    master.set_heuristic(incumbent)
+    if not master.columns or budget_s <= 0.0:
+        return incumbent, 0
+    deadline_perf = _perf_counter() + float(budget_s)
+    passes = 0
+    while _perf_counter() < deadline_perf - 0.01:
+        prev_obj = master.objective_of(incumbent)
+        cand = master.bc_round_heuristic(
+            master._warm_start,
+            np.random.default_rng((int(seed), int(round_tag), passes)),
+            deadline=deadline_perf,
+        )
+        passes += 1
+        incumbent = _keep_incumbent(master, incumbent, cand)
+        if len(incumbent) >= n_usable:
+            break
+        if master.objective_of(incumbent) <= prev_obj + 1e-9:
+            break
+    return incumbent, passes
+
+
+def _run_dr_round_schedule(
+    master: RestrictedMaster,
+    incumbent: dict[int, Column],
+    params: ColGenParams,
+    pricing_deadline: float,
+    *,
+    seed: int,
+) -> tuple[dict[int, Column], int, int]:
+    """Compute one per-round integer schedule according to ``params.zeta_dr_ip_mode``.
+
+    Parameters
+    ------------
+    - master (RestrictedMaster): restricted master owning the current column pool.
+    - incumbent (dict[int, Column]): current best claim-feasible integer schedule.
+    - params (ColGenParams): supplies ``zeta_dr_ip_mode`` and ``zeta_dr_ip_time_limit_s``.
+    - pricing_deadline (float): absolute monotonic deadline for pricing work.
+    - seed (int): RNG seed for ``bc_round_heuristic`` passes.
+
+    Return
+    --------
+    - output (tuple[dict[int, Column], int, int]): ``(incumbent, n_usable, bc_passes)``.
+    """
+    rem_ip = pricing_deadline - time.monotonic()
+    if rem_ip <= 0.0:
+        raise BackendTimeout("pricing deadline reached before Day-Raghavan RMP MIP")
+    ip_budget = min(params.zeta_dr_ip_time_limit_s, max(1e-3, rem_ip))
+    n_usable = _count_usable_flights(master)
+    mode = params.zeta_dr_ip_mode
+    bc_passes = 0
+
+    if mode == "mip":
+        try:
+            ip_cand = master.solve_ip(
+                incumbent,
+                deadline=pricing_deadline,
+                budget_s=ip_budget,
+                eager=True,
+            )
+            incumbent = _keep_incumbent(master, incumbent, ip_cand)
+        except BackendTimeout:
+            pass
+    elif mode in {"bc", "bc_final_lex"}:
+        incumbent, bc_passes = _run_bc_schedule_passes(
+            master, incumbent, ip_budget, seed, len(master.columns), n_usable
+        )
+        master.last_ip_optimal = False
+        master.last_ip_objective = master.objective_of(incumbent)
+    elif mode == "lex_mip":
+        try:
+            ip_cand = master.solve_ip(
+                incumbent,
+                deadline=pricing_deadline,
+                budget_s=ip_budget,
+                eager=True,
+                lexicographic=True,
+            )
+            if len(ip_cand) > len(incumbent) or (
+                len(ip_cand) == len(incumbent)
+                and master.objective_of(ip_cand) > master.objective_of(incumbent) + 1e-9
+            ):
+                incumbent = ip_cand
+            master.set_heuristic(incumbent)
+        except BackendTimeout:
+            pass
+    elif mode == "bc_lex_mip":
+        started = time.monotonic()
+        if len(incumbent) < n_usable:
+            bc_budget = min(4.0, 0.35 * ip_budget)
+            incumbent, bc_passes = _run_bc_schedule_passes(
+                master, incumbent, bc_budget, seed, len(master.columns), n_usable
+            )
+        rem_lex = max(1e-3, min(ip_budget - (time.monotonic() - started), pricing_deadline - time.monotonic()))
+        if pricing_deadline > time.monotonic():
+            try:
+                ip_cand = master.solve_ip(
+                    incumbent,
+                    deadline=pricing_deadline,
+                    budget_s=rem_lex,
+                    eager=True,
+                    lexicographic=True,
+                )
+                if len(ip_cand) > len(incumbent) or (
+                    len(ip_cand) == len(incumbent)
+                    and master.objective_of(ip_cand) > master.objective_of(incumbent) + 1e-9
+                ):
+                    incumbent = ip_cand
+                master.set_heuristic(incumbent)
+            except BackendTimeout:
+                pass
+    elif mode == "boolean_ls":
+        from .boolean_local import solve_boolean_local
+
+        ls_res = solve_boolean_local(
+            master,
+            incumbent,
+            None,
+            lp_cost=None,
+            budget_s=ip_budget,
+            run_local_search=True,
+            seed=seed,
+        )
+        incumbent = _keep_incumbent(master, incumbent, ls_res.selection)
+        master.set_heuristic(incumbent)
+        master.last_ip_optimal = False
+        master.last_ip_objective = master.objective_of(incumbent)
+    return incumbent, n_usable, bc_passes
+
+
 def _run_dr_mip_and_ccg(
     master: RestrictedMaster,
     incumbent: dict[int, Column],
@@ -143,8 +304,9 @@ def _run_dr_mip_and_ccg(
     pricing_deadline: float,
     *,
     initial_cuts: Sequence[Any] = (),
+    seed: int = 0,
 ) -> tuple[dict[int, Column], Any, Any, float, str, dict[str, Any]]:
-    """Run one bounded warm-started RMP MIP and Day-Raghavan CCG step."""
+    """Run one bounded warm-started RMP schedule step and Day-Raghavan CCG step."""
     from .day_raghavan import compute_day_raghavan_prices
     from .drift_pricing import extract_rmp_matrix, resolve_selection_indices
 
@@ -157,19 +319,16 @@ def _run_dr_mip_and_ccg(
     master.backend.ip_gap = native_backend_ip_gap(params.ip_gap, cur_inc_cost, total_benefit)
 
     ip_started = time.monotonic()
-    try:
-        ip_cand = master.solve_ip(
-            incumbent,
-            deadline=pricing_deadline,
-            budget_s=min(params.zeta_dr_ip_time_limit_s, max(1e-3, rem_ip)),
-            eager=True,
-        )
-        incumbent = _keep_incumbent(master, incumbent, ip_cand)
-    except BackendTimeout:
-        pass
+    incumbent, n_usable, bc_passes = _run_dr_round_schedule(
+        master, incumbent, params, pricing_deadline, seed=seed
+    )
     ip_s = time.monotonic() - ip_started
 
-    rmp = extract_rmp_matrix(master, materialize_bindable=True)
+    rmp = extract_rmp_matrix(
+        master,
+        materialize_bindable=True,
+        sync_backend=params.zeta_dr_ip_mode not in {"bc", "bc_final_lex", "boolean_ls"},
+    )
     sel_cols = resolve_selection_indices(master, incumbent)
     rem_dr = max(0.0, pricing_deadline - time.monotonic())
     dr_budget = min(params.zeta_dr_time_limit_s, rem_dr)
@@ -216,6 +375,12 @@ def _run_dr_mip_and_ccg(
         "dr_schedule_upgrades": dr_res.schedule_upgrades,
         "dr_persisted_cuts_in": n_persisted_in,
         "dr_total_cuts": len(dr_res.cuts),
+        "dr_ip_mode": params.zeta_dr_ip_mode,
+        "dr_ip_served": len(incumbent),
+        "dr_ip_denied": len(flight_ids) - len(incumbent),
+        "dr_ip_usable_flights": n_usable,
+        "dr_ip_fully_feasible": len(incumbent) >= n_usable,
+        "dr_bc_passes": bc_passes,
         "dr_sep_lp_objective": None,
         "dr_sep_lp_status": None,
         "dr_active_columns": 0,
@@ -232,6 +397,7 @@ def _run_day_raghavan_pricing_step(
     pricing_deadline: float,
     *,
     initial_cuts: Sequence[Any] = (),
+    seed: int = 0,
 ) -> tuple[
     dict[int, Column],
     dict[RowKey, float],
@@ -261,7 +427,13 @@ def _run_day_raghavan_pricing_step(
     from .day_raghavan import solve_day_raghavan_separation_lp
 
     incumbent, rmp, dr_res, w_hat, dr_backend, dr_meta = _run_dr_mip_and_ccg(
-        master, incumbent, flight_ids, params, pricing_deadline, initial_cuts=initial_cuts
+        master,
+        incumbent,
+        flight_ids,
+        params,
+        pricing_deadline,
+        initial_cuts=initial_cuts,
+        seed=seed,
     )
     rem_sep = pricing_deadline - time.monotonic()
     if rem_sep <= 0.0:
@@ -299,6 +471,7 @@ def _run_dr_spatial_master_step(
     pricing_deadline: float,
     *,
     initial_cuts: Sequence[Any] = (),
+    seed: int = 0,
 ) -> tuple[dict[int, Column], Any, Any, float, dict[str, Any]]:
     """Run one dual-free RMP MIP and Day-Raghavan CCG step without any LP solve.
 
@@ -316,7 +489,13 @@ def _run_dr_spatial_master_step(
     - output (tuple): ``(incumbent, rmp, dr_res, w_hat, dr_meta)``.
     """
     incumbent, rmp, dr_res, w_hat, _dr_backend, dr_meta = _run_dr_mip_and_ccg(
-        master, incumbent, flight_ids, params, pricing_deadline, initial_cuts=initial_cuts
+        master,
+        incumbent,
+        flight_ids,
+        params,
+        pricing_deadline,
+        initial_cuts=initial_cuts,
+        seed=seed,
     )
     return incumbent, rmp, dr_res, w_hat, dr_meta
 
@@ -850,6 +1029,7 @@ def _solve_zeta(
                             params,
                             pricing_deadline,
                             initial_cuts=persisted_dr_cuts,
+                            seed=cfg.seed,
                         )
                     except BackendTimeout:
                         termination = "dr_time_limit"
@@ -1056,6 +1236,7 @@ def _solve_zeta(
                             params,
                             pricing_deadline,
                             initial_cuts=persisted_dr_cuts,
+                            seed=cfg.seed,
                         )
                     except BackendTimeout:
                         termination = "dr_time_limit"
@@ -1469,12 +1650,24 @@ def _solve_zeta(
     bc_heuristic_unserved_repaired: int | None = None
     bc_heuristic_submip_repaired: int | None = None
     bc_heuristic_wall_s: float | None = None
-    if params.zeta_rounding_mode == "bc" and x_final is not None:
+    use_dr_bc_pre_ip = (
+        params.zeta_rounding_mode == "bc"
+        and x_final is None
+        and (is_dr_pricing or is_dr_spatial)
+        and params.zeta_dr_ip_mode != "mip"
+        and len(master.columns) > 0
+    )
+    if params.zeta_rounding_mode == "bc" and (x_final is not None or use_dr_bc_pre_ip):
         ip_floor_s = max(0.8 * reserve, min(reserve, 0.5)) if params.ip_time_limit_s > 0.0 else 0.0
         bc_budget_s = (deadline - ip_floor_s) - time.monotonic()
         if bc_budget_s > 0.0:
+            if x_final is not None:
+                bc_weights = x_final
+            else:
+                master.set_heuristic(incumbent)
+                bc_weights = master._warm_start
             bc_selection = master.bc_round_heuristic(
-                x_final,
+                bc_weights,
                 np.random.default_rng(cfg.seed),
                 deadline=_perf_counter() + bc_budget_s,
             )
@@ -1489,21 +1682,174 @@ def _solve_zeta(
             incumbent = _keep_incumbent(master, incumbent, bc_selection)
     pre_ip_incumbent_cost = len(flight_ids) * params.M - master.objective_of(incumbent)
     final_started = time.monotonic()
-    master.backend.time_limit_s = params.time_limit_s
     total_benefit = len(flight_ids) * params.M
-    master.backend.ip_gap = native_backend_ip_gap(
-        params.ip_gap, pre_ip_incumbent_cost, total_benefit
+    final_ip_s = 0.0
+    bool_res: Any = None
+    lp_cost_for_ls = (
+        total_benefit - lp_objective
+        if (lp_current and lp_objective is not None)
+        else None
     )
-    if (is_dr_pricing or is_dr_spatial) and lp_current and bool(master.last_ip_optimal):
-        master.set_heuristic(incumbent)
-        final_ip_s = 0.0
-    elif time.monotonic() < deadline:
-        incumbent = master.solve_ip(
-            incumbent, deadline=deadline, budget_s=params.ip_time_limit_s, eager=True
+    if (
+        params.zeta_final_mode
+        in ("boolean_ls", "boolean_ip", "boolean_lex_ip", "boolean_lex_lazy_ip")
+        and time.monotonic() < deadline
+    ):
+        from .boolean_local import solve_boolean_local
+
+        ls_rem = max(0.0, min(params.zeta_local_search_time_limit_s, deadline - time.monotonic()))
+        if params.zeta_final_mode == "boolean_ls":
+            if ls_rem > 0.0:
+                bool_res = solve_boolean_local(
+                    master,
+                    incumbent,
+                    x_final,
+                    lp_cost=lp_cost_for_ls,
+                    budget_s=ls_rem,
+                    run_local_search=True,
+                    seed=cfg.seed,
+                )
+                incumbent = _keep_incumbent(master, incumbent, bool_res.selection)
+                master.last_ip_status = (
+                    f"boolean_ls:{bool_res.boolean_status}:{bool_res.local_search_stop_reason}"
+                )
+                master.last_ip_optimal = bool(
+                    lp_cost_for_ls is not None
+                    and bool_res.served == len(flight_ids)
+                    and bool_res.objective_cost <= lp_cost_for_ls + 1e-6
+                )
+                master.last_ip_setup_s = bool_res.setup_s
+                master.last_ip_trajectory = tuple(
+                    (float(t), float(len(flight_ids) * params.M - c))
+                    for t, c in bool_res.trajectory
+                )
+                master.last_ip_bound = None
+        elif params.zeta_final_mode in ("boolean_lex_ip", "boolean_lex_lazy_ip"):
+            if ls_rem > 0.0:
+                bool_res = solve_boolean_local(
+                    master,
+                    incumbent,
+                    x_final,
+                    lp_cost=lp_cost_for_ls,
+                    budget_s=ls_rem,
+                    run_local_search=True,
+                    seed=cfg.seed,
+                )
+                incumbent = _keep_incumbent(master, incumbent, bool_res.selection)
+                pre_ip_incumbent_cost = len(flight_ids) * params.M - master.objective_of(incumbent)
+        else:
+            bool_budget = (
+                min(20.0, ls_rem)
+                if ls_rem > 0.0
+                else min(20.0, max(0.0, deadline - time.monotonic()))
+            )
+            if bool_budget > 0.0:
+                bool_res = solve_boolean_local(
+                    master,
+                    incumbent,
+                    x_final,
+                    lp_cost=lp_cost_for_ls,
+                    budget_s=bool_budget,
+                    run_local_search=False,
+                    seed=cfg.seed,
+                )
+                incumbent = _keep_incumbent(master, incumbent, bool_res.selection)
+                pre_ip_incumbent_cost = len(flight_ids) * params.M - master.objective_of(incumbent)
+    final_ip_threads: int | None = None
+    if params.zeta_final_mode in ("ip", "boolean_ip", "boolean_lex_ip", "boolean_lex_lazy_ip"):
+        ip_started = time.monotonic()
+        master.backend.time_limit_s = params.time_limit_s
+        total_benefit = len(flight_ids) * params.M
+        master.backend.ip_gap = native_backend_ip_gap(
+            params.ip_gap, pre_ip_incumbent_cost, total_benefit
         )
-        final_ip_s = time.monotonic() - final_started
-    else:
-        final_ip_s = time.monotonic() - final_started
+        final_ip_threads = gurobi_final_ip_threads()
+        if (is_dr_pricing or is_dr_spatial) and lp_current and bool(master.last_ip_optimal):
+            master.set_heuristic(incumbent)
+        elif time.monotonic() < deadline:
+            if params.zeta_final_mode == "boolean_lex_lazy_ip":
+                n_pool_cols = len(master.columns)
+                dr_cut_cols = {
+                    int(c)
+                    for cut in persisted_dr_cuts
+                    for c in (*getattr(cut, "mover_col_indices", ()), *getattr(cut, "coalition_col_indices", ()))
+                    if 0 <= int(c) < n_pool_cols
+                }
+                incumbent = master.solve_ip_lazy_lexicographic(
+                    incumbent,
+                    deadline=deadline,
+                    budget_s=params.ip_time_limit_s,
+                    active_col_indices=dr_cut_cols,
+                    threads=final_ip_threads,
+                )
+            else:
+                prev_threads: int | None = None
+                if master.backend_name == "gurobi":
+                    model_bg = getattr(master.backend, "_model", None)
+                    raw_t = getattr(getattr(model_bg, "Params", None), "Threads", None)
+                    if isinstance(raw_t, int) and not isinstance(raw_t, bool):
+                        prev_threads = raw_t
+                        model_bg.Params.Threads = final_ip_threads  # type: ignore[union-attr]
+                try:
+                    incumbent = master.solve_ip(
+                        incumbent,
+                        deadline=deadline,
+                        budget_s=params.ip_time_limit_s,
+                        eager=True,
+                        lexicographic=(
+                            params.zeta_final_mode == "boolean_lex_ip"
+                            or params.zeta_dr_ip_mode in {"bc_final_lex", "lex_mip", "bc_lex_mip"}
+                        ),
+                    )
+                finally:
+                    if prev_threads is not None:
+                        master.backend._model.Params.Threads = prev_threads  # type: ignore[attr-defined]
+        final_ip_s = time.monotonic() - ip_started
+    final_opt_wall_s = time.monotonic() - final_started
+    pre_post_dr_cost = len(flight_ids) * params.M - master.objective_of(incumbent)
+    pre_post_dr_served = len(incumbent)
+    post_dr_res: Any = None
+    post_dr_wall_s = 0.0
+    post_dr_persisted_in = 0
+    if params.zeta_post_dr_reference != "off" and len(master.columns) > 0:
+        post_dr_budget = min(params.zeta_post_dr_time_limit_s, max(0.0, deadline - time.monotonic()))
+        if post_dr_budget > 0.05:
+            from .day_raghavan import compute_day_raghavan_prices
+            from .drift_pricing import extract_rmp_matrix, resolve_selection_indices
+
+            post_dr_started = time.monotonic()
+            post_rmp = extract_rmp_matrix(master, materialize_bindable=True, sync_backend=False)
+            post_sel = resolve_selection_indices(master, incumbent)
+            post_dr_persisted_in = len(persisted_dr_cuts) if params.zeta_dr_persist_cuts else 0
+            post_dr_res = compute_day_raghavan_prices(
+                post_rmp,
+                post_sel,
+                reference=params.zeta_post_dr_reference,
+                baseline_ip_optimal=bool(master.last_ip_optimal),
+                on_better_schedule=params.zeta_post_dr_on_better_schedule,
+                max_iters=800,
+                time_limit_s=post_dr_budget,
+                sep_time_limit_s=min(15.0, max(0.5, 0.25 * post_dr_budget)),
+                vcg_per_flight_time_limit_s=15.0,
+                backend="gurobi" if master.backend_name == "gurobi" else "scipy",
+                initial_cuts=(
+                    persisted_dr_cuts
+                    if (params.zeta_dr_persist_cuts and persisted_dr_cuts)
+                    else None
+                ),
+            )
+            post_dr_wall_s = time.monotonic() - post_dr_started
+            if post_dr_res.schedule_upgrades > 0:
+                upgraded_sel = {
+                    master._columns[c].flight_id: master._columns[c]
+                    for c in post_dr_res.selected_col_indices
+                }
+                prev_obj = master.objective_of(incumbent)
+                incumbent = _keep_incumbent(master, incumbent, upgraded_sel)
+                master.set_heuristic(incumbent)
+                if master.objective_of(incumbent) > prev_obj + 1e-9:
+                    master.last_ip_optimal = False
+                    master.last_ip_objective = master.objective_of(incumbent)
     audit_started = time.monotonic()
     if not master.is_claim_feasible(incumbent):
         raise RuntimeError("selected Zeta schedule overloads a reservation row")
@@ -1613,6 +1959,7 @@ def _solve_zeta(
         "zeta_compact_obstacles": params.zeta_compact_obstacles,
         "zeta_pricing_mode": params.zeta_pricing_mode,
         "zeta_dr_ip_time_limit_s": params.zeta_dr_ip_time_limit_s,
+        "zeta_dr_ip_mode": params.zeta_dr_ip_mode,
         "zeta_dr_time_limit_s": params.zeta_dr_time_limit_s,
         "zeta_dr_max_iters": params.zeta_dr_max_iters,
         "dr_ip_wall_s": dr_ip_s,
@@ -1667,6 +2014,63 @@ def _solve_zeta(
         "pricing_worker_peak_rss_bytes": {} if workers is None else workers.worker_peak_rss_bytes,
         "insertion_wall_s": insertion_s,
         "final_ip_wall_s": final_ip_s,
+        "final_ip_threads": final_ip_threads,
+        "final_ip_seeded_rows": master.last_ip_eager_rows,
+        "final_ip_lazy_rows_added": master.last_ip_rounds,
+        "zeta_final_mode": params.zeta_final_mode,
+        "zeta_local_search_time_limit_s": params.zeta_local_search_time_limit_s,
+        "final_opt_wall_s": final_opt_wall_s,
+        "boolean_wall_s": 0.0 if bool_res is None else bool_res.boolean_wall_s,
+        "boolean_search_s": 0.0 if bool_res is None else bool_res.boolean_search_s,
+        "boolean_status": None if bool_res is None else bool_res.boolean_status,
+        "boolean_served": None if bool_res is None else bool_res.boolean_served,
+        "boolean_cost": None if bool_res is None else bool_res.boolean_cost,
+        "boolean_conflicts": 0 if bool_res is None else bool_res.boolean_conflicts,
+        "local_search_wall_s": 0.0 if bool_res is None else bool_res.local_search_wall_s,
+        "local_search_batches": 0 if bool_res is None else bool_res.local_search_batches,
+        "local_search_trials": 0 if bool_res is None else bool_res.local_search_trials,
+        "local_search_stop_reason": None if bool_res is None else bool_res.local_search_stop_reason,
+        "local_search_served": None if bool_res is None else bool_res.served,
+        "local_search_cost": None if bool_res is None else bool_res.objective_cost,
+        "pre_post_dr_cost": pre_post_dr_cost,
+        "pre_post_dr_served": pre_post_dr_served,
+        "post_dr_reference": params.zeta_post_dr_reference,
+        "post_dr_on_better_schedule": params.zeta_post_dr_on_better_schedule,
+        "post_dr_converged": None if post_dr_res is None else bool(post_dr_res.converged),
+        "post_dr_termination_reason": (
+            None if post_dr_res is None else post_dr_res.termination_reason
+        ),
+        "post_dr_rounds": 0 if post_dr_res is None else post_dr_res.rounds_run,
+        "post_dr_persisted_cuts_in": post_dr_persisted_in,
+        "post_dr_total_cuts": 0 if post_dr_res is None else len(post_dr_res.cuts),
+        "post_dr_vcg_s": 0.0 if post_dr_res is None else post_dr_res.vcg_solve_s,
+        "post_dr_ccg_s": 0.0 if post_dr_res is None else post_dr_res.ccg_solve_s,
+        "post_dr_wall_s": post_dr_wall_s,
+        "post_dr_core_revenue": (
+            None if post_dr_res is None else post_dr_res.total_core_revenue
+        ),
+        "post_dr_reference_revenue": (
+            None if post_dr_res is None else post_dr_res.total_reference_revenue
+        ),
+        "post_dr_epsilon": None if post_dr_res is None else post_dr_res.epsilon,
+        "post_dr_certified_max_excess_ub": (
+            None if post_dr_res is None else post_dr_res.certified_max_excess_ub
+        ),
+        "post_dr_final_incumbent_excess": (
+            None if post_dr_res is None else post_dr_res.final_incumbent_excess
+        ),
+        "post_dr_schedule_upgrades": (
+            0 if post_dr_res is None else post_dr_res.schedule_upgrades
+        ),
+        "post_dr_ir_ok": (
+            None if post_dr_res is None else bool(post_dr_res.individual_rationality_ok)
+        ),
+        "post_dr_l2_dist_to_ref": (
+            None if post_dr_res is None else post_dr_res.l2_dist_to_ref
+        ),
+        "post_dr_linf_dist_to_ref": (
+            None if post_dr_res is None else post_dr_res.linf_dist_to_ref
+        ),
         "audit_wall_s": audit_s,
         "elapsed_s": time.monotonic() - started,
         "ip_status": master.last_ip_status,

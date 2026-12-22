@@ -1825,6 +1825,8 @@ class ZetaPricingPool:
         fixed_forbidden: AbstractSet[RowKey],
         known_columns: Mapping[int, Sequence[Column]],
         deadline: float | None = None,
+        *,
+        gain_stop: float | None = None,
     ) -> ZetaObstacleSweepResult:
         """Run parallel obstacle-avoiding searches on requested flights using cached graphs.
 
@@ -1835,6 +1837,7 @@ class ZetaPricingPool:
         - fixed_forbidden (AbstractSet[RowKey]): permanently saturated fixed-load rows.
         - known_columns (Mapping[int, Sequence[Column]]): append-only known columns per flight.
         - deadline (float | None): absolute ``time.perf_counter()`` cutoff.
+        - gain_stop (float | None): optional override for ``zeta_pricing_gain_stop``.
 
         Return
         --------
@@ -1860,6 +1863,7 @@ class ZetaPricingPool:
             known_columns,
             fixed_forbidden,
             deadline,
+            gain_stop=gain_stop,
             obstacle_specs=normalized_specs,
             obstacle_base=base_forbidden,
         )

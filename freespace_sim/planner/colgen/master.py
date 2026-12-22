@@ -24,6 +24,7 @@ from numba import njit
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 from scipy.sparse import csc_matrix, diags
 
+from .gaps import native_backend_ip_gap
 from .network import RowIndex, RowKey
 from .params import ColGenParams
 from .translate import Column
@@ -1016,9 +1017,10 @@ def create_backend(
     # it to that relative-gap API.  Since an optimal RMP revenue lies in
     # [0, N*M], this makes a native stop imply a transformed-cost gap no
     # larger than ``params.ip_gap`` even when transformed cost is near zero.
-    revenue_scale = max(1.0, len(normalized_flight_ids) * params.M)
     kwargs = {
-        "ip_gap": params.ip_gap / revenue_scale,
+        "ip_gap": native_backend_ip_gap(
+            params.ip_gap, None, len(normalized_flight_ids) * params.M
+        ),
         "time_limit_s": params.time_limit_s,
         "seed": seed,
     }

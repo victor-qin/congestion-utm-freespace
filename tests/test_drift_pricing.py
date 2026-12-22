@@ -778,6 +778,8 @@ def test_colgen_params_zeta_dr_validation_and_pickle_backcompat() -> None:
     assert norm_p.zeta_pricing_mode == "day_raghavan"
     assert isinstance(norm_p.zeta_dr_ip_time_limit_s, float) and norm_p.zeta_dr_ip_time_limit_s == 2.0
     assert norm_p.zeta_dr_max_iters == 10
+    spatial_p = ColGenParams(zeta_pricing_mode="DR_SPATIAL")
+    assert spatial_p.zeta_pricing_mode == "dr_spatial"
 
     with pytest.raises(TypeError, match="zeta_pricing_mode"):
         ColGenParams(zeta_pricing_mode=123)  # type: ignore[arg-type]
@@ -1032,10 +1034,191 @@ def test_solve_zeta_day_raghavan_pricing_modes_and_backends(
     assert res.stats["zeta_obstacle_mode"] == obstacle_mode
     assert res.stats["pricing_bound_certified"] is True
     assert res.stats["global_cost_lower_bound"] <= res.stats["objective_cost"] + 1e-5
+    assert res.stats["gap_metric"] == "cost"
+    assert res.stats["ip_gap"] == res.stats["global_integer_gap"]
+    assert res.stats["ip_gap"] == res.stats["global_integer_gap_cost"] == res.stats["ip_gap_cost"]
+    assert math.isfinite(res.stats["ip_gap_revenue"])
+    assert res.stats["ip_gap_met"] is (res.stats["ip_gap"] <= params.ip_gap)
+    assert res.stats["restricted_ip_gap"] == res.stats["restricted_ip_gap_cost"]
+    assert math.isinf(res.stats["lp_gap"]) and math.isinf(res.stats["lp_gap_cost"])
     assert res.stats["history"]
     for entry in res.stats["history"]:
         assert entry["pricing_mode"] == "day_raghavan"
         assert entry["lp_objective"] is None
+        assert entry["lp_gap"] == entry["lp_gap_cost"]
         assert "dr_ip_cost" in entry
         assert "dr_core_revenue" in entry
         assert "dr_sep_lp_objective" in entry
+
+
+def test_dr_spatial_taxed_winner_escape_and_zero_lp_solves() -> None:
+    """Verify dr_spatial blocks contested cells on an undelayed taxed winner, discovers a
+    strictly cheaper conflict-free detour, and executes zero RMP-LP / Separation-LP solves.
+    """
+    from freespace_sim.planner.colgen.day_raghavan import compute_day_raghavan_prices
+    from freespace_sim.planner.colgen.drift_pricing import (
+        extract_rmp_matrix,
+        resolve_selection_indices,
+    )
+    from freespace_sim.planner.colgen.master import RestrictedMaster
+    from freespace_sim.planner.colgen.network import (
+        RowIndex,
+        StaticTerminalCatalog,
+        build_flight_graph,
+    )
+    from freespace_sim.planner.colgen.spatial_diversity import build_dr_spatial_filter_specs
+    from freespace_sim.planner.colgen.zeta import ZetaGraph
+    from freespace_sim.planner.colgen.zeta_pool import build_seed_columns
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(20_000.0, 20_000.0),
+        max_ground_delay_s=20.0,
+        cost_air_lateral_per_s=0.25,
+    )
+
+    def pt(cell: tuple[int, int]):
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x, y, cfg.ground_level_m)
+
+    # F1 and F2 cross at (0, 0). F1 has a cheap spatial detour (0.25x air cost);
+    # F2 must otherwise take ground delay (1.0x cost) or be denied.
+    requests = [
+        FlightRequest(1, pt((-3, 0)), pt((3, 0)), 0.0, 0.0),
+        FlightRequest(2, pt((0, -3)), pt((0, 3)), 0.0, 0.0),
+    ]
+    params = ColGenParams(
+        solver="highs",
+        max_air_overrun_hops=2,
+        time_limit_s=30.0,
+        ip_gap=1e-6,
+        lp_gap=0.0,
+        zeta_pricing_mode="dr_spatial",
+        zeta_parallel_init=False,
+        zeta_detour_ladder_steps=0,
+        zeta_dr_ip_time_limit_s=5.0,
+        zeta_dr_time_limit_s=5.0,
+        zeta_dr_max_iters=15,
+    )
+    opts = ZetaOptions(backend="compiled")
+
+    # Directly verify Round-1 seed-pool classification catches F1 as taxed_only with contested cells.
+    catalog = StaticTerminalCatalog((), cfg)
+    row_index = RowIndex()
+    graphs = {
+        req.flight_id: ZetaGraph(build_flight_graph(req, cfg, catalog, params), cfg, row_index, opts)
+        for req in requests
+    }
+    master = RestrictedMaster((1, 2), row_index, params)
+    pool_by_flight: dict[int, list] = {}
+    for fid, g in graphs.items():
+        cols = list(build_seed_columns(g, params, (), frozenset(), None).columns)
+        master.add_columns(cols)
+        pool_by_flight[fid] = cols
+    init_inc = master.solve_ip(master.complete_selection({}), budget_s=5.0, eager=True)
+    seed_cost = len(requests) * params.M - master.objective_of(init_inc)
+    rmp = extract_rmp_matrix(master, materialize_bindable=True)
+    sel_cols = resolve_selection_indices(master, init_inc)
+    dr_seed = compute_day_raghavan_prices(
+        rmp, sel_cols, reference="zero", on_better_schedule="upgrade", backend="scipy"
+    )
+    plan = build_dr_spatial_filter_specs(
+        master, rmp, dr_seed, graphs, row_index, {}, pool_by_flight, params
+    )
+    taxed_fids = [fid for fid, rec in dr_seed.records.items() if rec.assigned and rec.core_price > 1e-6]
+    assert len(taxed_fids) == 1
+    taxed_fid = taxed_fids[0]
+    assert plan.n_taxed_only == 1
+    assert taxed_fid in plan.specs
+    assert plan.specs[taxed_fid][0].extra_forbidden & plan.base_cols[taxed_fid].claims
+
+    # End-to-end solve_zeta in dr_spatial mode must find the escape detour and drop cost strictly.
+    res = solve_zeta(requests, cfg, (), params, options=opts)
+    assert res.master.is_claim_feasible(res.columns)
+    assert res.stats["violated_rows"] == 0
+    assert res.stats["collision_pair"] is None
+    assert res.stats["zeta_pricing_mode"] == "dr_spatial"
+    assert res.stats["lp_wall_s"] == 0.0
+    assert res.stats["dr_sep_lp_wall_s"] == 0.0
+    assert res.stats["lp_objective"] is None
+    from freespace_sim.planner.colgen.gaps import certified_schedule_gap_stats
+
+    assert res.stats["pricing_bound_certified"] is False
+    assert math.isinf(res.stats["ip_gap"])
+    assert math.isinf(res.stats["global_integer_gap"])
+    assert math.isinf(res.stats["lp_gap"])
+    assert res.stats["ip_gap_met"] is False
+    ext_gap = certified_schedule_gap_stats(
+        res.stats["objective_cost"], 0.0, n_flights=len(requests), benefit=params.M
+    )
+    assert ext_gap["ip_gap"] == pytest.approx(
+        res.stats["objective_cost"] / max(1.0, abs(res.stats["objective_cost"]))
+    )
+    assert res.stats["termination_reason"] == "no_improving_columns"
+    assert res.stats["objective_cost"] < seed_cost - 1e-3
+    assert res.stats["history"][0]["dr_spatial_taxed_only"] == 1
+    assert res.stats["history"][0]["dr_sep_lp_s"] == 0.0
+
+
+@pytest.mark.parametrize("lp_solver", ["gurobi", "highs"])
+def test_dr_spatial_worker_pool_parity_and_claim_feasibility(lp_solver: str) -> None:
+    """Verify serial vs. 2-worker dr_spatial parity, claim feasibility, and zero LP solves."""
+    if lp_solver == "gurobi" and _import_gurobi() is None:
+        pytest.skip("Gurobi backend unavailable")
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(20_000.0, 20_000.0),
+        max_ground_delay_s=8.0,
+        cost_air_lateral_per_s=3.0,
+    )
+
+    def pt(cell: tuple[int, int]):
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x, y, cfg.ground_level_m)
+
+    requests = [
+        FlightRequest(idx + 1, pt(o), pt(d), 0.0, 0.0)
+        for idx, (o, d) in enumerate((
+            ((-3, 0), (3, 0)),
+            ((0, -3), (0, 3)),
+            ((3, 0), (-3, 0)),
+        ))
+    ]
+    from dataclasses import replace
+
+    base_params = ColGenParams(
+        solver=lp_solver,
+        max_air_overrun_hops=3,
+        time_limit_s=45.0,
+        ip_gap=1e-6,
+        lp_gap=0.0,
+        zeta_pricing_mode="dr_spatial",
+        zeta_parallel_init=False,
+        zeta_dr_ip_time_limit_s=5.0,
+        zeta_dr_time_limit_s=5.0,
+        zeta_dr_max_iters=15,
+        n_pricing_workers=0,
+    )
+    res_serial = solve_zeta(
+        requests, cfg, (), base_params,
+        options=ZetaOptions(backend="compiled"),
+    )
+    res_pool = solve_zeta(
+        requests, cfg, (), replace(base_params, n_pricing_workers=2),
+        options=ZetaOptions(backend="compiled"),
+    )
+    for res in (res_serial, res_pool):
+        assert res.master.is_claim_feasible(res.columns)
+        assert res.stats["violated_rows"] == 0
+        assert res.stats["collision_pair"] is None
+        assert res.stats["lp_wall_s"] == 0.0
+        assert res.stats["dr_sep_lp_wall_s"] == 0.0
+        assert res.stats["lp_objective"] is None
+        assert res.stats["pricing_bound_certified"] is False
+    assert math.isclose(
+        res_serial.stats["objective_cost"], res_pool.stats["objective_cost"], abs_tol=1e-6
+    )

@@ -20,6 +20,12 @@ import numpy as np
 from ...config import SimConfig
 from ...types import FlightRequest, OperationalIntent, Terminal, as_terminal
 from ...verify import find_interflight_conflict
+from .gaps import (
+    integer_gap_stats,
+    lp_gap_stats,
+    native_backend_ip_gap,
+    restricted_ip_gap_stats,
+)
 from .master import BackendLpResult, BackendTimeout, RestrictedMaster
 from .network import FlightGraphInfeasible, RowIndex, RowKey, StaticTerminalCatalog, build_flight_graph
 from .objective import cost_model
@@ -28,8 +34,6 @@ from .solver import (
     _ParentHeap,
     _check_dual_rule_backend,
     _real_dual_lp,
-    _relative_cost_gap,
-    _relative_revenue_gap,
     _select_pricing_duals,
 )
 from .translate import Column
@@ -44,9 +48,12 @@ from .zeta_pool import (
     search_label_cap,
 )
 from . import zeta_pool as _zeta_pool_mod
+from .row_tracker import FlightRowTracker
 from .spatial_diversity import (
+    _ingest_obstacle_results,
     _run_obstacle_dispatch,
     build_cg_obstacle_specs,
+    build_dr_spatial_filter_specs,
     run_cg_obstacle_round,
     run_parallel_init_rounds,
 )
@@ -126,37 +133,15 @@ def _keep_incumbent(
     return incumbent
 
 
-def _run_day_raghavan_pricing_step(
+def _run_dr_mip_and_ccg(
     master: RestrictedMaster,
     incumbent: dict[int, Column],
     flight_ids: Sequence[int],
     params: ColGenParams,
     pricing_deadline: float,
-) -> tuple[
-    dict[int, Column],
-    dict[RowKey, float],
-    dict[int, float],
-    float,
-    np.ndarray,
-    float,
-    dict[str, Any],
-]:
-    """Run one bounded RMP MIP, Day-Raghavan CCG (``reference="zero"``), and Separation-LP step.
-
-    Parameters
-    ------------
-    - master (RestrictedMaster): restricted master holding the current column pool.
-    - incumbent (dict[int, Column]): current best claim-feasible integer schedule.
-    - flight_ids (Sequence[int]): ordered flight IDs in the cohort.
-    - params (ColGenParams): solver tolerances and inner-loop Day-Raghavan budgets.
-    - pricing_deadline (float): absolute monotonic deadline for pricing work.
-
-    Return
-    --------
-    - output (tuple): ``(incumbent, row_duals, flight_duals, rmp_dual_objective,
-      obstacle_weights, w_hat, dr_meta)``.
-    """
-    from .day_raghavan import compute_day_raghavan_prices, solve_day_raghavan_separation_lp
+) -> tuple[dict[int, Column], Any, Any, float, str, dict[str, Any]]:
+    """Run one bounded warm-started RMP MIP and ``reference="zero"`` Day-Raghavan CCG step."""
+    from .day_raghavan import compute_day_raghavan_prices
     from .drift_pricing import extract_rmp_matrix, resolve_selection_indices
 
     rem_ip = pricing_deadline - time.monotonic()
@@ -164,9 +149,8 @@ def _run_day_raghavan_pricing_step(
         raise BackendTimeout("pricing deadline reached before Day-Raghavan RMP MIP")
 
     total_benefit = len(flight_ids) * params.M
-    revenue_scale = max(1.0, total_benefit)
     cur_inc_cost = total_benefit - master.objective_of(incumbent)
-    master.backend.ip_gap = params.ip_gap * max(cur_inc_cost, 1.0) / revenue_scale
+    master.backend.ip_gap = native_backend_ip_gap(params.ip_gap, cur_inc_cost, total_benefit)
 
     ip_started = time.monotonic()
     try:
@@ -211,6 +195,62 @@ def _run_day_raghavan_pricing_step(
             master.last_ip_optimal = False
             master.last_ip_objective = new_w
 
+    w_hat = master.objective_of(incumbent)
+    dr_meta: dict[str, Any] = {
+        "dr_ip_welfare": w_hat,
+        "dr_ip_cost": total_benefit - w_hat,
+        "dr_ip_s": ip_s,
+        "dr_ccg_s": dr_ccg_s,
+        "dr_sep_lp_s": 0.0,
+        "dr_rounds": dr_res.rounds_run,
+        "dr_converged": dr_res.converged,
+        "dr_termination_reason": dr_res.termination_reason,
+        "dr_core_revenue": dr_res.total_core_revenue,
+        "dr_epsilon": dr_res.epsilon,
+        "dr_schedule_upgrades": dr_res.schedule_upgrades,
+        "dr_sep_lp_objective": None,
+        "dr_sep_lp_status": None,
+        "dr_active_columns": 0,
+        "dr_bindable_rows": 0,
+    }
+    return incumbent, rmp, dr_res, w_hat, dr_backend, dr_meta
+
+
+def _run_day_raghavan_pricing_step(
+    master: RestrictedMaster,
+    incumbent: dict[int, Column],
+    flight_ids: Sequence[int],
+    params: ColGenParams,
+    pricing_deadline: float,
+) -> tuple[
+    dict[int, Column],
+    dict[RowKey, float],
+    dict[int, float],
+    float,
+    np.ndarray,
+    float,
+    dict[str, Any],
+]:
+    """Run one bounded RMP MIP, Day-Raghavan CCG (``reference="zero"``), and Separation-LP step.
+
+    Parameters
+    ------------
+    - master (RestrictedMaster): restricted master holding the current column pool.
+    - incumbent (dict[int, Column]): current best claim-feasible integer schedule.
+    - flight_ids (Sequence[int]): ordered flight IDs in the cohort.
+    - params (ColGenParams): solver tolerances and inner-loop Day-Raghavan budgets.
+    - pricing_deadline (float): absolute monotonic deadline for pricing work.
+
+    Return
+    --------
+    - output (tuple): ``(incumbent, row_duals, flight_duals, rmp_dual_objective,
+      obstacle_weights, w_hat, dr_meta)``.
+    """
+    from .day_raghavan import solve_day_raghavan_separation_lp
+
+    incumbent, rmp, dr_res, w_hat, dr_backend, dr_meta = _run_dr_mip_and_ccg(
+        master, incumbent, flight_ids, params, pricing_deadline
+    )
     rem_sep = pricing_deadline - time.monotonic()
     if rem_sep <= 0.0:
         raise BackendTimeout("pricing deadline reached before Day-Raghavan separation LP")
@@ -220,24 +260,13 @@ def _run_day_raghavan_pricing_step(
         time_limit_s=rem_sep,
         backend=dr_backend,
     )
-    w_hat = master.objective_of(incumbent)
-    dr_meta: dict[str, Any] = {
-        "dr_ip_welfare": w_hat,
-        "dr_ip_cost": total_benefit - w_hat,
-        "dr_ip_s": ip_s,
-        "dr_ccg_s": dr_ccg_s,
+    dr_meta.update({
         "dr_sep_lp_s": sep_lp.solve_s,
-        "dr_rounds": dr_res.rounds_run,
-        "dr_converged": dr_res.converged,
-        "dr_termination_reason": dr_res.termination_reason,
-        "dr_core_revenue": dr_res.total_core_revenue,
-        "dr_epsilon": dr_res.epsilon,
-        "dr_schedule_upgrades": dr_res.schedule_upgrades,
         "dr_sep_lp_objective": sep_lp.dual_sep_objective,
         "dr_sep_lp_status": sep_lp.status,
         "dr_active_columns": sep_lp.active_cols,
         "dr_bindable_rows": sep_lp.bindable_rows,
-    }
+    })
     return (
         incumbent,
         sep_lp.row_duals,
@@ -247,6 +276,33 @@ def _run_day_raghavan_pricing_step(
         w_hat,
         dr_meta,
     )
+
+
+def _run_dr_spatial_master_step(
+    master: RestrictedMaster,
+    incumbent: dict[int, Column],
+    flight_ids: Sequence[int],
+    params: ColGenParams,
+    pricing_deadline: float,
+) -> tuple[dict[int, Column], Any, Any, float, dict[str, Any]]:
+    """Run one dual-free RMP MIP and Day-Raghavan CCG step without any LP solve.
+
+    Parameters
+    ------------
+    - master (RestrictedMaster): restricted master holding the current column pool.
+    - incumbent (dict[int, Column]): current best claim-feasible integer schedule.
+    - flight_ids (Sequence[int]): ordered flight IDs in the cohort.
+    - params (ColGenParams): solver tolerances and inner-loop Day-Raghavan budgets.
+    - pricing_deadline (float): absolute monotonic deadline for pricing work.
+
+    Return
+    --------
+    - output (tuple): ``(incumbent, rmp, dr_res, w_hat, dr_meta)``.
+    """
+    incumbent, rmp, dr_res, w_hat, _dr_backend, dr_meta = _run_dr_mip_and_ccg(
+        master, incumbent, flight_ids, params, pricing_deadline
+    )
+    return incumbent, rmp, dr_res, w_hat, dr_meta
 
 
 def _settled(result: ZetaPricingResult, epsilon: float) -> bool:
@@ -553,7 +609,8 @@ def _solve_zeta(
     fixed_loads = Counter(row for claims in fixed_claims for row in frozenset(claims))
     master = RestrictedMaster(flight_ids, row_index, params, fixed_loads=fixed_loads)
     is_dr_pricing = params.zeta_pricing_mode == "day_raghavan"
-    if is_dr_pricing:
+    is_dr_spatial = params.zeta_pricing_mode == "dr_spatial"
+    if is_dr_pricing or is_dr_spatial:
         dual_rule: str | None = None
     else:
         use_min_norm = (
@@ -602,6 +659,8 @@ def _solve_zeta(
     dr_rounds_total = dr_upgrades_total = 0
     round_w_hat = 0.0
     round_dr_meta: dict[str, Any] = {}
+    dr_rmp: Any = None
+    dr_res: Any = None
     global_upper = len(flight_ids) * params.M
     lp_objective: float | None = None
     real_dual_lp: BackendLpResult | None = None
@@ -754,6 +813,198 @@ def _solve_zeta(
             if time.monotonic() >= pricing_deadline:
                 termination = "time_limit"
                 break
+            if is_dr_spatial:
+                if not lp_current:
+                    try:
+                        (
+                            incumbent,
+                            dr_rmp,
+                            dr_res,
+                            round_w_hat,
+                            round_dr_meta,
+                        ) = _run_dr_spatial_master_step(
+                            master, incumbent, flight_ids, params, pricing_deadline
+                        )
+                    except BackendTimeout:
+                        termination = "dr_time_limit"
+                        break
+                    lp_current = True
+                    dual_selection = "dr_spatial"
+                    dual_selection_status = round_dr_meta["dr_termination_reason"]
+                    dual_selection_s = 0.0
+                    dr_ip_s += round_dr_meta["dr_ip_s"]
+                    dr_ccg_s += round_dr_meta["dr_ccg_s"]
+                    dr_rounds_total += round_dr_meta["dr_rounds"]
+                    dr_upgrades_total += round_dr_meta["dr_schedule_upgrades"]
+                    step_dr_meta = round_dr_meta
+                else:
+                    dual_selection_s = 0.0
+                    step_dr_meta = {
+                        **round_dr_meta,
+                        "dr_ip_s": 0.0,
+                        "dr_ccg_s": 0.0,
+                        "dr_sep_lp_s": 0.0,
+                        "dr_rounds": 0,
+                        "dr_schedule_upgrades": 0,
+                    }
+                round_gain_stop = _round_gain_stop(params, iteration)
+                if (
+                    prev_no_proposal_gain_stop is not None
+                    and round_gain_stop >= prev_no_proposal_gain_stop
+                ):
+                    round_gain_stop = params.zeta_pricing_gain_stop
+                prep_started = time.monotonic()
+                spatial_plan = build_dr_spatial_filter_specs(
+                    master, dr_rmp, dr_res, graphs, row_index, fixed_loads, pool_by_flight, params,
+                )
+                preparation_s = time.monotonic() - prep_started
+                sweep_started = time.monotonic()
+                obs_results, sweep_failure = _run_obstacle_dispatch(
+                    spatial_plan.specs,
+                    spatial_plan.base_forbidden,
+                    forbidden,
+                    graphs,
+                    pool_by_flight,
+                    params,
+                    workers,
+                    pricing_deadline,
+                    gain_stop=round_gain_stop,
+                )
+                insert_started = time.monotonic()
+                added, obs_exp = _ingest_obstacle_results(
+                    obs_results,
+                    graphs,
+                    master,
+                    pool_by_flight,
+                    seen,
+                    forbidden,
+                    params,
+                    is_real_pool=is_real_pool,
+                )
+                insertion_s += time.monotonic() - insert_started
+                sweep_s = time.monotonic() - sweep_started
+                pricing_s += sweep_s
+                total_expanded += obs_exp
+                obs_gen = sum(obs_res.generated for _, obs_res in obs_results)
+                total_generated += obs_gen
+                best_tracker = FlightRowTracker(row_index, fixed_loads=fixed_loads)
+                for fid, col in incumbent.items():
+                    if best_tracker.can_accept(col):
+                        best_tracker.set_flight(fid, col)
+                for fid, obs_res in obs_results:
+                    for pcol in obs_res.primary_columns:
+                        if (
+                            pcol is not None
+                            and pcol in seen
+                            and best_tracker.can_accept(pcol, ignore_flight=fid)
+                        ):
+                            cur = best_tracker._flight_column.get(fid)
+                            if cur is None or pcol.delay_s < cur.delay_s - 1e-9:
+                                best_tracker.set_flight(fid, pcol)
+                if obs_results:
+                    incumbent = _keep_incumbent(
+                        master, incumbent, master.complete_selection(best_tracker.columns()),
+                    )
+                dr_gain_bound_searches = sum(
+                    obs_res.reason == "gain_bound" for _, obs_res in obs_results
+                )
+                dr_capped_searches = sum(
+                    not obs_res.complete and obs_res.reason != "gain_bound"
+                    for _, obs_res in obs_results
+                )
+                flight_pricing = [
+                    {
+                        "flight_id": fid,
+                        "task_s": obs_res.wall_s,
+                        "expanded": obs_res.expanded,
+                        "generated": obs_res.generated,
+                        "complete": obs_res.complete,
+                        "reason": obs_res.reason,
+                    }
+                    for fid, obs_res in obs_results
+                ]
+                lp_current = added == 0
+                if added > 0:
+                    prev_no_proposal_gain_stop = None
+                history.append({
+                    "iteration": iteration,
+                    "pricing_mode": params.zeta_pricing_mode,
+                    "lp_objective": None,
+                    "dual_selection": dual_selection,
+                    "dual_selection_status": dual_selection_status,
+                    "dual_selection_s": dual_selection_s,
+                    "dual_objective": math.nan,
+                    "raw_upper_bound": None,
+                    "upper_bound": global_upper,
+                    "lp_cost": None,
+                    "global_cost_lower_bound": len(flight_ids) * params.M - global_upper,
+                    "pricing_s": sweep_s,
+                    "new_columns": added,
+                    "extra_columns": 0,
+                    "detour_ladder_columns": 0,
+                    "gain_stop": round_gain_stop,
+                    "max_reduced_cost_upper_bound": 0.0,
+                    "pricing_complete": False,
+                    "lp_gap": math.inf,
+                    "lp_gap_cost": math.inf,
+                    "lp_gap_revenue": math.inf,
+                    "gap_metric": params.gap_metric,
+                    "early_return_searches": 0,
+                    "no_improvement_searches": sum(
+                        obs_res.reason == "no_improvement" for _, obs_res in obs_results
+                    ),
+                    "merge_allowance_searches": 0,
+                    "gain_bound_searches": dr_gain_bound_searches,
+                    "capped_searches": dr_capped_searches,
+                    "max_search_generated": max(
+                        (obs_res.generated for _, obs_res in obs_results), default=0
+                    ),
+                    "search_statuses": {fid: obs_res.reason for fid, obs_res in obs_results},
+                    "flight_pricing": flight_pricing,
+                    "sweep_failure": sweep_failure,
+                    "history_pruned": 0,
+                    "history_expired_rows": 0,
+                    "history_comparisons": 0,
+                    "bound_build_s": 0.0,
+                    "bound_table_states": 0,
+                    "bound_lookups": 0,
+                    "bound_pruned": 0,
+                    "queued_destination_checks": 0,
+                    "queued_destination_check_s": 0.0,
+                    "endpoint_dp_checks": 0,
+                    "endpoint_dp_stops": 0,
+                    "endpoint_dp_handoffs": 0,
+                    "endpoint_dp_s": 0.0,
+                    "cg_obstacle_wall_s": 0.0,
+                    "cg_obstacle_task_s": sum(obs_res.wall_s for _, obs_res in obs_results),
+                    "cg_obstacle_preparation_s": preparation_s,
+                    "cg_obstacle_selected": 0,
+                    "cg_obstacle_flights": 0,
+                    "cg_obstacle_views": 0,
+                    "cg_obstacle_columns": 0,
+                    "cg_obstacle_expanded": 0,
+                    "cg_obstacle_failure": None,
+                    "dr_spatial_satisfied": spatial_plan.n_satisfied,
+                    "dr_spatial_unassigned": spatial_plan.n_unassigned,
+                    "dr_spatial_delayed_zero_tax": spatial_plan.n_delayed_zero_tax,
+                    "dr_spatial_taxed_only": spatial_plan.n_taxed_only,
+                    "dr_spatial_delayed_and_taxed": spatial_plan.n_delayed_and_taxed,
+                    "dr_spatial_taxed_uncontested_skipped": spatial_plan.n_taxed_uncontested_skipped,
+                    "dr_spatial_flights": len(spatial_plan.specs),
+                    "dr_spatial_views": sum(len(v) for v in spatial_plan.specs.values()),
+                    "dr_spatial_preparation_s": preparation_s,
+                    **step_dr_meta,
+                })
+                if sweep_failure is not None:
+                    termination = "pricing_" + sweep_failure
+                    break
+                if added == 0:
+                    if round_gain_stop > params.zeta_pricing_gain_stop and dr_gain_bound_searches > 0:
+                        prev_no_proposal_gain_stop = round_gain_stop
+                        continue
+                    termination = "no_improving_columns"
+                    break
+                continue
             if not lp_current:
                 lp_started = time.monotonic()
                 if is_dr_pricing:
@@ -977,13 +1228,16 @@ def _solve_zeta(
                 real_dual_lp = None
                 prev_no_proposal_gain_stop = None
             # Use the same scales and selected metric as DP, preserving incomplete-search bounds.
-            lp_gap_cost = lp_gap_revenue = math.inf
-            if pricing_bound_certified:
-                anchor_cost = len(flight_ids) * params.M - anchor_objective
-                lower_cost = len(flight_ids) * params.M - global_upper
-                lp_gap_cost = _relative_cost_gap(anchor_cost, lower_cost)
-                lp_gap_revenue = _relative_revenue_gap(global_upper, anchor_objective)
-            lp_gap = lp_gap_revenue if params.gap_metric == "revenue" else lp_gap_cost
+            iter_lp_gaps = lp_gap_stats(
+                global_upper,
+                anchor_objective,
+                len(flight_ids) * params.M,
+                gap_metric=params.gap_metric,
+                certified=pricing_bound_certified,
+            )
+            lp_gap = iter_lp_gaps["lp_gap"]
+            lp_gap_cost = iter_lp_gaps["lp_gap_cost"]
+            lp_gap_revenue = iter_lp_gaps["lp_gap_revenue"]
             history_entry = {
                 "iteration": iteration,
                 "pricing_mode": params.zeta_pricing_mode,
@@ -1116,7 +1370,7 @@ def _solve_zeta(
         # LP consistently whether this pool needed a fresh LP or kept its last one.
         master.last_row_duals = dict(real_dual_lp.row_duals)
         master.last_flight_duals = dict(real_dual_lp.flight_duals)
-    if not is_dr_pricing and not lp_current and time.monotonic() < pricing_deadline:
+    if not (is_dr_pricing or is_dr_spatial) and not lp_current and time.monotonic() < pricing_deadline:
         lp_started = time.monotonic()
         master.materialize_bindable_rows()
         master.backend.time_limit_s = max(1e-6, pricing_deadline - time.monotonic())
@@ -1180,9 +1434,10 @@ def _solve_zeta(
     final_started = time.monotonic()
     master.backend.time_limit_s = params.time_limit_s
     total_benefit = len(flight_ids) * params.M
-    revenue_scale = max(1.0, total_benefit)
-    master.backend.ip_gap = params.ip_gap * max(pre_ip_incumbent_cost, 1.0) / revenue_scale
-    if is_dr_pricing and lp_current and bool(master.last_ip_optimal):
+    master.backend.ip_gap = native_backend_ip_gap(
+        params.ip_gap, pre_ip_incumbent_cost, total_benefit
+    )
+    if (is_dr_pricing or is_dr_spatial) and lp_current and bool(master.last_ip_optimal):
         master.set_heuristic(incumbent)
         final_ip_s = 0.0
     elif time.monotonic() < deadline:
@@ -1225,13 +1480,11 @@ def _solve_zeta(
         None if ip_bound is None or not math.isfinite(ip_bound)
         else len(flight_ids) * params.M - ip_bound
     )
-    restricted_ip_gap = (
-        None if ip_bound is None or not math.isfinite(ip_bound)
-        else (
-            _relative_revenue_gap(ip_bound, master.objective_of(incumbent))
-            if params.gap_metric == "revenue"
-            else _relative_cost_gap(cost, ip_cost_lower)
-        )
+    restricted_ip_gap_fields = restricted_ip_gap_stats(
+        ip_bound,
+        master.objective_of(incumbent),
+        total_benefit,
+        gap_metric=params.gap_metric,
     )
     stats: dict[str, Any] = {
         "termination_reason": termination,
@@ -1246,12 +1499,21 @@ def _solve_zeta(
         "upper_bound": global_upper,
         "global_bound_valid": True,
         "global_cost_lower_bound": lower,
-        "global_integer_gap": (
-            _relative_revenue_gap(global_upper, master.objective_of(incumbent))
-            if params.gap_metric == "revenue" else _relative_cost_gap(cost, lower)
+        **lp_gap_stats(
+            global_upper,
+            lp_objective,
+            total_benefit,
+            gap_metric=params.gap_metric,
+            certified=pricing_bound_certified,
         ),
-        "global_integer_gap_cost": _relative_cost_gap(cost, lower),
-        "global_integer_gap_revenue": _relative_revenue_gap(global_upper, master.objective_of(incumbent)),
+        **integer_gap_stats(
+            global_upper,
+            master.objective_of(incumbent),
+            total_benefit,
+            gap_metric=params.gap_metric,
+            ip_gap_threshold=params.ip_gap,
+            certified=pricing_bound_certified,
+        ),
         "gap_metric": params.gap_metric,
         "lp_cost": None if lp_objective is None else len(flight_ids) * params.M - lp_objective,
         "objective_cost": cost,
@@ -1354,7 +1616,7 @@ def _solve_zeta(
         "ip_optimal": master.last_ip_optimal,
         "ip_setup_s": master.last_ip_setup_s,
         "ip_trajectory": master.last_ip_trajectory,
-        "restricted_ip_gap": restricted_ip_gap,
+        **restricted_ip_gap_fields,
         "restricted_ip_cost_lower_bound": ip_cost_lower,
         "collision_pair": conflict,
         "violated_rows": 0,

@@ -392,14 +392,15 @@ def run_batch(
     # callers grep, so answers to a different question -- "how converged is this really, and
     # where did the wall go" -- go here instead of destabilising it.
     log.info(
-        "colgen detail: gap_metric=%s lp_gap_revenue=%s lp_gap_cost=%s ip_gap_revenue=%s "
-        "greedy_s=%s pricing_wall_s=%s",
+        "colgen detail: gap_metric=%s lp_gap_revenue=%s lp_gap_cost=%s "
+        "ip_gap_cost=%s ip_gap_revenue=%s greedy_s=%s pricing_wall_s=%s",
         stats.get("gap_metric", "unknown"),
         stats.get("lp_gap_revenue", "unknown"),
         # The cost-scale gap is logged beside the revenue one deliberately: with M an
         # artificial big-M the revenue gap can read as converged while this one is still
         # enormous, and only printing the first hides that entirely.
         stats.get("lp_gap_cost", "unknown"),
+        stats.get("ip_gap_cost", "unknown"),
         stats.get("ip_gap_revenue", "unknown"),
         stats.get("initial_greedy_elapsed_s", "unknown"),
         stats.get("pricing_wall_s", "unknown"),

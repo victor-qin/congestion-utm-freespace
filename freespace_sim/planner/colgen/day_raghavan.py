@@ -58,6 +58,8 @@ class CoreConstraintCut:
     - retained_baseline_welfare (float): sum of baseline route values ``sum_{f in W intersect C} v_{r_hat_f}``.
     - rhs (float): right-hand side ``W(C) - sum_{f in W intersect C} v_{r_hat_f}`` of
       ``sum_{f in W \\ C} p_f + epsilon >= rhs``.
+    - coalition_col_indices (tuple[int, ...]): sorted ``rmp`` column indices selected by the
+      separating blocking coalition ``C``.
     """
 
     round_idx: int
@@ -66,6 +68,7 @@ class CoreConstraintCut:
     coalition_welfare: float
     retained_baseline_welfare: float
     rhs: float
+    coalition_col_indices: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1554,6 +1557,7 @@ def compute_day_raghavan_prices(
                                 coalition_welfare=old_cut.coalition_welfare,
                                 retained_baseline_welfare=ret,
                                 rhs=new_rhs,
+                                coalition_col_indices=old_cut.coalition_col_indices,
                             )
                         )
                 cuts = reprojected
@@ -1591,6 +1595,7 @@ def compute_day_raghavan_prices(
                             coalition_welfare=coalition_welfare,
                             retained_baseline_welfare=retained_welfare,
                             rhs=cut_rhs,
+                            coalition_col_indices=tuple(sorted(int(c) for c in chosen.tolist())),
                         )
                     )
 
@@ -1748,6 +1753,7 @@ def compute_day_raghavan_prices(
                 coalition_welfare=coalition_welfare,
                 retained_baseline_welfare=retained_welfare,
                 rhs=cut_rhs,
+                coalition_col_indices=tuple(sorted(int(c) for c in chosen.tolist())),
             )
         )
 

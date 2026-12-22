@@ -334,14 +334,15 @@ class ColGenParams:
     zeta_br_overlap: bool = False
     # Send one compressed, pre-indexed reservation snapshot per worker sweep.
     zeta_compact_obstacles: bool = False
-    # Zeta dual pricing policy: "lp" (default RMP-LP duals) or "day_raghavan"
-    # (per-round warm-started RMP MIP + reference="zero" Day-Raghavan CCG + Separation-LP duals).
+    # Zeta dual pricing policy: "lp" (default RMP-LP duals), "day_raghavan"
+    # (per-round warm-started RMP MIP + reference="zero" Day-Raghavan CCG + Separation-LP duals),
+    # or "dr_spatial" (dual-free Day-Raghavan dissatisfied-flight obstacle filter).
     zeta_pricing_mode: str = "lp"
-    # Per-round warm-started RMP MIP solve budget (seconds) in "day_raghavan" pricing mode.
+    # Per-round warm-started RMP MIP solve budget (seconds) in Day-Raghavan pricing modes.
     zeta_dr_ip_time_limit_s: float = 5.0
-    # Per-round Day-Raghavan CCG wall-clock budget (seconds) in "day_raghavan" pricing mode.
+    # Per-round Day-Raghavan CCG wall-clock budget (seconds) in Day-Raghavan pricing modes.
     zeta_dr_time_limit_s: float = 10.0
-    # Per-round Day-Raghavan CCG iteration cap in "day_raghavan" pricing mode.
+    # Per-round Day-Raghavan CCG iteration cap in Day-Raghavan pricing modes.
     zeta_dr_max_iters: int = 25
 
     def __setstate__(self, state: list[object]) -> None:
@@ -796,8 +797,8 @@ class ColGenParams:
         if not isinstance(self.zeta_pricing_mode, str):
             raise TypeError("zeta_pricing_mode must be a string")
         pricing_mode = self.zeta_pricing_mode.lower()
-        if pricing_mode not in {"lp", "day_raghavan"}:
-            raise ValueError("zeta_pricing_mode must be 'lp' or 'day_raghavan'")
+        if pricing_mode not in {"lp", "day_raghavan", "dr_spatial"}:
+            raise ValueError("zeta_pricing_mode must be 'lp', 'day_raghavan', or 'dr_spatial'")
         object.__setattr__(self, "zeta_pricing_mode", pricing_mode)
         for name in ("zeta_dr_ip_time_limit_s", "zeta_dr_time_limit_s"):
             value = getattr(self, name)

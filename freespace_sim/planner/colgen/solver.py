@@ -26,6 +26,15 @@ import numpy as np
 
 from ...config import SimConfig
 from ...types import FlightRequest, as_terminal
+from .gaps import (
+    integer_gap_stats,
+    lp_gap_stats,
+    native_backend_ip_gap,
+    relative_cost_gap,
+    relative_revenue_gap,
+    restricted_ip_gap_stats,
+    select_gap,
+)
 from .objective import DELAY_MODEL, CostModel, cost_model
 from .network import (
     FlightGraph,
@@ -819,43 +828,8 @@ def _emptiest_airspace_duals(
     return nudged, math.fsum(increase), len(increase)
 
 
-def _relative_revenue_gap(upper_bound: float, rmp_value: float) -> float:
-    """The paper's gap, equations (10) and (11): ``(UB - RMP) / RMP``.
-
-    Measured on the maximize objective, whose scale includes ``n * M``.  That
-    normalization is the whole difference from :func:`_relative_cost_gap`: the same
-    absolute slack reads as a tiny fraction of revenue here but a large fraction of cost
-    there, for the identical solution.  The paper's thresholds (0.01% for the LP, 0.1% for
-    the heuristic) are calibrated against this revenue scale.
-    """
-
-    if not math.isfinite(upper_bound) or not math.isfinite(rmp_value):
-        return math.inf
-    # Test the numerator before the scale.  A bound that coincides with the RMP has
-    # closed, and that is true at any scale including zero -- which is reachable here,
-    # because a one-flight master whose only column exactly consumes its benefit prices
-    # out at objective 0.  Dividing first would report that tight bound as `inf`.
-    absolute = max(0.0, upper_bound - rmp_value)
-    if absolute <= 0.0:
-        return 0.0
-    denominator = abs(rmp_value)
-    if denominator <= 0.0:
-        return math.inf
-    return absolute / denominator
-
-
-def _relative_cost_gap(cost_upper_bound: float, cost_lower_bound: float) -> float:
-    """Return a relative minimization gap in transformed delay currency.
-
-    Master revenue includes the large per-flight benefit ``M``.  Normalizing a
-    gap by that revenue would make a few seconds of delay look converged.  The
-    equivalent minimization objective charges delay to selected flights and
-    ``M`` to an omitted flight; its scale is the one the configured gaps mean.
-    """
-
-    if not math.isfinite(cost_upper_bound) or not math.isfinite(cost_lower_bound):
-        return math.inf
-    return max(0.0, cost_upper_bound - cost_lower_bound) / max(1.0, abs(cost_upper_bound))
+_relative_revenue_gap = relative_revenue_gap
+_relative_cost_gap = relative_cost_gap
 
 
 def _integer_gap_stats(
@@ -867,17 +841,14 @@ def _integer_gap_stats(
     that diagnostic separate, and use the pricing bound on every result path.
     """
 
-    revenue_gap = _relative_revenue_gap(upper_bound, objective)
-    cost_gap = _relative_cost_gap(total_benefit - objective, total_benefit - upper_bound)
-    gap = revenue_gap if params.gap_metric == "revenue" else cost_gap
-    return {
-        "global_integer_gap": gap,
-        "global_integer_gap_cost": cost_gap,
-        "global_integer_gap_revenue": revenue_gap,
-        "ip_gap": gap,
-        "ip_gap_met": gap <= params.ip_gap,
-        "ip_gap_revenue": revenue_gap,
-    }
+    return integer_gap_stats(
+        upper_bound,
+        objective,
+        total_benefit,
+        gap_metric=params.gap_metric,
+        ip_gap_threshold=params.ip_gap,
+        certified=math.isfinite(upper_bound),
+    )
 
 
 def _loads_for(
@@ -1078,15 +1049,16 @@ def _pre_master_timeout_result(
             "upper_bound": math.inf,
             "cost_upper_bound": math.inf,
             "cost_lower_bound": -math.inf,
-            "lp_gap": math.inf,
+            **lp_gap_stats(
+                math.inf, None, heuristic_cost,
+                gap_metric=params.gap_metric, certified=False,
+            ),
             "heuristic_objective": 0.0,
             "heuristic_cost": heuristic_cost,
             # The full path's gap and timing keys, at the values a pre-master timeout
             # actually implies.  `batch.run_batch` reads five of these by name; a missing
             # one logged as "unknown" on exactly the run whose cost you most want to see.
             "gap_metric": params.gap_metric,
-            "lp_gap_revenue": math.inf,
-            "lp_gap_cost": math.inf,
             "heuristic_gap_revenue": math.inf,
             "heuristic_gap_cost": math.inf,
             **_integer_gap_stats(math.inf, 0.0, heuristic_cost, params),
@@ -1115,7 +1087,9 @@ def _pre_master_timeout_result(
             "ip_upper_bound": None,
             "ip_cost_lower_bound": None,
             "ip_cost_upper_bound": None,
-            "restricted_ip_gap": None,
+            **restricted_ip_gap_stats(
+                None, None, heuristic_cost, gap_metric=params.gap_metric
+            ),
             "ip_status": "time_limit_skipped",
             "ip_optimal": None,
             "ip_skipped": True,
@@ -1367,12 +1341,12 @@ class ColGenSolver:
                     "upper_bound": 0.0,
                     "cost_upper_bound": 0.0,
                     "cost_lower_bound": 0.0,
-                    "lp_gap": 0.0,
+                    **lp_gap_stats(
+                        0.0, 0.0, 0.0, gap_metric=params.gap_metric, certified=True
+                    ),
                     "heuristic_objective": 0.0,
                     "heuristic_cost": 0.0,
                     "gap_metric": params.gap_metric,
-                    "lp_gap_revenue": 0.0,
-                    "lp_gap_cost": 0.0,
                     "heuristic_gap_revenue": 0.0,
                     "heuristic_gap_cost": 0.0,
                     **_integer_gap_stats(0.0, 0.0, 0.0, params),
@@ -1402,7 +1376,7 @@ class ColGenSolver:
                     "ip_upper_bound": None,
                     "ip_cost_lower_bound": None,
                     "ip_cost_upper_bound": None,
-                    "restricted_ip_gap": None,
+                    **restricted_ip_gap_stats(None, None, 0.0, gap_metric=params.gap_metric),
                     "ip_status": "skipped",
                     "ip_optimal": None,
                     "ip_skipped": True,
@@ -2217,8 +2191,8 @@ class ColGenSolver:
                 iteration_ip_info = {}
                 if pricing_complete and params.iteration_ip_time_limit_s > 0.0:
                     incumbent_cost = total_benefit - _selection_objective(best_heuristic, params.M)
-                    master.backend.ip_gap = (
-                        params.ip_gap * max(incumbent_cost, 1.0) / max(1.0, total_benefit)
+                    master.backend.ip_gap = native_backend_ip_gap(
+                        params.ip_gap, incumbent_cost, total_benefit
                     )
                     rows_before_ip = len(master.materialized_rows)
                     ip_round_started = time.monotonic()
@@ -2291,10 +2265,10 @@ class ColGenSolver:
                 heuristic_gap_revenue = _relative_revenue_gap(
                     last_upper_bound, heuristic_objective
                 )
-                if params.gap_metric == "revenue":
-                    lp_gap, heuristic_gap = lp_gap_revenue, heuristic_gap_revenue
-                else:
-                    lp_gap, heuristic_gap = lp_gap_cost, heuristic_gap_cost
+                lp_gap = select_gap(lp_gap_cost, lp_gap_revenue, params.gap_metric)
+                heuristic_gap = select_gap(
+                    heuristic_gap_cost, heuristic_gap_revenue, params.gap_metric
+                )
 
                 if pricing_complete:
                     lp_objectives.append(last_lp_objective)
@@ -2489,7 +2463,9 @@ class ColGenSolver:
         ip_upper_bound: float | None = None
         ip_cost_lower_bound: float | None = None
         ip_cost_upper_bound: float | None = None
-        restricted_ip_gap: float | None = None
+        restricted_ip_gap_fields = restricted_ip_gap_stats(
+            None, None, total_benefit, gap_metric=params.gap_metric
+        )
         ip_elapsed_s = 0.0
         ip_status = "skipped"
         ip_optimal: bool | None = None
@@ -2518,8 +2494,9 @@ class ColGenSolver:
             # `max(..., 1.0)` keeps the conservative value when cost is genuinely tiny,
             # which is the case the original conversion was protecting.
             incumbent_cost = total_benefit - _selection_objective(incumbent, params.M)
-            revenue_scale = max(1.0, total_benefit)
-            master.backend.ip_gap = params.ip_gap * max(incumbent_cost, 1.0) / revenue_scale
+            master.backend.ip_gap = native_backend_ip_gap(
+                params.ip_gap, incumbent_cost, total_benefit
+            )
             # Timed because it was the one unattributed block left in the solve, and "the
             # IP is slow" is a hypothesis that needs a number before anyone acts on it: a
             # converged pool can spend nearly all its wall in pricing and almost none here.
@@ -2542,10 +2519,8 @@ class ColGenSolver:
             # fields are calculated below from the final schedule after repair.
             if ip_upper_bound is not None:
                 ip_cost_lower_bound = total_benefit - ip_upper_bound
-                restricted_ip_gap = (
-                    _relative_revenue_gap(ip_upper_bound, ip_objective)
-                    if params.gap_metric == "revenue"
-                    else _relative_cost_gap(ip_cost_upper_bound, ip_cost_lower_bound)
+                restricted_ip_gap_fields = restricted_ip_gap_stats(
+                    ip_upper_bound, ip_objective, total_benefit, gap_metric=params.gap_metric
                 )
             ip_status = master.last_ip_status or "unknown"
             ip_optimal = master.last_ip_optimal
@@ -2761,28 +2736,12 @@ class ColGenSolver:
             "upper_bound": last_upper_bound,
             "cost_upper_bound": total_benefit - last_lp_objective,
             "cost_lower_bound": final_cost_lower_bound,
-            "lp_gap": (
-                (
-                    _relative_revenue_gap(last_upper_bound, last_lp_objective)
-                    if params.gap_metric == "revenue"
-                    else _relative_cost_gap(
-                        total_benefit - last_lp_objective, final_cost_lower_bound
-                    )
-                )
-                if math.isfinite(last_lp_objective)
-                else math.inf
-            ),
-            "lp_gap_revenue": (
-                _relative_revenue_gap(last_upper_bound, last_lp_objective)
-                if math.isfinite(last_lp_objective)
-                else math.inf
-            ),
-            "lp_gap_cost": (
-                _relative_cost_gap(
-                    total_benefit - last_lp_objective, final_cost_lower_bound
-                )
-                if math.isfinite(last_lp_objective)
-                else math.inf
+            **lp_gap_stats(
+                last_upper_bound,
+                last_lp_objective,
+                total_benefit,
+                gap_metric=params.gap_metric,
+                certified=math.isfinite(last_upper_bound),
             ),
             # The heuristic gap on both scales, for the same reason the LP's is reported on
             # both: `gap_metric` decides which one gates, and a run that stopped on
@@ -2805,7 +2764,7 @@ class ColGenSolver:
             "ip_upper_bound": ip_upper_bound,
             "ip_cost_lower_bound": ip_cost_lower_bound,
             "ip_cost_upper_bound": ip_cost_upper_bound,
-            "restricted_ip_gap": restricted_ip_gap,
+            **restricted_ip_gap_fields,
             "ip_status": ip_status,
             "ip_optimal": ip_optimal,
             "ip_skipped": ip_skipped,

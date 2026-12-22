@@ -2,6 +2,20 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
+- 2026-12-22T02:45Z [CODE/TOOL] Two Day-Raghavan and gap-reporting pitfalls to preserve across PRs:
+  (1) `ColGenSolver` must keep its `ip_skipped` gate pinned to `heuristic_gap_cost` even when
+  `gap_metric="revenue"`, because revenue-normalized gaps scale as `O(1/(|F|*M))` and prematurely
+  skip the final MIP at large `M`; meanwhile, uncertified `solve_zeta` runs
+  (`pricing_bound_certified=False`, e.g., `dr_spatial`) must keep `global_cost_lower_bound == 0.0`
+  while reporting `math.inf` / `ip_gap_met=False` on relative gap fields.
+  (2) Dual-free `dr_spatial` obstacle views must re-forbid baseline route rows contested by
+  Day-Raghavan blocking coalitions or active rival columns (`v_tilde > 0`) for taxed winners
+  (`p_f^DR > 0`) rather than exempting all of `base_cols[fid].claims` (which immediately returns
+  `r_hat_f` unchanged), and must classify taxed flights above `_DR_SPATIAL_PRICE_TOL = 1e-3` so
+  barrier-QP zero residuals do not dispatch uncontested flights.
+  Files: `freespace_sim/planner/colgen/{gaps,solver,zeta_solver,spatial_diversity}.py`,
+  `tests/{test_colgen_review_fixes,test_drift_pricing}.py`.
+
 - 2026-12-14T01:32Z [CODE/TOOL] Round-trip colgen itineraries (`FlightGraph.return_graph`) carry
   four invariants that any receding-horizon, GPU, or Zeta round-trip extension must preserve:
   (1) `return_graph` widens `latest_departure_step` to accommodate delayed outbound arrivals while

@@ -153,6 +153,14 @@ def test_imported_seeds_are_repriced_for_the_active_objective(objective, stale_c
 
 @pytest.mark.parametrize("metric", ["cost", "revenue"])
 def test_global_integer_gap_does_not_use_the_restricted_ip_bound(metric):
+    from freespace_sim.planner.colgen.gaps import (
+        integer_gap_stats,
+        lp_gap_stats,
+        restricted_ip_gap_stats,
+    )
+    from freespace_sim.planner.colgen.params import ColGenParams
+
+    assert ColGenParams().gap_metric == "cost"
     cfg = _cfg(flight_levels_m=(30.0,), max_ground_delay_s=16.0)
     data = [((-2, -2), (3, 2), 4), ((-5, -5), (-3, -5), 0),
             ((-5, 2), (1, 3), 8), ((0, -5), (-5, -1), 4),
@@ -162,15 +170,45 @@ def test_global_integer_gap_does_not_use_the_restricted_ip_bound(metric):
         max_air_overrun_hops=1, max_iterations=1, gap_metric=metric,
     ))
     stats = result.stats
+    total_benefit = len(requests) * 10000.0
     revenue = stats["master_objective"]
-    cost = len(requests) * 10000.0 - revenue
+    cost = total_benefit - revenue
     cost_gap = (cost - stats["cost_lower_bound"]) / max(1.0, abs(cost))
     revenue_gap = (stats["upper_bound"] - revenue) / abs(revenue)
     assert stats["ip_optimal"] is True
     assert stats["restricted_ip_gap"] == pytest.approx(0.0)
+    assert stats["restricted_ip_gap_cost"] == pytest.approx(0.0)
+    assert stats["restricted_ip_gap_revenue"] == pytest.approx(0.0)
     assert stats["global_integer_gap_cost"] == pytest.approx(cost_gap)
     assert stats["global_integer_gap_revenue"] == pytest.approx(revenue_gap)
     assert stats["ip_gap"] == pytest.approx(cost_gap if metric == "cost" else revenue_gap)
+    assert stats["ip_gap_cost"] == pytest.approx(cost_gap)
+    assert stats["ip_gap_revenue"] == pytest.approx(revenue_gap)
+    assert stats["lp_gap"] == pytest.approx(stats[f"lp_gap_{metric}"])
+    assert stats["lp_gap"] == pytest.approx(
+        lp_gap_stats(
+            stats["upper_bound"],
+            stats["final_lp_objective"],
+            total_benefit,
+            gap_metric=metric,
+        )["lp_gap"]
+    )
+    assert stats["restricted_ip_gap"] == pytest.approx(
+        restricted_ip_gap_stats(
+            stats["ip_upper_bound"],
+            stats["ip_objective"],
+            total_benefit,
+            gap_metric=metric,
+        )["restricted_ip_gap"]
+    )
+    assert stats["ip_gap"] == pytest.approx(
+        integer_gap_stats(
+            stats["upper_bound"],
+            revenue,
+            total_benefit,
+            gap_metric=metric,
+        )["ip_gap"]
+    )
     assert stats["ip_gap"] > 0.1
     assert stats["ip_gap_met"] is False
 

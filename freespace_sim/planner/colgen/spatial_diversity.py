@@ -28,15 +28,19 @@ from .objective import cost_model
 from .params import ColGenParams
 from .row_tracker import FlightRowTracker
 from .translate import Column
-from .zeta import ZetaGraph, _column, _route, synthesize_shifted_columns
+from .zeta import ZetaGraph, _column, _route, price_zeta, synthesize_shifted_columns
 
 if TYPE_CHECKING:
+    from .day_raghavan import DayRaghavanResult
+    from .drift_pricing import RmpMatrix
     from .zeta_pool import ZetaPricingPool
 
 
 _INIT_JACOBI_ROUNDS: int = 3
 _CG_OBSTACLE_BUDGET: int = 88
 _OBSTACLE_MAX_EXPANSIONS: int = 8_000
+_DR_SPATIAL_MAX_EXPANSIONS: int = 8_000
+_DR_SPATIAL_PRICE_TOL: float = 1e-3
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,10 +52,19 @@ class ObstacleView:
     - exempt_rows (frozenset[RowKey]): base-sweep rows subtracted for this flight.
     - extra_forbidden (frozenset[RowKey]): additional space-time hotspot cells blocked for
       this view.
+    - pi_f (float | None): optional payoff cutoff for zero-dual ``price_zeta`` pruning
+      (``reduced_cost = (M - delay_s) - pi_f > epsilon``); ``None`` runs unpruned ``search()``.
+    - fallback_extra_forbidden (frozenset[RowKey]): optional relaxed ``extra_forbidden`` set
+      retried when the primary cutoff view finds no new improving column.
+    - fallback_exempt_rows (frozenset[RowKey]): base-sweep rows subtracted when running the
+      relaxed fallback view.
     """
 
     exempt_rows: frozenset[RowKey] = frozenset()
     extra_forbidden: frozenset[RowKey] = frozenset()
+    pi_f: float | None = None
+    fallback_extra_forbidden: frozenset[RowKey] = frozenset()
+    fallback_exempt_rows: frozenset[RowKey] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -489,11 +502,19 @@ def price_obstacle_views(
         endpoint_dp_table_handoff=False,
         max_expansions=new_max_exp,
     )
-    graph.options = obs_opts
-    if rt is not None:
-        from .zeta_round_trip import price_round_trip_zeta
-
-        rt.options = obs_opts
+    dr_max_exp = (
+        _DR_SPATIAL_MAX_EXPANSIONS
+        if prev_options.max_expansions is None
+        else min(prev_options.max_expansions, _DR_SPATIAL_MAX_EXPANSIONS)
+    )
+    dr_opts = replace(
+        prev_options,
+        early_return=True,
+        target_cutoff=True,
+        endpoint_dp_check=False,
+        endpoint_dp_table_handoff=False,
+        max_expansions=dr_max_exp,
+    )
     try:
         for view in views:
             if deadline is not None and time.perf_counter() >= deadline:
@@ -506,7 +527,101 @@ def price_obstacle_views(
                 view.exempt_rows,
                 view.extra_forbidden,
             )
+            if view.pi_f is not None:
+                graph.options = dr_opts
+                if rt is not None:
+                    rt.options = dr_opts
+                pi_val = float(view.pi_f)
+
+                def _run_dr_view(
+                    view_forb: frozenset[RowKey],
+                ) -> tuple[Column | None, list[Column], str, bool]:
+                    nonlocal expanded, generated, complete, reason
+                    priced = price_zeta(
+                        graph,
+                        {},
+                        pi_val,
+                        params,
+                        known_columns=tuple(cur_known),
+                        forbidden_rows=view_forb,
+                        deadline=deadline,
+                    )
+                    expanded += priced.expanded
+                    generated += priced.generated
+                    if priced.reason == "deadline":
+                        complete = False
+                        reason = "deadline"
+                    elif not priced.complete and reason != "deadline":
+                        complete = False
+                        reason = priced.reason
+                    raw_cands = (
+                        (() if priced.column is None else (priced.column,))
+                        + priced.extra_columns
+                        + priced.shifted_columns
+                    )
+                    improving: list[Column] = []
+                    for cand in raw_cands:
+                        if not cand.claims.isdisjoint(view_forb):
+                            continue
+                        rc = model.reduced_cost(
+                            benefit=params.M,
+                            cost=cand.delay_s,
+                            dual_cost=0.0,
+                            pi_f=pi_val,
+                        )
+                        if rc > params.epsilon:
+                            improving.append(cand)
+                    best_imp = min(
+                        improving,
+                        key=lambda c: (c.delay_s, c.departure_step, _spatial_corridor_key(c)),
+                        default=None,
+                    )
+                    return best_imp, improving, priced.reason, priced.complete
+
+                best_imp, improving_cands, v_reason, _ = _run_dr_view(local_forb)
+                added_for_view = 0
+                for cand in improving_cands:
+                    ckey = _col_identity_key(cand)
+                    if ckey not in seen_keys:
+                        seen_keys.add(ckey)
+                        new_columns.append(cand)
+                        cur_known.append(cand)
+                        if rt is None:
+                            cur_known_routes.append(_route(cand))
+                        added_for_view += 1
+                if (
+                    added_for_view == 0
+                    and view.fallback_extra_forbidden
+                    and v_reason != "deadline"
+                    and (deadline is None or time.perf_counter() < deadline)
+                ):
+                    fb_forb = obs_index.local_forbidden_for(
+                        graph,
+                        view.fallback_exempt_rows,
+                        view.fallback_extra_forbidden,
+                    )
+                    if fb_forb != local_forb:
+                        fb_best, fb_cands, _, _ = _run_dr_view(fb_forb)
+                        if best_imp is None or (
+                            fb_best is not None and fb_best.delay_s < best_imp.delay_s - 1e-9
+                        ):
+                            best_imp = fb_best
+                        for cand in fb_cands:
+                            ckey = _col_identity_key(cand)
+                            if ckey not in seen_keys:
+                                seen_keys.add(ckey)
+                                new_columns.append(cand)
+                                cur_known.append(cand)
+                                if rt is None:
+                                    cur_known_routes.append(_route(cand))
+                primaries.append(best_imp)
+                continue
+
+            graph.options = obs_opts
             if rt is not None:
+                from .zeta_round_trip import price_round_trip_zeta
+
+                rt.options = obs_opts
                 res_rt = price_round_trip_zeta(
                     graph,
                     rt,
@@ -627,6 +742,8 @@ def _run_obstacle_dispatch(
     params: ColGenParams,
     workers: ZetaPricingPool | None,
     mono_deadline: float,
+    *,
+    gain_stop: float | None = None,
 ) -> tuple[tuple[tuple[int, ZetaObstacleResult], ...], str | None]:
     """Execute one obstacle-avoiding sweep in parallel via ``workers`` or serially.
 
@@ -640,6 +757,7 @@ def _run_obstacle_dispatch(
     - params (ColGenParams): objective and search controls.
     - workers (ZetaPricingPool | None): persistent worker pool, or ``None`` for serial.
     - mono_deadline (float): absolute ``time.monotonic()`` solve pricing deadline.
+    - gain_stop (float | None): optional override for ``zeta_pricing_gain_stop``.
 
     Return
     --------
@@ -655,10 +773,14 @@ def _run_obstacle_dispatch(
             fixed_forbidden,
             pool_by_flight,
             _perf_deadline(mono_deadline),
+            gain_stop=gain_stop,
         )
         return sweep.results, sweep.failure
 
     obs_index = SweepObstacleIndex(base_forbidden, fixed_forbidden)
+    step_params = (
+        params if gain_stop is None else replace(params, zeta_pricing_gain_stop=gain_stop)
+    )
     serial_results: list[tuple[int, ZetaObstacleResult]] = []
     failure: str | None = None
     for fid in sorted(specs):
@@ -668,7 +790,7 @@ def _run_obstacle_dispatch(
         res = price_obstacle_views(
             graphs[fid],
             specs[fid],
-            params,
+            step_params,
             known_columns=pool_by_flight.get(fid, ()),
             base_forbidden=base_forbidden,
             fixed_forbidden=fixed_forbidden,
@@ -1504,6 +1626,204 @@ def build_cg_obstacle_specs(
 
     return ObstaclePlan(
         {fid: tuple(vlist) for fid, vlist in views_by_fid.items()}, base_forbidden, base_cols,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DrSpatialFilterPlan:
+    """Dissatisfied-flight obstacle views and counts for one dual-free Day-Raghavan round.
+
+    Attributes
+    ------------
+    - specs (dict[int, tuple[ObstacleView, ...]]): per-flight cutoff obstacle views.
+    - base_forbidden (frozenset[RowKey]): saturated rows of the baseline allocation ``x_hat``.
+    - base_cols (dict[int, Column]): baseline served columns from ``dr_result``.
+    - n_satisfied (int): flights with ``u_f^DR >= v_f^max - epsilon`` skipped with zero search.
+    - n_unassigned (int): unassigned flights searched at ``pi_f = 0.0``.
+    - n_delayed_zero_tax (int): delayed winners with ``p_f^DR <= epsilon`` searched against
+      ``x_hat_{-f}``.
+    - n_taxed_only (int): undelayed taxed winners given a blocking-row escape view.
+    - n_delayed_and_taxed (int): delayed taxed winners given escape and/or faster-route views.
+    - n_taxed_uncontested_skipped (int): taxed winners with no directly contested baseline row
+      whose escape view was omitted.
+    """
+
+    specs: dict[int, tuple[ObstacleView, ...]]
+    base_forbidden: frozenset[RowKey]
+    base_cols: dict[int, Column]
+    n_satisfied: int
+    n_unassigned: int
+    n_delayed_zero_tax: int
+    n_taxed_only: int
+    n_delayed_and_taxed: int
+    n_taxed_uncontested_skipped: int
+
+
+def build_dr_spatial_filter_specs(
+    master: RestrictedMaster,
+    rmp: RmpMatrix,
+    dr_result: DayRaghavanResult,
+    graphs: Mapping[int, ZetaGraph],
+    row_index: RowIndex,
+    fixed_loads: Mapping[RowKey, int],
+    pool_by_flight: Mapping[int, Sequence[Column]],
+    params: ColGenParams,
+) -> DrSpatialFilterPlan:
+    """Build zero-dual cutoff obstacle views for flights dissatisfied under Day-Raghavan.
+
+    Parameters
+    ------------
+    - master (RestrictedMaster): master holding columns referenced by ``rmp`` and ``dr_result``.
+    - rmp (RmpMatrix): extracted master matrix matching the columns used for ``dr_result``.
+    - dr_result (DayRaghavanResult): baseline integer selection, prices, surpluses, and cuts.
+    - graphs (Mapping[int, ZetaGraph]): flight graphs eligible for spatial filtering.
+    - row_index (RowIndex): capacity authority for cell and terminal rows.
+    - fixed_loads (Mapping[RowKey, int]): fixed row occupancies outside this cohort.
+    - pool_by_flight (Mapping[int, Sequence[Column]]): known pool columns per flight.
+    - params (ColGenParams): benefit ``M`` and numerical tolerance ``epsilon``.
+
+    Return
+    --------
+    - output (DrSpatialFilterPlan): dissatisfied-flight views, base obstacles, and counts.
+    """
+    base_tracker = FlightRowTracker(row_index, fixed_loads=fixed_loads)
+    for col_idx in dr_result.selected_col_indices:
+        col = master._columns[int(col_idx)]
+        base_tracker.set_flight(col.flight_id, col)
+    base_forbidden = base_tracker.saturated_rows()
+    base_cols = base_tracker.columns()
+
+    eps = params.epsilon
+    # Ignore sub-millisecond barrier-QP residuals from reference="zero" during classification.
+    dr_tol = max(eps, _DR_SPATIAL_PRICE_TOL)
+    u_by_fid: dict[int, float] = {}
+    taxed_fids: set[int] = set()
+    for fid, rec in dr_result.records.items():
+        if rec.assigned:
+            u_by_fid[fid] = max(0.0, float(rec.recognized_surplus))
+            if rec.core_price > dr_tol and fid in base_cols and fid in graphs:
+                taxed_fids.add(fid)
+        else:
+            u_by_fid[fid] = 0.0
+
+    contested_rows_by_fid: defaultdict[int, set[RowKey]] = defaultdict(set)
+    if taxed_fids:
+        # Source A: rows claimed by Day-Raghavan blocking coalitions excluding taxed flight f.
+        for cut in dr_result.cuts:
+            if cut.rhs <= 1e-7 or not cut.coalition_col_indices:
+                continue
+            excl_taxed = [fid for fid in cut.excluded_served_flight_ids if fid in taxed_fids]
+            if not excl_taxed:
+                continue
+            cut_claims: set[RowKey] = set()
+            for c_idx in cut.coalition_col_indices:
+                cut_claims.update(master._columns[int(c_idx)].claims)
+            if not cut_claims:
+                continue
+            for fid in excl_taxed:
+                contested_rows_by_fid[fid].update(base_cols[fid].claims & cut_claims)
+
+        # Source B: rows on r_hat_f contested by active rival columns (v_tilde > 1e-7).
+        n_cols = int(rmp.objectives.size)
+        row_flights = base_tracker._row_flights
+        for c_idx in range(n_cols):
+            f_pos = int(rmp.col_flight_idx[c_idx])
+            if f_pos < 0:
+                continue
+            rival_fid = int(rmp.flight_ids[f_pos])
+            v_tilde = float(rmp.objectives[c_idx]) - u_by_fid.get(rival_fid, 0.0)
+            if v_tilde <= 1e-7:
+                continue
+            for row in master._columns[c_idx].claims:
+                holders = row_flights.get(row)
+                if not holders or rival_fid in holders:
+                    continue
+                for fid in holders:
+                    if fid in taxed_fids:
+                        contested_rows_by_fid[fid].add(row)
+
+    specs: dict[int, tuple[ObstacleView, ...]] = {}
+    n_satisfied = 0
+    n_unassigned = 0
+    n_delayed_zero_tax = 0
+    n_taxed_only = 0
+    n_delayed_and_taxed = 0
+    n_taxed_uncontested_skipped = 0
+
+    for fid in sorted(graphs):
+        cols = pool_by_flight.get(fid)
+        min_c = min((c.delay_s for c in cols), default=0.0)
+        v_max = params.M - min_c
+        rec = dr_result.records.get(fid)
+        if rec is None or not rec.assigned:
+            n_unassigned += 1
+            specs[fid] = (ObstacleView(exempt_rows=frozenset(), pi_f=0.0),)
+            continue
+
+        u_f = max(0.0, float(rec.recognized_surplus))
+        if u_f >= v_max - dr_tol:
+            n_satisfied += 1
+            continue
+
+        p_f = max(0.0, float(rec.core_price))
+        route_cost = float(rec.route_cost)
+        v_hat = float(rec.route_value)
+        is_taxed = p_f > dr_tol
+        is_delayed = route_cost > min_c + dr_tol
+        exempt_f = base_tracker.exempt_rows_for(fid)
+
+        if not is_taxed:
+            n_delayed_zero_tax += 1
+            specs[fid] = (ObstacleView(exempt_rows=exempt_f, pi_f=v_hat),)
+            continue
+
+        k_exact = frozenset(contested_rows_by_fid.get(fid, ()))
+        views_list: list[ObstacleView] = []
+        if k_exact:
+            graph = graphs[fid]
+            origin_cells = tuple(cell for _oi, cell, _st in graph.origins)
+            dest_cells = tuple(cell for _di, cell in graph.destinations)
+            k_interior = frozenset(
+                row
+                for row in k_exact
+                if row[0] == "cell"
+                and min(hex_distance((row[1], row[2]), oc) for oc in origin_cells) > 2
+                and min(hex_distance((row[1], row[2]), dc) for dc in dest_cells) > 2
+            )
+            has_fb = 0 < len(k_interior) < len(k_exact)
+            views_list.append(
+                ObstacleView(
+                    exempt_rows=frozenset(exempt_f - k_exact),
+                    extra_forbidden=k_exact,
+                    pi_f=u_f,
+                    fallback_extra_forbidden=k_interior if has_fb else frozenset(),
+                    fallback_exempt_rows=frozenset(exempt_f - k_interior) if has_fb else frozenset(),
+                )
+            )
+            if is_delayed:
+                n_delayed_and_taxed += 1
+                views_list.append(ObstacleView(exempt_rows=exempt_f, pi_f=v_hat))
+            else:
+                n_taxed_only += 1
+        else:
+            n_taxed_uncontested_skipped += 1
+            if is_delayed:
+                n_delayed_and_taxed += 1
+                views_list.append(ObstacleView(exempt_rows=exempt_f, pi_f=v_hat))
+
+        if views_list:
+            specs[fid] = tuple(views_list)
+
+    return DrSpatialFilterPlan(
+        specs=specs,
+        base_forbidden=base_forbidden,
+        base_cols=base_cols,
+        n_satisfied=n_satisfied,
+        n_unassigned=n_unassigned,
+        n_delayed_zero_tax=n_delayed_zero_tax,
+        n_taxed_only=n_taxed_only,
+        n_delayed_and_taxed=n_delayed_and_taxed,
+        n_taxed_uncontested_skipped=n_taxed_uncontested_skipped,
     )
 
 

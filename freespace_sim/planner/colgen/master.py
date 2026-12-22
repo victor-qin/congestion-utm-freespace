@@ -22,7 +22,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 from numba import njit
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
-from scipy.sparse import csc_matrix, diags
+from scipy.sparse import csc_matrix, csr_matrix, diags, vstack
 
 from .gaps import native_backend_ip_gap
 from .network import RowIndex, RowKey
@@ -126,7 +126,12 @@ class LpBackend(Protocol):
 
     def solve_lp(self) -> BackendLpResult: ...
 
-    def solve_ip(self, warm_start: np.ndarray | None = None) -> BackendIpResult: ...
+    def solve_ip(
+        self,
+        warm_start: np.ndarray | None = None,
+        *,
+        lexicographic: bool = False,
+    ) -> BackendIpResult: ...
 
 
 def _env_int(name: str, default: int) -> int:
@@ -198,6 +203,16 @@ def gurobi_threads() -> int:
     cores = _available_cores()
     default = min(cores, _GUROBI_THREAD_CAP) if cores >= _MIN_THREADED_CORES else 1
     return _env_int("COLGEN_GUROBI_THREADS", default)
+
+
+def gurobi_final_ip_threads() -> int:
+    """``Threads`` for the final integer MIP after pricing workers have closed.
+
+    Reads ``COLGEN_FINAL_IP_THREADS`` when set, otherwise falls back to
+    :func:`gurobi_threads` so local shared runs and default SuperCloud runs stay unchanged.
+    """
+
+    return _env_int("COLGEN_FINAL_IP_THREADS", gurobi_threads())
 
 
 def gurobi_lp_method() -> tuple[int, int]:
@@ -457,13 +472,20 @@ class HighsBackend:
         x = np.clip(np.asarray(result.x, dtype=float), 0.0, 1.0)
         return BackendLpResult(float(-result.fun), flight_duals, row_duals, x)
 
-    def solve_ip(self, warm_start: np.ndarray | None = None) -> BackendIpResult:
+    def solve_ip(
+        self,
+        warm_start: np.ndarray | None = None,
+        *,
+        lexicographic: bool = False,
+    ) -> BackendIpResult:
         """Solve the binary MIP cold (SciPy/HiGHS has no MIP start) and return the incumbent.
 
         Parameters
         ------------
-        - warm_start (np.ndarray | None): validated for shape only, then ignored --
-          ``scipy.optimize.milp`` takes no incumbent.
+        - warm_start (np.ndarray | None): validated for shape only in standard mode; in
+          ``lexicographic=True`` mode, a feasible full-coverage warm start skips Phase 1.
+        - lexicographic (bool): if True, first maximize served positive-objective flights,
+          then maximize welfare subject to that cardinality floor.
 
         Return
         --------
@@ -477,6 +499,8 @@ class HighsBackend:
             raise ValueError("MIP warm start has the wrong number of columns")
         if not self._objectives:
             return BackendIpResult(0.0, np.empty(0, dtype=float), 0.0, "optimal", True)
+        if lexicographic:
+            return self._solve_ip_lexicographic(warm_start)
 
         matrix, rhs = self._matrix()
         constraint = LinearConstraint(matrix, -np.inf, rhs)
@@ -516,6 +540,126 @@ class HighsBackend:
         bound = max(objective, bound)
         status = "optimal" if optimal else f"status_{result.status}"
         return BackendIpResult(objective, x, bound, status, optimal)
+
+    def _solve_ip_lexicographic(self, warm_start: np.ndarray | None) -> BackendIpResult:
+        """Solve two-phase max-cardinality then max-welfare MIP using SciPy/HiGHS.
+
+        Parameters
+        ------------
+        - warm_start (np.ndarray | None): optional binary vector checked for feasibility.
+
+        Return
+        --------
+        - output (BackendIpResult): incumbent, globally valid upper bound, status, and optimality.
+        """
+        obj_arr = np.asarray(self._objectives, dtype=float)
+        pos_mask = obj_arr > 0.0
+        pos_indices = np.flatnonzero(pos_mask)
+        if pos_indices.size == 0:
+            return BackendIpResult(0.0, np.zeros(obj_arr.size, dtype=float), 0.0, "optimal", True)
+
+        matrix, rhs = self._matrix()
+        n_usable_flights = len({self._column_flights[int(i)] for i in pos_indices.tolist()})
+        started = time.perf_counter()
+        ws: np.ndarray | None = None
+        k_warm = -1
+        if warm_start is not None:
+            cand_ws = np.rint(np.clip(np.asarray(warm_start, dtype=float), 0.0, 1.0))
+            if np.all(matrix @ cand_ws <= rhs + 1e-6):
+                ws = cand_ws
+                k_warm = int(round(float(ws[pos_mask].sum())))
+
+        if ws is not None and k_warm >= n_usable_flights:
+            x1 = ws
+            k_star = k_warm
+            p1_opt = True
+        else:
+            p1_limit = max(1e-6, 0.5 * float(self.time_limit_s))
+            res1 = milp(
+                c=-pos_mask.astype(float),
+                integrality=np.ones(obj_arr.size, dtype=np.uint8),
+                bounds=Bounds(0.0, 1.0),
+                constraints=LinearConstraint(matrix, -np.inf, rhs),
+                options={
+                    "disp": False,
+                    "presolve": True,
+                    "mip_rel_gap": 0.0,
+                    "time_limit": p1_limit,
+                },
+            )
+            x1_cand = (
+                np.rint(np.clip(np.asarray(res1.x, dtype=float), 0.0, 1.0))
+                if res1.x is not None and np.all(np.isfinite(res1.x))
+                else None
+            )
+            k_p1 = int(round(float(x1_cand[pos_mask].sum()))) if x1_cand is not None else -1
+            if x1_cand is None and ws is None:
+                if res1.status == 1:
+                    return BackendIpResult(
+                        0.0,
+                        np.zeros(obj_arr.size, dtype=float),
+                        math.inf,
+                        "time_limit_no_incumbent",
+                        False,
+                    )
+                raise RuntimeError(f"HiGHS Phase-1 MIP failed (status {res1.status}): {res1.message}")
+            if x1_cand is not None and (ws is None or k_p1 >= k_warm):
+                x1 = x1_cand
+                k_star = k_p1
+            else:
+                assert ws is not None
+                x1 = ws
+                k_star = k_warm
+            p1_opt = bool((res1.success and res1.status == 0) or k_star >= n_usable_flights)
+
+        rem_p2 = max(1e-6, float(self.time_limit_s) - (time.perf_counter() - started))
+        if k_star > 0:
+            floor_row = csc_matrix((-pos_mask.astype(float)).reshape(1, -1))
+            mat2 = vstack([matrix, floor_row], format="csc")
+            rhs2 = np.concatenate([rhs, np.array([-float(k_star)], dtype=float)])
+        else:
+            mat2 = matrix
+            rhs2 = rhs
+        res2 = milp(
+            c=-obj_arr,
+            integrality=np.ones(obj_arr.size, dtype=np.uint8),
+            bounds=Bounds(0.0, 1.0),
+            constraints=LinearConstraint(mat2, -np.inf, rhs2),
+            options={
+                "disp": False,
+                "presolve": True,
+                "mip_rel_gap": self.ip_gap,
+                "time_limit": rem_p2,
+            },
+        )
+        if res2.x is not None and np.all(np.isfinite(res2.x)):
+            x2 = np.rint(np.clip(np.asarray(res2.x, dtype=float), 0.0, 1.0))
+            if int(round(float(x2[pos_mask].sum()))) >= k_star:
+                x_best = x2
+                p2_opt = bool(res2.success and res2.status == 0)
+                raw_b = getattr(res2, "mip_dual_bound", None)
+                raw_p2_bound = -float(raw_b) if raw_b is not None else math.inf
+                if not math.isfinite(raw_p2_bound):
+                    raw_p2_bound = float(np.dot(obj_arr, x_best)) if p2_opt else math.inf
+                raw_status = "optimal" if p2_opt else f"status_{res2.status}"
+            else:
+                x_best = x1
+                p2_opt = False
+                raw_p2_bound = math.inf
+                raw_status = f"status_{res2.status}"
+        else:
+            x_best = x1
+            p2_opt = False
+            raw_p2_bound = math.inf
+            raw_status = f"status_{res2.status}"
+
+        objective = float(np.dot(obj_arr, x_best))
+        max_pos_obj = float(np.max(obj_arr[pos_mask]))
+        smaller_card_ub = float(max(0, k_star - 1)) * max_pos_obj
+        global_bound = max(objective, raw_p2_bound, smaller_card_ub) if p1_opt else math.inf
+        is_opt = bool(p1_opt and p2_opt and smaller_card_ub <= objective + 1e-6)
+        status = "optimal" if is_opt else (raw_status if raw_status != "optimal" else "lex_optimal_card")
+        return BackendIpResult(objective, x_best, global_bound, status, is_opt)
 
 
 class _GurobiUnavailable(RuntimeError):
@@ -596,6 +740,7 @@ class GurobiBackend:
         self._capacity_rows: dict[RowKey, object] = {}
         self._variables: list[object] = []
         self._objectives: list[float] = []
+        self._variable_flights: list[int] = []
         model.update()
 
     def add_column(
@@ -654,6 +799,7 @@ class GurobiBackend:
         )
         self._variables.append(variable)
         self._objectives.append(value)
+        self._variable_flights.append(flight_id)
 
     def add_row(
         self,
@@ -898,13 +1044,20 @@ class GurobiBackend:
             return BackendDualSelection("OFF_OPTIMAL_FACE", selection.dual_objective)
         return selection
 
-    def solve_ip(self, warm_start: np.ndarray | None = None) -> BackendIpResult:
+    def solve_ip(
+        self,
+        warm_start: np.ndarray | None = None,
+        *,
+        lexicographic: bool = False,
+    ) -> BackendIpResult:
         """Solve the binary MIP with the recorded warm start and return the incumbent.
 
         Parameters
         ------------
         - warm_start (np.ndarray | None): per-column MIP start; ``None`` leaves starts
           undefined.
+        - lexicographic (bool): if True, run two-phase max-cardinality then max-welfare
+          optimization with adaptive ``NoRelHeurTime`` on large pools.
 
         Return
         --------
@@ -916,6 +1069,8 @@ class GurobiBackend:
             warm_start = np.asarray(warm_start, dtype=float)
             if warm_start.shape != (len(self._variables),):
                 raise ValueError("MIP warm start has the wrong number of columns")
+        if lexicographic:
+            return self._solve_ip_lexicographic(warm_start)
         for index, variable in enumerate(self._variables):
             variable.VType = self._gp.GRB.BINARY
             variable.UB = 1.0
@@ -982,6 +1137,188 @@ class GurobiBackend:
         optimal = self._model.Status == self._gp.GRB.OPTIMAL
         status = "optimal" if optimal else f"status_{self._model.Status}"
         return BackendIpResult(objective, x, max(objective, bound), status, optimal)
+
+    def _solve_ip_lexicographic(self, warm_start: np.ndarray | None) -> BackendIpResult:
+        """Solve two-phase max-cardinality then max-welfare MIP in place and restore model state.
+
+        Parameters
+        ------------
+        - warm_start (np.ndarray | None): optional per-column binary MIP start.
+
+        Return
+        --------
+        - output (BackendIpResult): incumbent, globally valid upper bound, status, and optimality.
+        """
+        if not self._variables:
+            return BackendIpResult(0.0, np.empty(0, dtype=float), 0.0, "optimal", True)
+        obj_arr = np.asarray(self._objectives, dtype=float)
+        pos_mask = obj_arr > 0.0
+        pos_indices = np.flatnonzero(pos_mask).tolist()
+        if not pos_indices:
+            return BackendIpResult(0.0, np.zeros(len(self._variables), dtype=float), 0.0, "optimal", True)
+
+        grb = self._gp.GRB
+        model = self._model
+        usable_flights = {self._variable_flights[i] for i in pos_indices}
+        n_usable_flights = len(usable_flights)
+        warm_vec = (
+            np.rint(np.clip(warm_start, 0.0, 1.0)) if warm_start is not None else None
+        )
+        warm_served = int(round(float(warm_vec[pos_mask].sum()))) if warm_vec is not None else 0
+        total_budget = max(1e-6, float(self.time_limit_s))
+        started = time.perf_counter()
+        card_constr = None
+        pinned_flight_ids: list[int] = []
+        is_large_pool = len(self._capacity_rows) > 200_000 or n_usable_flights > 500
+        self.last_ip_trajectory = ()
+
+        try:
+            for index, variable in enumerate(self._variables):
+                variable.VType = grb.BINARY
+                variable.UB = 1.0
+                variable.Start = grb.UNDEFINED if warm_vec is None else float(warm_vec[index])
+
+            skip_p1 = False
+            if warm_vec is not None and warm_served >= n_usable_flights:
+                model.update()
+                constrs = model.getConstrs()
+                rhs_all = np.asarray(model.getAttr("RHS", constrs), dtype=float)
+                if np.all(model.getA() @ warm_vec <= rhs_all + 1e-6):
+                    skip_p1 = True
+
+            if skip_p1:
+                assert warm_vec is not None
+                x1 = warm_vec
+                k_star = warm_served
+                p1_optimal = True
+            else:
+                for index, variable in enumerate(self._variables):
+                    variable.Obj = 1.0 if pos_mask[index] else 0.0
+                p1_budget = max(1e-3, min(total_budget * 0.6, total_budget))
+                model.Params.Method = -1
+                model.Params.Crossover = -1
+                model.Params.MIPFocus = 1
+                model.Params.MIPGap = 0.0
+                model.Params.BestObjStop = float(n_usable_flights) - 0.5
+                model.Params.TimeLimit = p1_budget
+                model.Params.NoRelHeurTime = (
+                    0.8 * p1_budget if (is_large_pool and p1_budget >= 2.0) else 0.0
+                )
+                model.update()
+                model.optimize()
+                if model.SolCount < 1:
+                    if model.Status == grb.TIME_LIMIT:
+                        return BackendIpResult(
+                            0.0,
+                            np.zeros(len(self._variables), dtype=float),
+                            math.inf,
+                            "time_limit_no_incumbent",
+                            False,
+                        )
+                    raise RuntimeError(
+                        f"Gurobi Phase-1 MIP found no incumbent (status {model.Status})"
+                    )
+                x1 = np.rint(
+                    np.clip(np.asarray([v.X for v in self._variables], dtype=float), 0.0, 1.0)
+                )
+                k_star = int(round(float(x1[pos_mask].sum())))
+                p1_optimal = (model.Status == grb.OPTIMAL) or (k_star >= n_usable_flights)
+
+            # Phase 2: optimize original welfare objective at fixed cardinality floor k_star.
+            for index, variable in enumerate(self._variables):
+                variable.Obj = float(self._objectives[index])
+                variable.Start = float(x1[index])
+            if k_star >= n_usable_flights and k_star > 0:
+                for index, variable in enumerate(self._variables):
+                    if not pos_mask[index]:
+                        variable.UB = 0.0
+                for fid in usable_flights:
+                    self._flight_rows[fid].Sense = grb.EQUAL
+                    pinned_flight_ids.append(fid)
+            elif k_star > 0:
+                card_constr = model.addConstr(
+                    self._gp.LinExpr(
+                        [1.0] * len(pos_indices),
+                        [self._variables[i] for i in pos_indices],
+                    )
+                    >= float(k_star),
+                    name="lex_card_floor",
+                )
+            rem_p2 = max(1e-3, total_budget - (time.perf_counter() - started))
+            model.Params.Method = -1
+            model.Params.Crossover = -1
+            model.Params.MIPFocus = 0
+            model.Params.BestObjStop = grb.INFINITY
+            model.Params.MIPGap = self.ip_gap
+            model.Params.TimeLimit = rem_p2
+            if is_large_pool and rem_p2 >= 2.0:
+                p2_norel = 0.7 * rem_p2 if rem_p2 < 45.0 else min(90.0, 0.2 * rem_p2)
+            else:
+                p2_norel = 0.0
+            model.Params.NoRelHeurTime = p2_norel
+            model.update()
+
+            trajectory: list[tuple[float, float, float]] = []
+            best_seen = -math.inf
+            p2_started = time.perf_counter()
+
+            def _record(cb_model, where):
+                nonlocal best_seen
+                if where == grb.Callback.MIPSOL:
+                    best_seen = max(best_seen, float(cb_model.cbGet(grb.Callback.MIPSOL_OBJ)))
+                    trajectory.append((
+                        time.perf_counter() - p2_started,
+                        best_seen,
+                        float(cb_model.cbGet(grb.Callback.MIPSOL_OBJBND)),
+                    ))
+
+            model.optimize(_record)
+            self.last_ip_trajectory = tuple(trajectory)
+            if model.SolCount >= 1:
+                x2 = np.rint(
+                    np.clip(np.asarray([v.X for v in self._variables], dtype=float), 0.0, 1.0)
+                )
+                if int(round(float(x2[pos_mask].sum()))) >= k_star:
+                    x_best = x2
+                    raw_p2_bound = float(model.ObjBound)
+                    if not math.isfinite(raw_p2_bound) or abs(raw_p2_bound) >= 0.5 * float(grb.INFINITY):
+                        raw_p2_bound = math.inf
+                    p2_opt = model.Status == grb.OPTIMAL
+                    raw_status = "optimal" if p2_opt else f"status_{model.Status}"
+                else:
+                    x_best = x1
+                    raw_p2_bound = math.inf
+                    p2_opt = False
+                    raw_status = f"status_{model.Status}"
+            else:
+                x_best = x1
+                raw_p2_bound = math.inf
+                p2_opt = False
+                raw_status = f"status_{model.Status}"
+
+            objective = float(np.dot(obj_arr, x_best))
+            max_pos_obj = float(np.max(obj_arr[pos_mask]))
+            smaller_card_ub = float(max(0, k_star - 1)) * max_pos_obj
+            global_bound = max(objective, raw_p2_bound, smaller_card_ub) if p1_optimal else math.inf
+            is_opt = bool(p1_optimal and p2_opt and smaller_card_ub <= objective + 1e-6)
+            status = "optimal" if is_opt else (raw_status if raw_status != "optimal" else "lex_optimal_card")
+            return BackendIpResult(objective, x_best, global_bound, status, is_opt)
+        finally:
+            for fid in pinned_flight_ids:
+                self._flight_rows[fid].Sense = grb.LESS_EQUAL
+            if card_constr is not None:
+                model.remove(card_constr)
+            for index, variable in enumerate(self._variables):
+                variable.Obj = float(self._objectives[index])
+                variable.UB = 1.0
+            model.Params.MIPFocus = 0
+            model.Params.BestObjStop = grb.INFINITY
+            model.Params.NoRelHeurTime = 0.0
+            model.Params.Method = -1
+            model.Params.Crossover = -1
+            model.Params.TimeLimit = self.time_limit_s
+            model.Params.MIPGap = self.ip_gap
+            model.update()
 
 
 def create_backend(
@@ -2500,6 +2837,7 @@ class RestrictedMaster:
         eager: bool = True,
         max_eager_rows: int | None = None,
         search: bool = True,
+        lexicographic: bool = False,
     ) -> dict[int, Column]:
         """Solve the current binary RMP, separating claim rows until it is clean.
 
@@ -2530,6 +2868,7 @@ class RestrictedMaster:
         - max_eager_rows (int | None): ceiling forwarded to :meth:`materialize_bindable_rows`.
         - search (bool): run the solver (default). ``False`` stops after the row preparation
           and returns the recorded incumbent with status ``"rows_only"``.
+        - lexicographic (bool): if True, solve two-phase max-cardinality then max-welfare MIP.
 
         Return
         --------
@@ -2588,7 +2927,11 @@ class RestrictedMaster:
                         1e-6,
                         min(original_time_limit_s, remaining_s),
                     )
-                result = self._backend.solve_ip(self._warm_start)
+                result = (
+                    self._backend.solve_ip(self._warm_start, lexicographic=True)
+                    if lexicographic
+                    else self._backend.solve_ip(self._warm_start)
+                )
                 selection = self._selection_from_x(result.x)
                 violated = self.violated_claim_rows(selection)
                 if violated:
@@ -2602,11 +2945,18 @@ class RestrictedMaster:
 
                 # HiGHS has no MIP start and may stop on the time cap with a weaker
                 # incumbent.  Preserve the already feasible rounding incumbent.
-                if self._heuristic_selection and (
-                    self.objective_of(self._heuristic_selection)
-                    > self.objective_of(selection) + 1e-9
-                ):
-                    selection = dict(self._heuristic_selection)
+                if self._heuristic_selection:
+                    h_obj = self.objective_of(self._heuristic_selection)
+                    s_obj = self.objective_of(selection)
+                    if lexicographic:
+                        keep_heur = len(self._heuristic_selection) > len(selection) or (
+                            len(self._heuristic_selection) == len(selection)
+                            and h_obj > s_obj + 1e-9
+                        )
+                    else:
+                        keep_heur = h_obj > s_obj + 1e-9
+                    if keep_heur:
+                        selection = dict(self._heuristic_selection)
                 self.last_ip_objective = self.objective_of(selection)
                 self.last_ip_bound = max(self.last_ip_objective, float(result.upper_bound))
                 self.last_ip_status = result.status
@@ -2615,6 +2965,302 @@ class RestrictedMaster:
                 return selection
         finally:
             self._backend.time_limit_s = original_time_limit_s
+
+    def solve_ip_lazy_lexicographic(
+        self,
+        heuristic: Mapping[int, Column] | None = None,
+        *,
+        deadline: float | None = None,
+        budget_s: float | None = None,
+        active_col_indices: Iterable[int] = (),
+        threads: int | None = None,
+    ) -> dict[int, Column]:
+        """Solve full-coverage Phase-2 lexicographic MIP via active-row seeding and ``cbLazy``.
+
+        Builds a fresh vectorized Gurobi model over positive-objective columns with sparse
+        equality flight rows without materializing all bindable capacity rows onto
+        ``self._backend``. Seeds rows touched by the warm start, any capacity row overloaded
+        by the union of the warm start, ``active_col_indices``, and each flight's top-4
+        cheapest columns, then separates any remaining violated rows inside one B&B tree
+        via ``cbLazy``. Falls back to eager :meth:`solve_ip(..., lexicographic=True)` when
+        the backend is not Gurobi, the pool has no usable columns, or the warm start is not
+        already full-coverage claim-feasible.
+
+        Parameters
+        ------------
+        - heuristic (Mapping[int, Column] | None): optional claim-feasible MIP start.
+        - deadline (float | None): hard absolute monotonic wall-clock cutoff.
+        - budget_s (float | None): solve seconds allowed after matrix extraction and seeding,
+          further clipped by ``deadline``.
+        - active_col_indices (Iterable[int]): optional global column indices (e.g. from
+          persisted Day-Raghavan cuts) included in the initial active-row conflict seed.
+        - threads (int | None): optional Gurobi ``Threads`` override; defaults to
+          :func:`gurobi_final_ip_threads`.
+
+        Return
+        --------
+        - output (dict[int, Column]): claim-feasible selected column per flight.
+        """
+        if heuristic is not None:
+            self.set_heuristic(heuristic)
+        if deadline is not None:
+            deadline = float(deadline)
+            if not math.isfinite(deadline):
+                raise ValueError("IP deadline must be finite")
+        if budget_s is not None:
+            budget_s = float(budget_s)
+            if not math.isfinite(budget_s) or budget_s <= 0.0:
+                raise ValueError("IP budget must be finite and positive")
+
+        def _fallback_eager() -> dict[int, Column]:
+            if self.backend_name == "gurobi" and threads is not None:
+                model_bg = getattr(self._backend, "_model", None)
+                raw_t = getattr(getattr(model_bg, "Params", None), "Threads", None)
+                if isinstance(raw_t, int) and not isinstance(raw_t, bool):
+                    model_bg.Params.Threads = int(threads)  # type: ignore[union-attr]
+                    try:
+                        return self.solve_ip(
+                            None,
+                            deadline=deadline,
+                            budget_s=budget_s,
+                            eager=True,
+                            lexicographic=True,
+                        )
+                    finally:
+                        model_bg.Params.Threads = raw_t  # type: ignore[union-attr]
+            return self.solve_ip(
+                None,
+                deadline=deadline,
+                budget_s=budget_s,
+                eager=True,
+                lexicographic=True,
+            )
+
+        if self.backend_name != "gurobi" or len(self._columns) == 0:
+            return _fallback_eager()
+
+        from .drift_pricing import extract_rmp_matrix
+
+        setup_started = time.monotonic()
+        rmp = extract_rmp_matrix(self, materialize_bindable=True, sync_backend=False)
+        n_cols = int(rmp.objectives.size)
+        pos_mask = rmp.objectives > 0.0
+        pos_indices = np.flatnonzero(pos_mask)
+        if pos_indices.size == 0:
+            return _fallback_eager()
+        col_f_pos = rmp.col_flight_idx[pos_indices]
+        valid_pos = col_f_pos >= 0
+        if not np.all(valid_pos):
+            pos_indices = pos_indices[valid_pos]
+            col_f_pos = col_f_pos[valid_pos]
+        if pos_indices.size == 0:
+            return _fallback_eager()
+        usable_flight_idx = np.unique(col_f_pos)
+        n_usable = int(usable_flight_idx.size)
+        warm_vec = (
+            np.rint(np.clip(self._warm_start, 0.0, 1.0)).astype(np.float64)
+            if self._warm_start is not None
+            else np.zeros(n_cols, dtype=np.float64)
+        )
+        ws_pos = warm_vec[pos_indices]
+        warm_served = int(round(float(ws_pos.sum())))
+        m_bind = int(rmp.a_cap.shape[0])
+        if warm_served < n_usable:
+            return _fallback_eager()
+        if m_bind > 0 and not bool(
+            np.all(np.asarray(rmp.a_cap @ warm_vec).ravel() <= rmp.cap_rhs + 1e-6)
+        ):
+            return _fallback_eager()
+
+        a_pos = rmp.a_cap[:, pos_indices].tocsr()
+        a_pos.sort_indices()
+        obj_pos = rmp.objectives[pos_indices]
+        hot_pos = ws_pos.copy()
+        global_to_pos = np.full(n_cols, -1, dtype=np.int64)
+        global_to_pos[pos_indices] = np.arange(pos_indices.size, dtype=np.int64)
+        for col_idx in active_col_indices:
+            ci = int(col_idx)
+            if 0 <= ci < n_cols:
+                pi = int(global_to_pos[ci])
+                if pi >= 0:
+                    hot_pos[pi] = 1.0
+        order = np.argsort(-obj_pos, kind="mergesort")
+        counts = np.zeros(len(self.flight_ids), dtype=np.int32)
+        for pos_i in order:
+            fi = int(col_f_pos[pos_i])
+            if counts[fi] < 4:
+                hot_pos[pos_i] = 1.0
+                counts[fi] += 1
+        if m_bind > 0:
+            ws_loads = np.asarray(a_pos @ ws_pos).ravel()
+            hot_loads = np.asarray(a_pos @ hot_pos).ravel()
+            seed_rows = np.flatnonzero((ws_loads >= 0.5) | (hot_loads > rmp.cap_rhs + 1e-6))
+        else:
+            seed_rows = np.empty(0, dtype=np.int64)
+
+        self.last_ip_eager_rows = int(seed_rows.size)
+        self.last_ip_setup_s = time.monotonic() - setup_started
+        self.last_ip_rounds = 0
+        if budget_s is not None:
+            from_here = time.monotonic() + budget_s
+            deadline = from_here if deadline is None else min(deadline, from_here)
+        self.last_ip_objective = None
+        self.last_ip_bound = None
+        self.last_ip_status = None
+        self.last_ip_optimal = None
+        self.last_ip_trajectory = ()
+
+        if deadline is not None and deadline - time.monotonic() <= 0.0:
+            selection = dict(self._heuristic_selection)
+            self.last_ip_objective = self.objective_of(selection)
+            self.last_ip_bound = math.inf
+            self.last_ip_status = "time_limit_separation"
+            self.last_ip_optimal = False
+            return selection
+
+        flight_row_map = np.full(len(self.flight_ids), -1, dtype=np.int32)
+        flight_row_map[usable_flight_idx] = np.arange(n_usable, dtype=np.int32)
+        f_rows_pos = flight_row_map[col_f_pos]
+        f_pos = csr_matrix(
+            (np.ones(pos_indices.size, dtype=np.float64), (f_rows_pos, np.arange(pos_indices.size))),
+            shape=(n_usable, pos_indices.size),
+        )
+        gp = self._backend._gp  # type: ignore[attr-defined]
+        grb = gp.GRB
+        ip_threads = int(threads) if threads is not None else gurobi_final_ip_threads()
+        is_large_pool = (m_bind > 200_000) or (n_usable > 500)
+        m = _gurobi_model(gp, "colgen-lex-lazy-p2")
+        try:
+            m.Params.OutputFlag = 0
+            m.Params.Threads = ip_threads
+            m.Params.Seed = self._backend.seed  # type: ignore[attr-defined]
+            m.Params.MIPGap = self._backend.ip_gap  # type: ignore[attr-defined]
+            m.Params.LazyConstraints = 1
+            m.ModelSense = grb.MAXIMIZE
+            x_var = m.addMVar(int(pos_indices.size), vtype=grb.BINARY, obj=obj_pos)
+            m.addMConstr(f_pos, x_var, grb.EQUAL, np.ones(n_usable, dtype=np.float64))
+            if seed_rows.size > 0:
+                m.addMConstr(a_pos[seed_rows], x_var, grb.LESS_EQUAL, rmp.cap_rhs[seed_rows])
+            x_var.Start = ws_pos
+            m.update()
+            x_vars = x_var.tolist()
+            added_rows = set(int(r) for r in seed_rows.tolist())
+            lazy_added = 0
+            trajectory: list[tuple[float, float, float]] = []
+            best_seen = -math.inf
+            p2_started = time.perf_counter()
+
+            def _cb(cb_model: Any, where: int) -> None:
+                nonlocal best_seen, lazy_added
+                if where != grb.Callback.MIPSOL:
+                    return
+                sol = np.asarray(cb_model.cbGetSolution(x_vars), dtype=np.float64)
+                viol = (
+                    np.flatnonzero((a_pos @ sol) > rmp.cap_rhs + 1e-6)
+                    if m_bind > 0
+                    else np.empty(0, dtype=np.int64)
+                )
+                if viol.size > 0:
+                    for r_pos in viol.tolist():
+                        r_int = int(r_pos)
+                        if r_int in added_rows:
+                            continue
+                        added_rows.add(r_int)
+                        s_i = int(a_pos.indptr[r_int])
+                        e_i = int(a_pos.indptr[r_int + 1])
+                        cols_r = a_pos.indices[s_i:e_i]
+                        cb_model.cbLazy(
+                            gp.LinExpr([1.0] * int(cols_r.size), [x_vars[int(c)] for c in cols_r])
+                            <= float(rmp.cap_rhs[r_int])
+                        )
+                        lazy_added += 1
+                    return
+                best_seen = max(best_seen, float(cb_model.cbGet(grb.Callback.MIPSOL_OBJ)))
+                trajectory.append((
+                    time.perf_counter() - p2_started,
+                    best_seen,
+                    float(cb_model.cbGet(grb.Callback.MIPSOL_OBJBND)),
+                ))
+
+            x_best_pos = ws_pos
+            raw_p2_bound = math.inf
+            p2_opt = False
+            raw_status = "time_limit_no_incumbent"
+            first_pass = True
+            while True:
+                if deadline is not None:
+                    rem_now = deadline - time.monotonic()
+                    if rem_now <= 1e-6:
+                        raw_status = "status_9"
+                        break
+                    rem_now = max(1e-6, min(self._backend.time_limit_s, rem_now))
+                else:
+                    rem_now = max(1e-6, self._backend.time_limit_s)
+                m.Params.TimeLimit = rem_now
+                if first_pass and is_large_pool and rem_now >= 2.0:
+                    p2_norel = 0.7 * rem_now if rem_now < 45.0 else min(90.0, 0.2 * rem_now)
+                else:
+                    p2_norel = 0.0
+                m.Params.NoRelHeurTime = p2_norel
+                first_pass = False
+                m.optimize(_cb)
+                if m.SolCount < 1:
+                    raw_status = (
+                        "time_limit_no_incumbent"
+                        if m.Status == grb.TIME_LIMIT
+                        else f"status_{m.Status}"
+                    )
+                    break
+                x_sol_pos = np.rint(np.clip(np.asarray(x_var.X, dtype=np.float64), 0.0, 1.0))
+                viol = (
+                    np.flatnonzero((a_pos @ x_sol_pos) > rmp.cap_rhs + 1e-6)
+                    if m_bind > 0
+                    else np.empty(0, dtype=np.int64)
+                )
+                if viol.size == 0:
+                    if int(round(float(x_sol_pos.sum()))) >= n_usable:
+                        x_best_pos = x_sol_pos
+                        raw_p2_bound = float(m.ObjBound)
+                        if not math.isfinite(raw_p2_bound) or abs(raw_p2_bound) >= 0.5 * float(grb.INFINITY):
+                            raw_p2_bound = math.inf
+                        p2_opt = m.Status == grb.OPTIMAL
+                        raw_status = "optimal" if p2_opt else f"status_{m.Status}"
+                    else:
+                        raw_status = f"status_{m.Status}"
+                    break
+                rem_rows = [int(r) for r in viol.tolist() if int(r) not in added_rows]
+                if not rem_rows:
+                    raise RuntimeError("lazy lexicographic MIP violated an already added row")
+                m.addMConstr(a_pos[rem_rows], x_var, grb.LESS_EQUAL, rmp.cap_rhs[rem_rows])
+                added_rows.update(rem_rows)
+                lazy_added += len(rem_rows)
+        finally:
+            m.dispose()
+
+        x_full = np.zeros(n_cols, dtype=np.float64)
+        x_full[pos_indices] = x_best_pos
+        selection = self._selection_from_x(x_full)
+        if self.violated_claim_rows(selection):
+            raise RuntimeError("lazy lexicographic MIP returned a claim-infeasible schedule")
+        if self._heuristic_selection:
+            h_obj = self.objective_of(self._heuristic_selection)
+            s_obj = self.objective_of(selection)
+            if len(self._heuristic_selection) > len(selection) or (
+                len(self._heuristic_selection) == len(selection) and h_obj > s_obj + 1e-9
+            ):
+                selection = dict(self._heuristic_selection)
+        objective = self.objective_of(selection)
+        smaller_card_ub = float(max(0, n_usable - 1)) * float(np.max(obj_pos))
+        global_bound = max(objective, raw_p2_bound, smaller_card_ub)
+        is_opt = bool(p2_opt and smaller_card_ub <= objective + 1e-6)
+        status = "optimal" if is_opt else (raw_status if raw_status != "optimal" else "lex_optimal_card")
+        self.last_ip_objective = objective
+        self.last_ip_bound = global_bound
+        self.last_ip_status = status
+        self.last_ip_optimal = is_opt
+        self.last_ip_trajectory = tuple(trajectory)
+        self.last_ip_rounds = lazy_added
+        return selection
 
 
 __all__ = [
@@ -2626,4 +3272,5 @@ __all__ = [
     "LpBackend",
     "RestrictedMaster",
     "create_backend",
+    "gurobi_final_ip_threads",
 ]

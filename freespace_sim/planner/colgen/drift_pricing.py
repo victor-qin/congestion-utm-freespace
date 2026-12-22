@@ -386,20 +386,23 @@ def extract_rmp_matrix(
     master: RestrictedMaster,
     *,
     materialize_bindable: bool = True,
+    sync_backend: bool = True,
 ) -> RmpMatrix:
     """Extract capacity CSR constraints and objectives from a :class:`RestrictedMaster`.
 
     Parameters
     ------------
     - master (RestrictedMaster): restricted master owning columns, rows, and fixed loads.
-    - materialize_bindable (bool): materialize all bindable rows first so every violable
-      capacity constraint appears in ``a_cap``.
+    - materialize_bindable (bool): include all bindable capacity rows in ``a_cap``.
+    - sync_backend (bool): when True and ``materialize_bindable`` is True, materialize
+      missing bindable rows onto ``master._backend``; when False, read them directly
+      from ``master._bindable`` without mutating ``master._backend`` or ``master._materialized``.
 
     Return
     --------
     - output (RmpMatrix): immutable CSR master representation in maximize sense.
     """
-    if materialize_bindable:
+    if materialize_bindable and sync_backend:
         master.materialize_bindable_rows()
     columns = master._columns
     n_cols = len(columns)
@@ -409,10 +412,15 @@ def extract_rmp_matrix(
         dtype=np.int32,
     )
     objectives = np.asarray(master._objectives, dtype=np.float64)
+    candidate_rows = (
+        set(master._materialized) | set(master._bindable)
+        if (materialize_bindable and not sync_backend)
+        else master._materialized
+    )
     row_keys = tuple(
         row
         for _, row in sorted(
-            ((_row_sort_key(row), row) for row in master._materialized),
+            ((_row_sort_key(row), row) for row in candidate_rows),
             key=lambda item: item[0],
         )
     )
@@ -422,7 +430,13 @@ def extract_rmp_matrix(
     cap_rhs = np.empty(len(row_keys), dtype=np.float64)
     nnz = 0
     for row_pos, row in enumerate(row_keys):
-        cap_rhs[row_pos] = float(master._materialized[row])
+        if row in master._materialized:
+            rhs = float(master._materialized[row])
+        else:
+            rhs = float(master.row_index.cap(row) - master.fixed_loads.get(row, 0))
+            if rhs < 0.0:
+                raise ValueError(f"fixed load exceeds capacity for row {row!r}")
+        cap_rhs[row_pos] = rhs
         indices = tuple(master._columns_by_row.get(row, ()))
         if indices:
             arr = np.asarray(indices, dtype=np.int32)

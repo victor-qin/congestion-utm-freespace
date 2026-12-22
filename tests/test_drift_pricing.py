@@ -1516,3 +1516,302 @@ def test_component_decomposition_persistent_master_and_least_core(backend: str) 
     assert sub_base.converged and sub_acc.converged
     assert math.isclose(sub_base.epsilon, 30.0, abs_tol=1e-5)
     assert math.isclose(sub_acc.epsilon, 30.0, abs_tol=1e-5)
+
+
+@pytest.mark.parametrize("solver", ["gurobi", "highs"])
+def test_two_phase_lexicographic_mip_feasibility_and_model_restore(solver: str) -> None:
+    """Two-phase lexicographic solve_ip maximizes positive-objective coverage, ignores
+    negative-objective columns in Phase 1, reports a valid upper bound, and restores the
+    persistent model for subsequent LP and standard IP solves.
+    """
+    from freespace_sim.planner.colgen.master import RestrictedMaster
+    from freespace_sim.planner.colgen.network import RowIndex
+    from freespace_sim.planner.colgen.translate import Column
+
+    if solver == "gurobi":
+        _require_backend("gurobi")
+
+    def _col(fid: int, delay_s: float, dep: int, rows: tuple[object, ...]) -> Column:
+        return Column(
+            flight_id=fid,
+            delay_s=delay_s,
+            departure_step=dep,
+            level=0,
+            origin_lane_idx=0,
+            dest_lane_idx=0,
+            cell_path=((0, 0), (1, 0)),
+            claims=frozenset(rows),
+        )
+
+    r0 = ("cell", 0, 0, 0, 0)
+    r1 = ("cell", 1, 0, 0, 0)
+    r2 = ("cell", 2, 0, 0, 0)
+    row_index = RowIndex()
+    params = ColGenParams(solver=solver, M=100.0, ip_gap=1e-6, time_limit_s=30.0)
+    master = RestrictedMaster((1, 2, 3), row_index, params)
+    c1_fast = _col(1, 5.0, 0, (r0,))
+    c1_alt = _col(1, 15.0, 1, (r1,))
+    c2_only = _col(2, 10.0, 0, (r0,))
+    # Flight 3 has only a negative-objective column (delay_s > M); Phase 1 must exclude it.
+    c3_neg = _col(3, 150.0, 0, (r2,))
+    master.add_columns([c1_fast, c1_alt, c2_only, c3_neg])
+    master.materialize_bindable_rows()
+
+    # Suboptimal warm start (serves only Flight 1 on r0) forces Phase 1 rearrangement.
+    sel_lex = master.solve_ip({1: c1_fast}, eager=True, lexicographic=True)
+    assert master.is_claim_feasible(sel_lex)
+    assert set(sel_lex) == {1, 2}
+    assert sel_lex[1] == c1_alt and sel_lex[2] == c2_only
+    assert master.last_ip_objective is not None and master.last_ip_bound is not None
+    assert master.last_ip_bound >= master.last_ip_objective - 1e-6
+    assert math.isclose(master.last_ip_objective, 175.0, abs_tol=1e-6)
+    assert master.last_ip_optimal is True
+
+    # Already-feasible full-coverage warm start exercises the Phase-1 fast skip.
+    sel_skip = master.solve_ip({1: c1_alt, 2: c2_only}, eager=True, lexicographic=True)
+    assert set(sel_skip) == {1, 2}
+    assert math.isclose(master.last_ip_objective, 175.0, abs_tol=1e-6)
+    assert master.last_ip_optimal is True
+
+    # Subsequent LP and standard IP solves must see restored objectives/constraints/bounds.
+    lp_obj, _duals, _x = master.solve_lp()
+    assert math.isclose(lp_obj, 175.0, abs_tol=1e-5)
+    sel_std = master.solve_ip(eager=True, lexicographic=False)
+    assert set(sel_std) == {1, 2}
+    assert math.isclose(master.objective_of(sel_std), 175.0, abs_tol=1e-6)
+
+    # Partial-coverage case (0 < k_star < n_usable_flights) exercises lex_card_floor cleanup.
+    master_partial = RestrictedMaster((1, 2, 3, 4), RowIndex(), params)
+    c4_conflict = _col(4, 20.0, 0, (r0,))
+    master_partial.add_columns([c1_fast, c1_alt, c2_only, c3_neg, c4_conflict])
+    master_partial.materialize_bindable_rows()
+    sel_partial = master_partial.solve_ip({1: c1_fast}, eager=True, lexicographic=True)
+    assert master_partial.is_claim_feasible(sel_partial)
+    assert len(sel_partial) == 2
+    assert set(sel_partial) == {1, 2}
+    assert math.isclose(master_partial.last_ip_objective, 175.0, abs_tol=1e-6)
+    assert master_partial.last_ip_bound >= master_partial.last_ip_objective - 1e-6
+    assert master_partial.last_ip_optimal is True
+    lp_partial_obj, _p_duals, _px = master_partial.solve_lp()
+    assert math.isclose(lp_partial_obj, 175.0, abs_tol=1e-5)
+    sel_partial_std = master_partial.solve_ip(eager=True, lexicographic=False)
+    assert set(sel_partial_std) == {1, 2}
+    assert math.isclose(master_partial.objective_of(sel_partial_std), 175.0, abs_tol=1e-6)
+
+
+@pytest.mark.parametrize("mode", ["mip", "bc", "bc_final_lex", "lex_mip", "bc_lex_mip"])
+def test_solve_zeta_dr_ip_modes_and_pickle_compat(mode: str) -> None:
+    """Validate zeta_dr_ip_mode normalization, legacy pickle defaults, and end-to-end
+    solve_zeta execution in dr_spatial mode with zero LP solves and full feasibility.
+    """
+    import pickle
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(20_000.0, 20_000.0),
+        max_ground_delay_s=20.0,
+        cost_air_lateral_per_s=0.25,
+    )
+
+    def pt(cell: tuple[int, int]):
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x, y, cfg.ground_level_m)
+
+    requests = [
+        FlightRequest(1, pt((-3, 0)), pt((3, 0)), 0.0, 0.0),
+        FlightRequest(2, pt((0, -3)), pt((0, 3)), 0.0, 0.0),
+    ]
+    params = ColGenParams(
+        solver="highs",
+        max_air_overrun_hops=2,
+        time_limit_s=30.0,
+        ip_gap=1e-6,
+        lp_gap=0.0,
+        zeta_pricing_mode="dr_spatial",
+        zeta_parallel_init=False,
+        zeta_detour_ladder_steps=0,
+        zeta_dr_ip_mode=mode,
+        zeta_dr_ip_time_limit_s=5.0,
+        zeta_dr_time_limit_s=5.0,
+        zeta_dr_max_iters=10,
+        n_pricing_workers=0,
+    )
+    if mode == "mip":
+        with pytest.raises(ValueError, match="zeta_dr_ip_mode"):
+            ColGenParams(zeta_dr_ip_mode="invalid")
+        with pytest.raises(TypeError, match="zeta_dr_ip_mode"):
+            ColGenParams(zeta_dr_ip_mode=123)  # type: ignore[arg-type]
+        raw_state = list(params.__getstate__())
+        legacy_obj = object.__new__(ColGenParams)
+        legacy_obj.__setstate__(raw_state[:-6])
+        assert legacy_obj.zeta_dr_ip_mode == "mip"
+        assert legacy_obj.zeta_final_mode == "ip"
+        assert legacy_obj.zeta_local_search_time_limit_s == 60.0
+        assert legacy_obj.zeta_post_dr_reference == "off"
+        assert legacy_obj.zeta_post_dr_time_limit_s == 120.0
+        assert legacy_obj.zeta_post_dr_on_better_schedule == "upgrade"
+        roundtrip = pickle.loads(pickle.dumps(params))
+        assert roundtrip.zeta_dr_ip_mode == "mip"
+        assert roundtrip.zeta_final_mode == "ip"
+        assert roundtrip.zeta_post_dr_reference == "off"
+
+    res = solve_zeta(requests, cfg, (), params, options=ZetaOptions(backend="compiled"))
+    assert res.master.is_claim_feasible(res.columns)
+    assert res.stats["violated_rows"] == 0
+    assert res.stats["collision_pair"] is None
+    assert res.stats["lp_wall_s"] == 0.0
+    assert res.stats["zeta_dr_ip_mode"] == mode
+    dr_hist = [h for h in res.stats["history"] if h.get("dr_ip_mode") == mode]
+    assert dr_hist
+    assert all(h["dr_ip_fully_feasible"] for h in dr_hist)
+    assert all(h["dr_ip_served"] == h["dr_ip_usable_flights"] for h in dr_hist)
+    if mode in {"bc", "bc_final_lex"}:
+        assert all(h["dr_bc_passes"] >= 1 for h in dr_hist)
+    if mode != "mip":
+        assert res.stats["bc_heuristic_cost"] is not None
+
+
+@pytest.mark.parametrize("final_mode", ["boolean_ls", "boolean_lex_ip", "boolean_lex_lazy_ip"])
+def test_solve_zeta_boolean_ls_with_post_dr_settlement(final_mode: str) -> None:
+    """Validate boolean_ls, boolean_lex_ip, and boolean_lex_lazy_ip final execution plus
+    post-solve Day-Raghavan VCG core settlement with IR feasibility and no collisions.
+    """
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(20_000.0, 20_000.0),
+        max_ground_delay_s=20.0,
+        cost_air_lateral_per_s=0.25,
+    )
+
+    def pt(cell: tuple[int, int]):
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x, y, cfg.ground_level_m)
+
+    requests = [
+        FlightRequest(1, pt((-3, 0)), pt((3, 0)), 0.0, 0.0),
+        FlightRequest(2, pt((0, -3)), pt((0, 3)), 0.0, 0.0),
+    ]
+    params = ColGenParams(
+        solver="highs",
+        max_air_overrun_hops=2,
+        time_limit_s=30.0,
+        ip_gap=1e-6,
+        lp_gap=0.0,
+        zeta_pricing_mode="dr_spatial",
+        zeta_parallel_init=False,
+        zeta_detour_ladder_steps=0,
+        zeta_dr_ip_mode="boolean_ls",
+        zeta_dr_ip_time_limit_s=3.0,
+        zeta_dr_time_limit_s=5.0,
+        zeta_dr_max_iters=10,
+        zeta_final_mode=final_mode,
+        zeta_local_search_time_limit_s=5.0,
+        zeta_post_dr_reference="vcg",
+        zeta_post_dr_time_limit_s=15.0,
+        zeta_post_dr_on_better_schedule="upgrade",
+        n_pricing_workers=0,
+    )
+    if final_mode == "boolean_ls":
+        with pytest.raises(ValueError, match="zeta_final_mode"):
+            ColGenParams(zeta_final_mode="invalid")
+    else:
+        import pickle
+
+        assert pickle.loads(pickle.dumps(params)).zeta_final_mode == final_mode
+    res = solve_zeta(requests, cfg, (), params, options=ZetaOptions(backend="compiled"))
+    assert res.master.is_claim_feasible(res.columns)
+    assert res.stats["violated_rows"] == 0
+    assert res.stats["collision_pair"] is None
+    assert res.stats["zeta_final_mode"] == final_mode
+    assert res.stats["boolean_status"] is not None
+    if final_mode == "boolean_ls":
+        assert res.stats["final_ip_wall_s"] == 0.0
+    else:
+        assert res.stats["final_ip_wall_s"] > 0.0
+        assert res.stats["local_search_served"] == 2
+        assert res.stats["local_search_cost"] is not None
+        assert res.stats["ip_optimal"] is True
+        assert res.stats["restricted_ip_cost_lower_bound"] is not None
+        assert res.stats["objective_cost"] <= res.stats["local_search_cost"] + 1e-6
+    assert res.stats["post_dr_reference"] == "vcg"
+    assert res.stats["post_dr_ir_ok"] is True
+    assert res.stats["post_dr_core_revenue"] is not None
+    assert res.stats["post_dr_reference_revenue"] is not None
+    assert res.stats["post_dr_core_revenue"] >= res.stats["post_dr_reference_revenue"] - 1e-6
+    assert res.stats["post_dr_converged"] is True
+    assert res.stats["post_dr_epsilon"] <= 1e-6
+
+
+def test_lazy_lexicographic_ip_and_unsynced_extract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify sync_backend=False extraction matches materialized extraction and Gurobi
+    solve_ip_lazy_lexicographic matches eager lexicographic MIP with zero violations while
+    honoring COLGEN_FINAL_IP_THREADS.
+    """
+    from freespace_sim.planner.colgen.drift_pricing import extract_rmp_matrix
+    from freespace_sim.planner.colgen.master import RestrictedMaster, gurobi_final_ip_threads
+    from freespace_sim.planner.colgen.network import RowIndex
+    from freespace_sim.planner.colgen.translate import Column
+
+    monkeypatch.setenv("COLGEN_FINAL_IP_THREADS", "7")
+    assert gurobi_final_ip_threads() == 7
+
+    def _col(fid: int, delay_s: float, shift: int, rows: tuple[tuple[object, ...], ...]) -> Column:
+        return Column(
+            flight_id=fid,
+            delay_s=delay_s,
+            departure_step=shift,
+            level=0,
+            origin_lane_idx=0,
+            dest_lane_idx=0,
+            cell_path=((0, 0), (1, 0)),
+            claims=frozenset(rows),
+        )
+
+    r0 = ("cell", 0, 0, 0, 0)
+    r1 = ("cell", 1, 0, 0, 0)
+    r2 = ("cell", 2, 0, 0, 0)
+    r3 = ("cell", 3, 0, 0, 0)
+    params = ColGenParams(solver="gurobi", M=100.0, ip_gap=1e-6, time_limit_s=30.0)
+    try:
+        master = RestrictedMaster((1, 2, 3), RowIndex(), params)
+    except Exception:
+        pytest.skip("Gurobi unavailable")
+    # Build conflict pattern forcing improvement over warm start plus a negative-objective col.
+    r4 = ("cell", 4, 0, 0, 0)
+    c1_0 = _col(1, 5.0, 0, (r0,))
+    c1_1 = _col(1, 10.0, 1, (r1, r3))
+    c1_slow = _col(1, 20.0, 2, (r4,))
+    c2_0 = _col(2, 6.0, 0, (r0, r3))
+    c2_1 = _col(2, 12.0, 1, (r2,))
+    c3_0 = _col(3, 8.0, 0, (r1,))
+    c3_neg = _col(3, 150.0, 1, (r2,))
+    master.add_columns([c1_0, c1_1, c1_slow, c2_0, c2_1, c3_0, c3_neg])
+
+    rmp_unsynced = extract_rmp_matrix(master, materialize_bindable=True, sync_backend=False)
+    assert len(master.materialized_rows) == 0
+
+    sel_lazy = master.solve_ip_lazy_lexicographic(
+        {1: c1_slow, 2: c2_1, 3: c3_0},
+        active_col_indices=(),
+        threads=2,
+    )
+    assert len(master.materialized_rows) == 0
+    assert master.is_claim_feasible(sel_lazy)
+    assert set(sel_lazy) == {1, 2, 3}
+    lazy_obj = master.last_ip_objective
+    assert lazy_obj is not None and math.isclose(lazy_obj, 275.0, abs_tol=1e-6)
+    assert master.last_ip_optimal is True
+    assert master.last_ip_bound is not None and master.last_ip_bound >= lazy_obj - 1e-6
+
+    rmp_synced = extract_rmp_matrix(master, materialize_bindable=True, sync_backend=True)
+    assert rmp_unsynced.cap_row_keys == rmp_synced.cap_row_keys
+    assert np.array_equal(rmp_unsynced.cap_rhs, rmp_synced.cap_rhs)
+    assert np.array_equal(rmp_unsynced.a_cap.toarray(), rmp_synced.a_cap.toarray())
+
+    sel_eager = master.solve_ip({1: c1_slow, 2: c2_1, 3: c3_0}, eager=True, lexicographic=True)
+    assert set(sel_eager) == {1, 2, 3}
+    assert math.isclose(lazy_obj, master.last_ip_objective or 0.0, abs_tol=1e-6)

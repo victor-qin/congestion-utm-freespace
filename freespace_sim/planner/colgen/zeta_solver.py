@@ -47,11 +47,13 @@ from .zeta_pool import (
     build_seed_columns,
     search_label_cap,
 )
+from . import zeta as _zeta_mod
 from . import zeta_pool as _zeta_pool_mod
 from .row_tracker import FlightRowTracker
+from .zeta_round_trip import RoundTripZetaState
+from . import spatial_diversity as _spatial_diversity_mod
 from .spatial_diversity import (
     _ingest_obstacle_results,
-    _run_obstacle_dispatch,
     build_cg_obstacle_specs,
     build_dr_spatial_filter_specs,
     run_cg_obstacle_round,
@@ -708,6 +710,10 @@ def _solve_zeta(
     )
     workers = ZetaPricingPool(graphs, pool_params) if params.n_pricing_workers and graphs else None
     is_real_pool = isinstance(workers, _zeta_pool_mod.ZetaPricingPool)
+    has_real_graphs = bool(graphs) and all(
+        isinstance(g, (_zeta_mod.ZetaGraph, RoundTripZetaState)) for g in graphs.values()
+    )
+    can_run_obstacles = has_real_graphs and (workers is None or is_real_pool)
     try:
         seed_started = time.monotonic()
         ingested_seed_fids: set[int] = set()
@@ -776,7 +782,7 @@ def _solve_zeta(
         master.set_heuristic(incumbent)
         if provided_primary and master.is_claim_feasible(provided_primary):
             incumbent = _keep_incumbent(master, incumbent, master.complete_selection(provided_primary))
-        if params.zeta_parallel_init and seed_failure is None and graphs:
+        if params.zeta_parallel_init and seed_failure is None and can_run_obstacles:
             if time.monotonic() >= pricing_deadline:
                 init_stats["init_failure"] = "deadline"
             else:
@@ -859,17 +865,20 @@ def _solve_zeta(
                 )
                 preparation_s = time.monotonic() - prep_started
                 sweep_started = time.monotonic()
-                obs_results, sweep_failure = _run_obstacle_dispatch(
-                    spatial_plan.specs,
-                    spatial_plan.base_forbidden,
-                    forbidden,
-                    graphs,
-                    pool_by_flight,
-                    params,
-                    workers,
-                    pricing_deadline,
-                    gain_stop=round_gain_stop,
-                )
+                if has_real_graphs:
+                    obs_results, sweep_failure = _spatial_diversity_mod._run_obstacle_dispatch(
+                        spatial_plan.specs,
+                        spatial_plan.base_forbidden,
+                        forbidden,
+                        graphs,
+                        pool_by_flight,
+                        params,
+                        workers if is_real_pool else None,
+                        pricing_deadline,
+                        gain_stop=round_gain_stop,
+                    )
+                else:
+                    obs_results, sweep_failure = (), None
                 insert_started = time.monotonic()
                 added, obs_exp = _ingest_obstacle_results(
                     obs_results,
@@ -1097,8 +1106,10 @@ def _solve_zeta(
             sweep_complete = len(graphs) + len(infeasible) == len(flight_ids)
             plan = None
             prefetched = None
+            prefetched_failure: str | None = None
             preparation_s = 0.0
-            if params.zeta_obstacle_mode == "br" and params.zeta_br_overlap and graphs:
+            serial_obs_s = 0.0
+            if params.zeta_obstacle_mode == "br" and params.zeta_br_overlap and can_run_obstacles:
                 started_plan = time.monotonic()
                 plan = build_cg_obstacle_specs(
                     master, x, graphs, row_index, fixed_loads, pool_by_flight, params,
@@ -1161,12 +1172,6 @@ def _solve_zeta(
                         sweep_failure = "deadline"
                         break
                 results = tuple(serial_results)
-                if plan is not None and sweep_failure is None:
-                    # Match workers' frozen column prefixes before inserting any dual proposals.
-                    prefetched, sweep_failure = _run_obstacle_dispatch(
-                        plan.specs, plan.base_forbidden, forbidden, graphs, pool_by_flight,
-                        params, None, pricing_deadline,
-                    )
             priced = len(results)
             gain_bound_searches = capped_searches = 0
             for flight_id, result in results:
@@ -1209,6 +1214,20 @@ def _solve_zeta(
             ladder_columns_total += ladder_added
             sweep_s = time.monotonic() - sweep_started
             pricing_s += sweep_s
+            if (
+                workers is None
+                and plan is not None
+                and sweep_failure is None
+                and not (sweep_complete and not proposals)
+            ):
+                # Match workers' frozen column prefixes before inserting any dual proposals,
+                # while skipping unused obstacle searches when dual pricing already converged.
+                serial_obs_started = time.monotonic()
+                prefetched, prefetched_failure = _spatial_diversity_mod._run_obstacle_dispatch(
+                    plan.specs, plan.base_forbidden, forbidden, graphs, pool_by_flight,
+                    params, None, pricing_deadline,
+                )
+                serial_obs_s = time.monotonic() - serial_obs_started
             all_priced = priced == len(graphs) and len(graphs) + len(infeasible) == len(flight_ids)
             raw_upper_bound = None
             if (all_priced and math.isfinite(dual_objective)
@@ -1313,8 +1332,15 @@ def _solve_zeta(
                 termination = "converged"
                 break
             obs_added = 0
-            if params.zeta_obstacle_mode != "off" and graphs:
-                if time.monotonic() >= pricing_deadline:
+            if params.zeta_obstacle_mode != "off" and can_run_obstacles:
+                if prefetched is None and time.monotonic() >= pricing_deadline:
+                    if plan is not None:
+                        incumbent = _keep_incumbent(
+                            master, incumbent, master.complete_selection(plan.base_cols),
+                        )
+                        history_entry["cg_obstacle_wall_s"] = preparation_s
+                        history_entry["cg_obstacle_failure"] = "deadline"
+                        cg_obstacle_wall_s += preparation_s
                     termination = "time_limit"
                     break
                 obs_added, obs_cand, obs_round_stats = run_cg_obstacle_round(
@@ -1332,7 +1358,8 @@ def _solve_zeta(
                     is_real_pool=is_real_pool,
                     plan=plan,
                     prefetched=prefetched,
-                    preparation_s=preparation_s,
+                    prefetched_failure=prefetched_failure,
+                    preparation_s=preparation_s + serial_obs_s,
                 )
                 incumbent = _keep_incumbent(master, incumbent, obs_cand)
                 history_entry.update(obs_round_stats)

@@ -326,14 +326,15 @@ class ColGenParams:
     # untouched for DP/GPU solvers and direct `price_zeta` unit calls.
     zeta_columns_per_flight: int | None = None
     # Replan conflicting seed routes in parallel before column generation.
-    zeta_parallel_init: bool = False
-    # Supplement dual pricing with best responses ("br") or hotspot detours ("hs").
-    zeta_obstacle_mode: str = "off"
-    # Experimental best-response controls. Both use the current LP in every round.
+    zeta_parallel_init: bool = True
+    # Supplement dual pricing with best responses ("br"), hotspot detours ("hs"), or "off".
+    zeta_obstacle_mode: str = "br"
+    # Restrict best responses to holders of overloaded tentative rows; False keeps broad selection.
     zeta_br_conflicts_only: bool = False
-    zeta_br_overlap: bool = False
+    # Pipeline per-flight best responses onto the dual-pricing worker visit.
+    zeta_br_overlap: bool = True
     # Send one compressed, pre-indexed reservation snapshot per worker sweep.
-    zeta_compact_obstacles: bool = False
+    zeta_compact_obstacles: bool = True
     # Zeta dual pricing policy: "lp" (default RMP-LP duals), "day_raghavan"
     # (per-round warm-started RMP MIP + reference="zero" Day-Raghavan CCG + Separation-LP duals),
     # or "dr_spatial" (dual-free Day-Raghavan dissatisfied-flight obstacle filter).

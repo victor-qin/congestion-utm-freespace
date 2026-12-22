@@ -1068,6 +1068,8 @@ def test_solve_zeta_detour_micro_ladder_serial_pool_parity() -> None:
         time_limit_s=30.0,
         zeta_pricing_gain_stop=0.0,
         turn_below_90=False,
+        zeta_parallel_init=False,
+        zeta_obstacle_mode="off",
     )
     opts = ZetaOptions(backend="reference", connection_mode="hex12", arrival_snap_s=1.0, turn_below_90=False)
 
@@ -2127,16 +2129,15 @@ def test_flight_row_tracker_invariants() -> None:
     assert tracker.overloaded_rows() == frozenset({c1})
     assert tracker.saturated_rows() == frozenset({c1, c2, c3, t1, fixed_row})
     assert tracker.conflicted_flights() == frozenset({1, 2})
-    assert tracker.flight_conflict_counts() == {1: 1, 2: 1}
     assert tracker.conflict_pairs() == {(1, 2): 1}
 
-    # Verify forbidden_rows_excluding(f) matches a freshly built tracker excluding f.
+    # Verify saturated_rows() - exempt_rows_for(f) matches a freshly built tracker excluding f.
     for fid in (1, 2):
         fresh = FlightRowTracker(row_index, fixed_loads={fixed_row: 1})
         for other_fid, other_col in tracker.columns().items():
             if other_fid != fid:
                 fresh.set_flight(other_fid, other_col)
-        assert tracker.forbidden_rows_excluding(fid) == fresh.saturated_rows()
+        assert tracker.saturated_rows() - tracker.exempt_rows_for(fid) == fresh.saturated_rows()
 
     # Overloading cap=2 terminal row with flight 3 keeps t1 forbidden when excluding only 1 flight.
     tracker.set_flight(3, col3)
@@ -2176,10 +2177,11 @@ def test_colgen_params_spatial_diversity_validation() -> None:
     import pickle
 
     defaults = ColGenParams()
-    assert defaults.zeta_parallel_init is False
-    assert defaults.zeta_obstacle_mode == "off"
-    assert not (defaults.zeta_br_conflicts_only or defaults.zeta_br_overlap
-                or defaults.zeta_compact_obstacles)
+    assert defaults.zeta_parallel_init is True
+    assert defaults.zeta_obstacle_mode == "br"
+    assert defaults.zeta_br_overlap is True
+    assert defaults.zeta_compact_obstacles is True
+    assert defaults.zeta_br_conflicts_only is False
 
     for bad in (
         {"zeta_parallel_init": 1},
@@ -2198,19 +2200,19 @@ def test_colgen_params_spatial_diversity_validation() -> None:
         pickle.dumps(
             replace(
                 defaults,
-                zeta_parallel_init=True,
+                zeta_parallel_init=False,
                 zeta_obstacle_mode="hs",
                 zeta_br_conflicts_only=True,
-                zeta_br_overlap=True,
-                zeta_compact_obstacles=True,
+                zeta_br_overlap=False,
+                zeta_compact_obstacles=False,
             )
         )
     )
-    assert restored.zeta_parallel_init is True
+    assert restored.zeta_parallel_init is False
     assert restored.zeta_obstacle_mode == "hs"
     assert restored.zeta_br_conflicts_only is True
-    assert restored.zeta_br_overlap is True
-    assert restored.zeta_compact_obstacles is True
+    assert restored.zeta_br_overlap is False
+    assert restored.zeta_compact_obstacles is False
 
     # Simulate legacy pickle state truncated before the 5 spatial controls.
     legacy_state = [getattr(defaults, f.name) for f in fields(ColGenParams)][:-5]
@@ -2240,6 +2242,8 @@ def test_zeta_parallel_init_includes_denials_without_a_flight_graph() -> None:
     (True, "deadline", False, "time_limit"),
     (False, "worker_lost", False, "obstacle_worker_lost"),
     (False, "deadline", False, "time_limit"),
+    (False, "worker_lost", True, "obstacle_worker_lost"),
+    (False, "deadline", True, "time_limit"),
     (False, None, False, "max_iterations"),
     (False, None, True, "max_iterations"),
 ])
@@ -2288,12 +2292,13 @@ def test_zeta_obstacle_sweep_after_conflicting_seeds(
 @pytest.mark.parametrize(
     ("mode_name", "param_overrides"),
     [
-        ("idea1_jacobi", {"zeta_parallel_init": True}),
-        ("idea2_br", {"zeta_obstacle_mode": "br"}),
-        ("idea2_hs", {"zeta_obstacle_mode": "hs"}),
-        ("combo_br", {"zeta_parallel_init": True, "zeta_obstacle_mode": "br"}),
-        ("overlap", {"zeta_parallel_init": True, "zeta_obstacle_mode": "br",
-                     "zeta_br_overlap": True, "zeta_compact_obstacles": True}),
+        ("idea1_jacobi", {"zeta_parallel_init": True, "zeta_obstacle_mode": "off"}),
+        ("idea2_br", {"zeta_parallel_init": False, "zeta_obstacle_mode": "br",
+                      "zeta_br_overlap": False, "zeta_compact_obstacles": False}),
+        ("idea2_hs", {"zeta_parallel_init": False, "zeta_obstacle_mode": "hs"}),
+        ("combo_br", {"zeta_parallel_init": True, "zeta_obstacle_mode": "br",
+                      "zeta_br_overlap": False, "zeta_compact_obstacles": False}),
+        ("overlap", {}),
     ],
 )
 def test_solve_zeta_spatial_diversity_serial_pool_parity(

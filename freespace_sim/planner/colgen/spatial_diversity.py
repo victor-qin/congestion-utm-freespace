@@ -1,7 +1,8 @@
 """Parallel spatial route-diversity primitives for Zeta* column generation.
 
 Provides worker-local obstacle scoping over ``RowKey`` reservations, multi-round
-parallel initialization, and obstacle-avoiding searches during column generation.
+parallel initialization, and obstacle-avoiding searches during column generation
+(see ``/context/figures/zeta_spatial_density.png``).
 """
 
 from __future__ import annotations
@@ -320,7 +321,7 @@ class SweepObstacleIndex:
                 if scope.contains(row):
                     out.add(row)
 
-        return frozenset(out)
+        return frozenset(row if type(row) is RowKey else RowKey(row) for row in out)
 
 
 def _pinch_corridor_rows(
@@ -814,7 +815,23 @@ def _ingest_obstacle_results(
     *,
     is_real_pool: bool,
 ) -> tuple[int, int]:
-    """Validate and insert unseen obstacle-search columns into ``master`` and ``pool_by_flight``."""
+    """Validate and insert unseen obstacle-search columns into ``master`` and ``pool_by_flight``.
+
+    Parameters
+    ------------
+    - results (Sequence[tuple[int, ZetaObstacleResult]]): per-flight obstacle discovery batches.
+    - graphs (Mapping[int, ZetaGraph]): flight graphs used when canonicalizing worker results.
+    - master (RestrictedMaster): restricted master receiving newly discovered routes.
+    - pool_by_flight (dict[int, list[Column]]): per-flight column pools updated in place.
+    - seen (set[Column]): deduplication set synchronized with ``master`` columns.
+    - forbidden (AbstractSet[RowKey]): fixed saturated rows every candidate must avoid.
+    - params (ColGenParams): cost-model weights for candidate canonicalization.
+    - is_real_pool (bool): True when pooled results are already canonical on matching graphs.
+
+    Return
+    --------
+    - output (tuple[int, int]): count of newly added columns and total search expansions.
+    """
     added = 0
     expanded = 0
     model = None
@@ -861,7 +878,18 @@ def _jacobi_subset_fids(
     tracker: FlightRowTracker,
     rng: np.random.Generator,
 ) -> list[int]:
-    """Choose a conflict-damped ~60% subset of conflicted flights favoring non-adjacent pairs."""
+    """Choose a conflict-damped ~60% subset of conflicted flights favoring non-adjacent pairs.
+
+    Parameters
+    ------------
+    - conflicted (AbstractSet[int]): flight IDs participating in overloaded rows.
+    - tracker (FlightRowTracker): current initial-schedule conflict adjacency tracker.
+    - rng (np.random.Generator): deterministic random generator seeding tie-break order.
+
+    Return
+    --------
+    - output (list[int]): sorted flight IDs selected for parallel replanning in this round.
+    """
     conf_list = sorted(conflicted)
     if len(conf_list) <= 1:
         return conf_list
@@ -1815,6 +1843,7 @@ def run_cg_obstacle_round(
     is_real_pool: bool,
     plan: ObstaclePlan | None = None,
     prefetched: tuple[tuple[int, ZetaObstacleResult], ...] | None = None,
+    prefetched_failure: str | None = None,
     preparation_s: float = 0.0,
 ) -> tuple[int, dict[int, Column], dict[str, Any]]:
     """Run a parallel obstacle-avoiding search during one column generation round.
@@ -1835,7 +1864,8 @@ def run_cg_obstacle_round(
     - is_real_pool (bool): True when pool workers share identical ``ZetaGraph`` definitions.
     - plan (ObstaclePlan | None): pre-pricing LP snapshot when overlapping searches.
     - prefetched (tuple | None): results already obtained during the pricing sweep.
-    - preparation_s (float): time spent planning before starting overlapping searches.
+    - prefetched_failure (str | None): optional failure status accompanying ``prefetched``.
+    - preparation_s (float): time spent planning or serial-dispatching outside ingestion.
 
     Return
     --------
@@ -1847,9 +1877,10 @@ def run_cg_obstacle_round(
         master, x, graphs, row_index, fixed_loads, pool_by_flight, params,
     )
     cand_incumbent = master.complete_selection(base_cols)
-    if not specs or time.monotonic() >= pricing_deadline:
+    if not specs or (prefetched is None and time.monotonic() >= pricing_deadline):
         return 0, cand_incumbent, {
             "cg_obstacle_wall_s": time.monotonic() - started + preparation_s,
+            "cg_obstacle_task_s": 0.0,
             "cg_obstacle_flights": 0,
             "cg_obstacle_views": 0,
             "cg_obstacle_columns": 0,
@@ -1863,7 +1894,7 @@ def run_cg_obstacle_round(
             pricing_deadline,
         )
     else:
-        obs_results, sweep_failure = prefetched, None
+        obs_results, sweep_failure = prefetched, prefetched_failure
     added, exp = _ingest_obstacle_results(
         obs_results,
         graphs,

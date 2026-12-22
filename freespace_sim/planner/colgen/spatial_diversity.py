@@ -1716,7 +1716,8 @@ def build_dr_spatial_filter_specs(
             if not excl_taxed:
                 continue
             cut_claims: set[RowKey] = set()
-            for c_idx in cut.coalition_col_indices:
+            cols_for_claims = cut.mover_col_indices or cut.coalition_col_indices
+            for c_idx in cols_for_claims:
                 cut_claims.update(master._columns[int(c_idx)].claims)
             if not cut_claims:
                 continue

@@ -1222,3 +1222,297 @@ def test_dr_spatial_worker_pool_parity_and_claim_feasibility(lp_solver: str) -> 
     assert math.isclose(
         res_serial.stats["objective_cost"], res_pool.stats["objective_cost"], abs_tol=1e-6
     )
+
+
+@pytest.mark.parametrize("backend", ["gurobi", "scipy"])
+def test_vcg_zero_externality_prefilter_and_parallel_workers(backend: str) -> None:
+    """Verify backward-vacating zero-externality VCG pre-filter catches 2-hop swap chains,
+    skips unassigned and zero-externality flights, and matches serial unpruned VCG exactly.
+    """
+    _require_backend(backend)
+    rmp = _make_rmp(
+        (1, 2, 3, 4, 5, 6, 7),
+        [
+            # 2-hop swap chain: F3 gains +20 by taking cell 1, forcing F2 to take a 0-loss
+            # detour onto cell 0 (vacating cell 1 and evicting F1).
+            (1, 100.0, (0,)),   # 0 (baseline F1)
+            (1, 80.0, ()),      # 1
+            (2, 100.0, (1,)),   # 2 (baseline F2)
+            (2, 100.0, (0,)),   # 3 (0-loss detour onto cell 0!)
+            (3, 100.0, (1,)),   # 4 (F3 improving +20)
+            (3, 80.0, ()),      # 5 (baseline F3)
+            # F4 unassigned, blocked on cell 0 (value 15 < F1's loss 20, so baseline is optimal).
+            (4, 15.0, (0,)),    # 6
+            # F5 structurally uncontested
+            (5, 100.0, (3,)),   # 7 (baseline F5)
+            # F6 and F7 share bindable cell 4 (cap=1), but neither has a strictly improving route
+            (6, 100.0, (4,)),   # 8 (baseline F6)
+            (7, 100.0, (5,)),   # 9 (baseline F7)
+            (7, 90.0, (4,)),    # 10 (worse alternative touching cell 4)
+        ],
+        [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        benefit=100.0,
+    )
+    sel = [0, 2, 5, 7, 8, 9]
+    assert math.isclose(
+        float(np.sum(rmp.objectives[sel])),
+        float(np.sum(rmp.objectives[_optimal_ip_cols(rmp)])),
+        abs_tol=1e-6,
+    )
+    res_base = compute_rmp_vcg_prices(
+        rmp,
+        sel,
+        baseline_ip_optimal=True,
+        backend=backend,
+        vcg_workers=1,
+        zero_externality_prefilter=False,
+        threads=1,
+    )
+    res_acc = compute_rmp_vcg_prices(
+        rmp,
+        sel,
+        baseline_ip_optimal=True,
+        backend=backend,
+        vcg_workers=4,
+        zero_externality_prefilter=True,
+        threads=4 if backend == "gurobi" else 1,
+    )
+    for fid in rmp.flight_ids:
+        assert math.isclose(
+            res_acc.records[fid].vcg_price_lb, res_base.records[fid].vcg_price_lb, abs_tol=1e-6
+        )
+    # 2-hop chain flights F1 and F2 must retain exact VCG price 20.0 (never falsely skipped).
+    assert math.isclose(res_acc.records[1].vcg_price_lb, 20.0, abs_tol=1e-6)
+    assert math.isclose(res_acc.records[2].vcg_price_lb, 20.0, abs_tol=1e-6)
+    assert not res_acc.records[1].fast_exact_skip
+    assert not res_acc.records[2].fast_exact_skip
+    # F3 (no rival needs its row), unassigned F4, uncontested F5, and zero-gain F6/F7 skip.
+    for skip_fid in (3, 4, 5, 6, 7):
+        assert res_acc.records[skip_fid].vcg_price_lb == 0.0
+        assert res_acc.records[skip_fid].fast_exact_skip
+
+
+@pytest.mark.parametrize("backend", ["gurobi", "scipy"])
+def test_lp_vcg_soft_reference_never_inflates_stage1(backend: str) -> None:
+    """When fractional F \\ {f} yields lp_vcg > vcg, reference='lp_vcg' must keep epsilon=0
+    and Stage-1 minimum core revenue equal to true core minimum rather than inflating to lp_vcg.
+    """
+    from freespace_sim.planner.colgen.drift_pricing import compute_rmp_lp_vcg_prices
+
+    _require_backend(backend)
+    rmp = _make_rmp(
+        (1, 2, 3, 4),
+        [
+            (1, 100.0, (0, 1, 2)),  # 0 (baseline winner)
+            (2, 40.0, (0, 1)),      # 1
+            (3, 40.0, (1, 2)),      # 2
+            (4, 40.0, (0, 2)),      # 3
+        ],
+        [1.0, 1.0, 1.0],
+        benefit=100.0,
+    )
+    sel = [0]
+    lp_vcg = compute_rmp_lp_vcg_prices(rmp, sel, backend=backend)
+    assert math.isclose(lp_vcg[1], 60.0, abs_tol=1e-6)
+    assert lp_vcg[2] == 0.0 and lp_vcg[3] == 0.0 and lp_vcg[4] == 0.0
+
+    dr_zero = compute_day_raghavan_prices(rmp, sel, reference="zero", backend=backend)
+    dr_lp_vcg = compute_day_raghavan_prices(rmp, sel, reference="lp_vcg", backend=backend)
+    assert dr_lp_vcg.converged
+    assert dr_lp_vcg.reference_rule == "lp_vcg"
+    assert math.isclose(dr_lp_vcg.epsilon, 0.0, abs_tol=1e-6)
+    assert math.isclose(dr_lp_vcg.total_core_revenue, 40.0, abs_tol=1e-5)
+    assert math.isclose(dr_lp_vcg.total_core_revenue, dr_zero.total_core_revenue, abs_tol=1e-5)
+    assert math.isclose(dr_lp_vcg.records[1].reference_price, 60.0, abs_tol=1e-6)
+    assert math.isclose(dr_lp_vcg.records[1].core_price, 40.0, abs_tol=1e-5)
+
+
+@pytest.mark.parametrize("backend", ["gurobi", "scipy"])
+def test_cross_round_cut_persistence_and_relifting(backend: str) -> None:
+    """Verify mover_col_indices enables O(|movers|) cut persistence across pool updates and
+    that solve_zeta forwards persisted cuts in dr_spatial mode.
+    """
+    _require_backend(backend)
+    m_val = 10_000.0
+    rmp_r1 = _make_rmp(
+        (1, 2, 3, 4),
+        [
+            (1, m_val, (0,)),
+            (1, m_val - 50.0, ()),
+            (2, m_val, (1,)),
+            (2, m_val - 50.0, ()),
+            (3, m_val, (0, 1)),
+            (3, m_val - 30.0, ()),
+            (4, m_val - 20.0, (2,)),
+        ],
+        [1.0, 1.0, 1.0],
+        benefit=m_val,
+    )
+    dr_r1 = compute_day_raghavan_prices(rmp_r1, [0, 2, 5, 6], reference="zero", backend=backend)
+    assert dr_r1.converged and dr_r1.cuts
+    assert all(cut.mover_col_indices for cut in dr_r1.cuts)
+
+    # Round 2 adds a faster route for unrelated Flight 4 and updates x_hat[4].
+    rmp_r2 = _make_rmp(
+        (1, 2, 3, 4),
+        [
+            (1, m_val, (0,)),
+            (1, m_val - 50.0, ()),
+            (2, m_val, (1,)),
+            (2, m_val - 50.0, ()),
+            (3, m_val, (0, 1)),
+            (3, m_val - 30.0, ()),
+            (4, m_val - 20.0, (2,)),
+            (4, m_val, (2,)),  # new faster route for bystander F4
+        ],
+        [1.0, 1.0, 1.0],
+        benefit=m_val,
+    )
+    dr_r2 = compute_day_raghavan_prices(
+        rmp_r2,
+        [0, 2, 5, 7],
+        reference="zero",
+        initial_cuts=dr_r1.cuts,
+        backend=backend,
+    )
+    assert dr_r2.converged
+    assert dr_r2.rounds_run == 1
+    assert math.isclose(dr_r2.total_core_revenue, dr_r1.total_core_revenue, abs_tol=1e-5)
+
+    if backend == "highs" or backend == "scipy":
+        cfg = SimConfig(
+            planner="colgen",
+            flight_levels_m=(100.0,),
+            airspace_ceiling_m=125.0,
+            region_size_m=(20_000.0, 20_000.0),
+            max_ground_delay_s=20.0,
+            cost_air_lateral_per_s=0.25,
+        )
+
+        def pt(cell: tuple[int, int]):
+            x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+            return vec(x, y, cfg.ground_level_m)
+
+        requests = [
+            FlightRequest(1, pt((-3, 0)), pt((3, 0)), 0.0, 0.0),
+            FlightRequest(2, pt((0, -3)), pt((0, 3)), 0.0, 0.0),
+        ]
+        params = ColGenParams(
+            solver="highs",
+            max_air_overrun_hops=2,
+            time_limit_s=30.0,
+            ip_gap=1e-6,
+            lp_gap=0.0,
+            zeta_pricing_mode="dr_spatial",
+            zeta_parallel_init=False,
+            zeta_detour_ladder_steps=0,
+            zeta_dr_persist_cuts=True,
+        )
+        res = solve_zeta(requests, cfg, (), params, options=ZetaOptions(backend="compiled"))
+        assert res.master.is_claim_feasible(res.columns)
+        assert res.stats["lp_wall_s"] == 0.0
+        dr_hist = [h for h in res.stats["history"] if h.get("dr_rounds", 0) > 0]
+        assert dr_hist[0]["dr_persisted_cuts_in"] == 0
+        if len(dr_hist) >= 2:
+            assert dr_hist[1]["dr_persisted_cuts_in"] > 0
+
+
+@pytest.mark.parametrize("backend", ["gurobi", "scipy"])
+def test_component_decomposition_persistent_master_and_least_core(backend: str) -> None:
+    """Verify multi-component decomposition, SolutionPool, local cut lifting, and persistent
+    master match baseline exact core payments and least-core slack epsilon*.
+    """
+    _require_backend(backend)
+    m_val = 10_000.0
+    cols: list[tuple[int, float, tuple[int, ...]]] = []
+    fids: list[int] = []
+    sel: list[int] = []
+    n_corridors = 4
+    for k in range(n_corridors):
+        r0, r1 = 2 * k, 2 * k + 1
+        f1, f2, f3 = 3 * k + 1, 3 * k + 2, 3 * k + 3
+        fids.extend([f1, f2, f3])
+        base = len(cols)
+        cols.extend([
+            (f1, m_val, (r0,)),
+            (f1, m_val - 50.0, ()),
+            (f2, m_val, (r1,)),
+            (f2, m_val - 50.0, ()),
+            (f3, m_val, (r0, r1)),
+            (f3, m_val - 30.0, ()),
+        ])
+        sel.extend([base, base + 2, base + 5])
+    # Isolated uncontested flight
+    fids.append(99)
+    sel.append(len(cols))
+    cols.append((99, m_val, (2 * n_corridors,)))
+    rmp = _make_rmp(tuple(fids), cols, [1.0] * (2 * n_corridors + 1), benefit=m_val)
+
+    dr_base = compute_day_raghavan_prices(
+        rmp,
+        sel,
+        reference="vcg",
+        baseline_ip_optimal=True,
+        backend=backend,
+        decompose_components=False,
+        solution_pool_size=1,
+        persistent_master=False,
+        vcg_workers=1,
+    )
+    dr_acc = compute_day_raghavan_prices(
+        rmp,
+        sel,
+        reference="vcg",
+        baseline_ip_optimal=True,
+        backend=backend,
+        decompose_components=True,
+        solution_pool_size=15,
+        persistent_master=True,
+        vcg_workers=4,
+        threads=4 if backend == "gurobi" else 1,
+    )
+    assert dr_base.converged and dr_acc.converged
+    assert math.isclose(dr_acc.total_core_revenue, dr_base.total_core_revenue, abs_tol=1e-5)
+    for fid in fids:
+        assert math.isclose(
+            dr_acc.records[fid].core_price, dr_base.records[fid].core_price, abs_tol=1e-4
+        )
+    assert dr_acc.trace[0].n_components >= n_corridors
+    assert dr_acc.rounds_run <= 2
+    assert dr_acc.rounds_run < dr_base.rounds_run
+
+    # Suboptimal schedule across 2 independent corridors (+15 each -> exact least-core eps* = 30).
+    rmp_sub = _make_rmp(
+        (1, 2),
+        [
+            (1, 100.0, (0,)),  # 0 (+15 vs col 1)
+            (1, 85.0, (0,)),   # 1 (suboptimal baseline)
+            (2, 100.0, (1,)),  # 2 (+15 vs col 3)
+            (2, 85.0, (1,)),   # 3 (suboptimal baseline)
+        ],
+        [1.0, 1.0],
+        benefit=100.0,
+    )
+    sub_base = compute_day_raghavan_prices(
+        rmp_sub,
+        [1, 3],
+        reference="zero",
+        on_better_schedule="keep",
+        backend=backend,
+        decompose_components=False,
+        solution_pool_size=1,
+        persistent_master=False,
+    )
+    sub_acc = compute_day_raghavan_prices(
+        rmp_sub,
+        [1, 3],
+        reference="zero",
+        on_better_schedule="keep",
+        backend=backend,
+        decompose_components=True,
+        solution_pool_size=15,
+        persistent_master=True,
+    )
+    assert sub_base.converged and sub_acc.converged
+    assert math.isclose(sub_base.epsilon, 30.0, abs_tol=1e-5)
+    assert math.isclose(sub_acc.epsilon, 30.0, abs_tol=1e-5)

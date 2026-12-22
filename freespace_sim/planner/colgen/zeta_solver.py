@@ -141,8 +141,10 @@ def _run_dr_mip_and_ccg(
     flight_ids: Sequence[int],
     params: ColGenParams,
     pricing_deadline: float,
+    *,
+    initial_cuts: Sequence[Any] = (),
 ) -> tuple[dict[int, Column], Any, Any, float, str, dict[str, Any]]:
-    """Run one bounded warm-started RMP MIP and ``reference="zero"`` Day-Raghavan CCG step."""
+    """Run one bounded warm-started RMP MIP and Day-Raghavan CCG step."""
     from .day_raghavan import compute_day_raghavan_prices
     from .drift_pricing import extract_rmp_matrix, resolve_selection_indices
 
@@ -172,17 +174,19 @@ def _run_dr_mip_and_ccg(
     rem_dr = max(0.0, pricing_deadline - time.monotonic())
     dr_budget = min(params.zeta_dr_time_limit_s, rem_dr)
     dr_backend = "gurobi" if master.backend_name == "gurobi" else "scipy"
+    n_persisted_in = len(initial_cuts) if params.zeta_dr_persist_cuts else 0
 
     dr_started = time.monotonic()
     dr_res = compute_day_raghavan_prices(
         rmp,
         sel_cols,
-        reference="zero",
+        reference=params.zeta_dr_reference,
         on_better_schedule="upgrade",
         max_iters=params.zeta_dr_max_iters if dr_budget > 0.02 else 0,
         time_limit_s=dr_budget if dr_budget > 0.02 else 0.0,
         sep_time_limit_s=max(0.05, dr_budget),
         backend=dr_backend,
+        initial_cuts=initial_cuts if (params.zeta_dr_persist_cuts and initial_cuts) else None,
     )
     dr_ccg_s = time.monotonic() - dr_started
 
@@ -210,6 +214,8 @@ def _run_dr_mip_and_ccg(
         "dr_core_revenue": dr_res.total_core_revenue,
         "dr_epsilon": dr_res.epsilon,
         "dr_schedule_upgrades": dr_res.schedule_upgrades,
+        "dr_persisted_cuts_in": n_persisted_in,
+        "dr_total_cuts": len(dr_res.cuts),
         "dr_sep_lp_objective": None,
         "dr_sep_lp_status": None,
         "dr_active_columns": 0,
@@ -224,6 +230,8 @@ def _run_day_raghavan_pricing_step(
     flight_ids: Sequence[int],
     params: ColGenParams,
     pricing_deadline: float,
+    *,
+    initial_cuts: Sequence[Any] = (),
 ) -> tuple[
     dict[int, Column],
     dict[RowKey, float],
@@ -232,8 +240,9 @@ def _run_day_raghavan_pricing_step(
     np.ndarray,
     float,
     dict[str, Any],
+    tuple[Any, ...],
 ]:
-    """Run one bounded RMP MIP, Day-Raghavan CCG (``reference="zero"``), and Separation-LP step.
+    """Run one bounded RMP MIP, Day-Raghavan CCG, and Separation-LP step.
 
     Parameters
     ------------
@@ -242,16 +251,17 @@ def _run_day_raghavan_pricing_step(
     - flight_ids (Sequence[int]): ordered flight IDs in the cohort.
     - params (ColGenParams): solver tolerances and inner-loop Day-Raghavan budgets.
     - pricing_deadline (float): absolute monotonic deadline for pricing work.
+    - initial_cuts (Sequence[Any]): optional coalition cuts persisted from the prior CG round.
 
     Return
     --------
     - output (tuple): ``(incumbent, row_duals, flight_duals, rmp_dual_objective,
-      obstacle_weights, w_hat, dr_meta)``.
+      obstacle_weights, w_hat, dr_meta, cuts)``.
     """
     from .day_raghavan import solve_day_raghavan_separation_lp
 
     incumbent, rmp, dr_res, w_hat, dr_backend, dr_meta = _run_dr_mip_and_ccg(
-        master, incumbent, flight_ids, params, pricing_deadline
+        master, incumbent, flight_ids, params, pricing_deadline, initial_cuts=initial_cuts
     )
     rem_sep = pricing_deadline - time.monotonic()
     if rem_sep <= 0.0:
@@ -277,6 +287,7 @@ def _run_day_raghavan_pricing_step(
         sep_lp.obstacle_weights,
         w_hat,
         dr_meta,
+        dr_res.cuts,
     )
 
 
@@ -286,6 +297,8 @@ def _run_dr_spatial_master_step(
     flight_ids: Sequence[int],
     params: ColGenParams,
     pricing_deadline: float,
+    *,
+    initial_cuts: Sequence[Any] = (),
 ) -> tuple[dict[int, Column], Any, Any, float, dict[str, Any]]:
     """Run one dual-free RMP MIP and Day-Raghavan CCG step without any LP solve.
 
@@ -296,13 +309,14 @@ def _run_dr_spatial_master_step(
     - flight_ids (Sequence[int]): ordered flight IDs in the cohort.
     - params (ColGenParams): solver tolerances and inner-loop Day-Raghavan budgets.
     - pricing_deadline (float): absolute monotonic deadline for pricing work.
+    - initial_cuts (Sequence[Any]): optional coalition cuts persisted from the prior CG round.
 
     Return
     --------
     - output (tuple): ``(incumbent, rmp, dr_res, w_hat, dr_meta)``.
     """
     incumbent, rmp, dr_res, w_hat, _dr_backend, dr_meta = _run_dr_mip_and_ccg(
-        master, incumbent, flight_ids, params, pricing_deadline
+        master, incumbent, flight_ids, params, pricing_deadline, initial_cuts=initial_cuts
     )
     return incumbent, rmp, dr_res, w_hat, dr_meta
 
@@ -663,6 +677,7 @@ def _solve_zeta(
     round_dr_meta: dict[str, Any] = {}
     dr_rmp: Any = None
     dr_res: Any = None
+    persisted_dr_cuts: tuple[Any, ...] = ()
     global_upper = len(flight_ids) * params.M
     lp_objective: float | None = None
     real_dual_lp: BackendLpResult | None = None
@@ -829,11 +844,18 @@ def _solve_zeta(
                             round_w_hat,
                             round_dr_meta,
                         ) = _run_dr_spatial_master_step(
-                            master, incumbent, flight_ids, params, pricing_deadline
+                            master,
+                            incumbent,
+                            flight_ids,
+                            params,
+                            pricing_deadline,
+                            initial_cuts=persisted_dr_cuts,
                         )
                     except BackendTimeout:
                         termination = "dr_time_limit"
                         break
+                    if params.zeta_dr_persist_cuts:
+                        persisted_dr_cuts = dr_res.cuts
                     lp_current = True
                     dual_selection = "dr_spatial"
                     dual_selection_status = round_dr_meta["dr_termination_reason"]
@@ -1026,13 +1048,21 @@ def _solve_zeta(
                             x,
                             round_w_hat,
                             round_dr_meta,
+                            step_dr_cuts,
                         ) = _run_day_raghavan_pricing_step(
-                            master, incumbent, flight_ids, params, pricing_deadline
+                            master,
+                            incumbent,
+                            flight_ids,
+                            params,
+                            pricing_deadline,
+                            initial_cuts=persisted_dr_cuts,
                         )
                     except BackendTimeout:
                         termination = "dr_time_limit"
                         lp_s += time.monotonic() - lp_started
                         break
+                    if params.zeta_dr_persist_cuts:
+                        persisted_dr_cuts = step_dr_cuts
                     lp_current = True
                     dual_selection = "day_raghavan"
                     dual_selection_status = round_dr_meta["dr_termination_reason"]

@@ -345,6 +345,10 @@ class ColGenParams:
     zeta_dr_time_limit_s: float = 10.0
     # Per-round Day-Raghavan CCG iteration cap in Day-Raghavan pricing modes.
     zeta_dr_max_iters: int = 25
+    # Persist separated Day-Raghavan coalition cuts across CG rounds (O(|movers|) re-lifting).
+    zeta_dr_persist_cuts: bool = True
+    # Inner-loop Day-Raghavan reference rule ("zero", "lp_vcg", or "vcg").
+    zeta_dr_reference: str = "zero"
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -821,3 +825,11 @@ class ColGenParams:
         if dr_iters < 0:
             raise ValueError("zeta_dr_max_iters must be non-negative")
         object.__setattr__(self, "zeta_dr_max_iters", dr_iters)
+        if not isinstance(self.zeta_dr_persist_cuts, bool):
+            raise TypeError("zeta_dr_persist_cuts must be a boolean")
+        if not isinstance(self.zeta_dr_reference, str):
+            raise TypeError("zeta_dr_reference must be a string")
+        dr_ref = self.zeta_dr_reference.lower()
+        if dr_ref not in {"zero", "lp_vcg", "vcg"}:
+            raise ValueError("zeta_dr_reference must be 'zero', 'lp_vcg', or 'vcg'")
+        object.__setattr__(self, "zeta_dr_reference", dr_ref)

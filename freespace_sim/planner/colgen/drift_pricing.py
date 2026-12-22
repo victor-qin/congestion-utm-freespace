@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -1618,8 +1620,348 @@ def _uncontested_flights_mask(rmp: RmpMatrix) -> np.ndarray:
     return uncontested
 
 
+def _bindable_capacity_submatrix(rmp: RmpMatrix) -> tuple[csr_matrix, np.ndarray]:
+    """Extract capacity rows that can bind across distinct flights in ``rmp``.
+
+    Parameters
+    ------------
+    - rmp (RmpMatrix): extracted RMP capacity matrix and row capacities.
+
+    Return
+    --------
+    - output (tuple[csr_matrix, np.ndarray]): ``(a_bind, rhs_bind)`` retaining only rows with
+      non-zero incidence where ``cap <= 0`` or strictly more than ``floor(cap)`` distinct flights
+      claim the row.
+    """
+    n_cap = rmp.a_cap.shape[0]
+    if n_cap == 0:
+        return rmp.a_cap.tocsr(), rmp.cap_rhs.astype(np.float64, copy=True)
+    row_csr = rmp.a_cap.tocsr()
+    row_csr.sort_indices()
+    cap_int = np.floor(rmp.cap_rhs + 1e-9).astype(np.int64)
+    counts = np.diff(row_csr.indptr)
+    cand = np.flatnonzero((counts > 0) & ((cap_int <= 0) | (counts > cap_int))).astype(np.int64)
+    if cand.size == 0:
+        return csr_matrix((0, rmp.a_cap.shape[1]), dtype=np.float64), np.empty(0, dtype=np.float64)
+    sub_csr = row_csr[cand, :].tocsr()
+    row_f = rmp.col_flight_idx[sub_csr.indices]
+    starts = sub_csr.indptr[:-1]
+    min_f = np.minimum.reduceat(row_f, starts)
+    max_f = np.maximum.reduceat(row_f, starts)
+    bind_mask = (cap_int[cand] <= 0) | (min_f < max_f)
+    for idx_r in np.flatnonzero((cap_int[cand] >= 2) & bind_mask):
+        s_i = int(sub_csr.indptr[idx_r])
+        e_i = int(sub_csr.indptr[idx_r + 1])
+        if len(set(row_f[s_i:e_i].tolist())) <= int(cap_int[cand[idx_r]]):
+            bind_mask[idx_r] = False
+    if not np.any(bind_mask):
+        return csr_matrix((0, rmp.a_cap.shape[1]), dtype=np.float64), np.empty(0, dtype=np.float64)
+    a_bind = sub_csr[bind_mask, :].tocsr()
+    a_bind.sort_indices()
+    rhs_bind = rmp.cap_rhs[cand[bind_mask]].astype(np.float64, copy=True)
+    return a_bind, rhs_bind
+
+
+def _zero_externality_vcg_mask(
+    rmp: RmpMatrix,
+    a_bind: csr_matrix,
+    rhs_bind: np.ndarray,
+    sel_by_flight: Mapping[int, int],
+    *,
+    baseline_ip_optimal: bool,
+) -> np.ndarray:
+    """Return boolean mask of flights guaranteed to have ``p_f^VCG == 0`` identically.
+
+    When ``baseline_ip_optimal=True`` over a binary unit-incidence matrix, performs an exact
+    loss-bounded backward-vacating BFS from flights ``F_+`` with strictly higher-value pool
+    columns across ``x_hat``-saturated bindable rows. Any flight not reached cannot participate
+    in any strictly welfare-improving swap chain in ``F \\ {f}``, eliminating multi-hop false
+    skips while still skipping unassigned and zero-externality flights.
+
+    Parameters
+    ------------
+    - rmp (RmpMatrix): extracted RMP matrix.
+    - a_bind (csr_matrix): bindable capacity submatrix from :func:`_bindable_capacity_submatrix`.
+    - rhs_bind (np.ndarray): capacities aligned with ``a_bind``.
+    - sel_by_flight (Mapping[int, int]): baseline schedule mapping ``f_idx -> col_idx``.
+    - baseline_ip_optimal (bool): True iff ``sel_by_flight`` is optimal over ``rmp``.
+
+    Return
+    --------
+    - output (np.ndarray): boolean array of length ``len(rmp.flight_ids)`` where ``True``
+      certifies ``p_f^VCG == 0``.
+    """
+    n_flights = len(rmp.flight_ids)
+    n_bind = a_bind.shape[0]
+    if n_bind == 0:
+        return np.ones(n_flights, dtype=bool)
+
+    col_touches = np.asarray(a_bind.getnnz(axis=0)).ravel() > 0
+    struct_uncontested = np.ones(n_flights, dtype=bool)
+    for col_idx in np.flatnonzero(col_touches).tolist():
+        f_idx = int(rmp.col_flight_idx[col_idx])
+        if f_idx >= 0:
+            struct_uncontested[f_idx] = False
+
+    if not baseline_ip_optimal:
+        return struct_uncontested
+    if np.any(rhs_bind < -1e-7) or (a_bind.data.size and float(np.max(a_bind.data)) > 1.0 + 1e-9):
+        return struct_uncontested
+    if not sel_by_flight:
+        return np.ones(n_flights, dtype=bool)
+
+    cols_by_flight: list[list[int]] = [[] for _ in range(n_flights)]
+    for col_i, f_i in enumerate(rmp.col_flight_idx.tolist()):
+        if f_i >= 0:
+            cols_by_flight[f_i].append(col_i)
+
+    v_hat = np.zeros(n_flights, dtype=np.float64)
+    for f_idx, col_idx in sel_by_flight.items():
+        v_hat[f_idx] = float(rmp.objectives[col_idx])
+
+    gain = np.zeros(n_flights, dtype=np.float64)
+    for f_idx in range(n_flights):
+        if cols_by_flight[f_idx]:
+            best_v = max(0.0, max(float(rmp.objectives[c]) for c in cols_by_flight[f_idx]))
+            if best_v > v_hat[f_idx] + 1e-7:
+                gain[f_idx] = best_v - v_hat[f_idx]
+
+    u_pos = float(np.sum(gain))
+    if u_pos <= 1e-7:
+        return np.ones(n_flights, dtype=bool)
+
+    sel_cols = np.asarray(sorted(sel_by_flight.values()), dtype=np.int64)
+    load = np.asarray(a_bind[:, sel_cols].sum(axis=1)).ravel()
+    sat_mask = (load + 1.0) > (rhs_bind + 1e-9)
+    if not np.any(sat_mask):
+        return np.ones(n_flights, dtype=bool)
+
+    a_bind_csc = a_bind.tocsc()
+    holders_by_row: list[list[int]] = [[] for _ in range(n_bind)]
+    for col_idx in sel_cols.tolist():
+        f_idx = int(rmp.col_flight_idx[col_idx])
+        if f_idx < 0:
+            continue
+        s_i = int(a_bind_csc.indptr[col_idx])
+        e_i = int(a_bind_csc.indptr[col_idx + 1])
+        for row_i in a_bind_csc.indices[s_i:e_i].tolist():
+            if sat_mask[row_i]:
+                holders_by_row[row_i].append(f_idx)
+
+    needed_to_vacate = np.zeros(n_flights, dtype=bool)
+    detour_expanded = np.zeros(n_flights, dtype=bool)
+    queue: deque[tuple[int, bool]] = deque()
+    for h_idx in np.flatnonzero(gain > 1e-7).tolist():
+        queue.append((int(h_idx), True))
+
+    indptr = a_bind_csc.indptr
+    indices = a_bind_csc.indices
+    objs = rmp.objectives
+    loss_limit = u_pos + 1e-6
+
+    while queue:
+        q_idx, improving_only = queue.popleft()
+        sel_c = sel_by_flight.get(q_idx, -1)
+        v_q = v_hat[q_idx]
+        for c_idx in cols_by_flight[q_idx]:
+            if c_idx == sel_c:
+                continue
+            v_c = max(0.0, float(objs[c_idx]))
+            if improving_only:
+                if v_c <= v_q + 1e-7:
+                    continue
+            elif (v_q - v_c) > loss_limit:
+                continue
+            s_i = int(indptr[c_idx])
+            e_i = int(indptr[c_idx + 1])
+            for row_i in indices[s_i:e_i].tolist():
+                if not sat_mask[row_i]:
+                    continue
+                for g_idx in holders_by_row[row_i]:
+                    if g_idx == q_idx:
+                        continue
+                    needed_to_vacate[g_idx] = True
+                    if not detour_expanded[g_idx]:
+                        detour_expanded[g_idx] = True
+                        queue.append((g_idx, False))
+
+    skip_mask = np.ones(n_flights, dtype=bool)
+    for f_idx in sel_by_flight:
+        if needed_to_vacate[f_idx] and not struct_uncontested[f_idx]:
+            skip_mask[f_idx] = False
+    return skip_mask
+
+
+def compute_rmp_lp_vcg_prices(
+    rmp: RmpMatrix,
+    selected_col_indices: Sequence[int],
+    *,
+    backend: str = "auto",
+    threads: int | None = None,
+) -> dict[int, float]:
+    """Compute continuous LP-VCG proxy prices via one baseline LP and dual-simplex RHS flips.
+
+    For each served flight ``f`` touching at least one bindable capacity row, evaluates
+    ``p_f^LP-VCG = max(0, z_LP(F \\ {f}) - (z_LP(F) - v_{r_hat_f}))`` without solving any MIP.
+    Unassigned and structurally uncontested flights receive ``0.0`` identically. Note that
+    ``p_f^LP-VCG`` can exceed true integer ``p_f^VCG`` on fractional instances, so callers
+    should use it as a soft Stage-2 QP reference target rather than a hard Stage-1 lower bound.
+
+    Parameters
+    ------------
+    - rmp (RmpMatrix): extracted RMP capacity matrix and column objectives.
+    - selected_col_indices (Sequence[int]): feasible integer baseline schedule ``x_hat``.
+    - backend (str): ``"auto"``, ``"gurobi"``, or ``"highs"``/``"scipy"``.
+    - threads (int | None): optional Gurobi thread count override.
+
+    Return
+    --------
+    - output (dict[int, float]): non-negative LP-VCG prices keyed by ``flight_id``.
+    """
+    sel_idx = _validate_selected_cols(rmp, selected_col_indices)
+    f_mat = _flight_cover_matrix(rmp)
+    n_flights, n_cols = f_mat.shape
+    if n_flights == 0:
+        return {}
+    sel_by_flight = {int(rmp.col_flight_idx[c]): int(c) for c in sel_idx}
+    a_bind, rhs_bind = _bindable_capacity_submatrix(rmp)
+    n_bind = a_bind.shape[0]
+    prices: dict[int, float] = {int(fid): 0.0 for fid in rmp.flight_ids}
+    if n_bind == 0 or not sel_by_flight:
+        return prices
+
+    col_touches = np.asarray(a_bind.getnnz(axis=0)).ravel() > 0
+    contested = np.zeros(n_flights, dtype=bool)
+    for col_idx in np.flatnonzero(col_touches).tolist():
+        f_idx = int(rmp.col_flight_idx[col_idx])
+        if f_idx >= 0:
+            contested[f_idx] = True
+    eval_indices = [f_idx for f_idx in sorted(sel_by_flight) if contested[f_idx]]
+    if not eval_indices:
+        return prices
+
+    gp = None if backend in ("highs", "scipy") else _import_gurobi()
+    if backend == "gurobi" and gp is None:
+        raise RuntimeError("backend='gurobi' requested, but Gurobi is unavailable")
+
+    if gp is None:
+        a_all = vstack([f_mat, a_bind], format="csr")
+        rhs_all = np.concatenate([np.ones(n_flights, dtype=np.float64), rhs_bind])
+        lp_full = linprog(-rmp.objectives, A_ub=a_all, b_ub=rhs_all, bounds=(0.0, None), method="highs")
+        if not lp_full.success or lp_full.fun is None:
+            raise RuntimeError(f"HiGHS baseline LP in LP-VCG failed: {lp_full.message}")
+        z_full = float(-lp_full.fun)
+        x_full = np.asarray(lp_full.x, dtype=np.float64) if lp_full.x is not None else np.zeros(n_cols)
+        lp_mass = np.bincount(
+            np.maximum(rmp.col_flight_idx, 0),
+            weights=np.where(rmp.col_flight_idx >= 0, x_full, 0.0),
+            minlength=n_flights,
+        )
+        for f_idx in eval_indices:
+            val = float(rmp.objectives[sel_by_flight[f_idx]])
+            if lp_mass[f_idx] <= 1e-9:
+                z_minus_f = z_full
+            else:
+                rhs_tmp = rhs_all.copy()
+                rhs_tmp[f_idx] = 0.0
+                lp_sub = linprog(
+                    -rmp.objectives, A_ub=a_all, b_ub=rhs_tmp, bounds=(0.0, None), method="highs"
+                )
+                if not lp_sub.success or lp_sub.fun is None:
+                    continue
+                z_minus_f = float(-lp_sub.fun)
+            prices[int(rmp.flight_ids[f_idx])] = max(0.0, float(z_minus_f - (z_full - val)))
+        return prices
+
+    n_threads = max(1, gurobi_threads() if threads is None else int(threads))
+    lazy_mode = n_bind > 5000
+    base_start = np.zeros(n_cols, dtype=np.float64)
+    if sel_idx.size:
+        base_start[sel_idx] = 1.0
+    if lazy_mode:
+        lp_active = set(np.flatnonzero((a_bind @ base_start) > 1e-4).astype(np.int64).tolist())
+    else:
+        lp_active = set(range(n_bind))
+
+    lp_m = gp.Model("drift-lp-vcg")
+    try:
+        lp_m.Params.OutputFlag = 0
+        lp_m.Params.Threads = n_threads
+        lp_m.Params.Seed = 0
+        lp_m.Params.Method = 2
+        lp_m.Params.Crossover = 1
+        lp_m.ModelSense = gp.GRB.MAXIMIZE
+        lp_x = lp_m.addMVar(n_cols, lb=0.0, obj=rmp.objectives)
+        lp_f_constrs = lp_m.addMConstr(
+            f_mat, lp_x, gp.GRB.LESS_EQUAL, np.ones(n_flights, dtype=np.float64)
+        )
+        if lp_active:
+            act_arr = np.asarray(sorted(lp_active), dtype=np.int64)
+            lp_m.addMConstr(a_bind[act_arr, :], lp_x, gp.GRB.LESS_EQUAL, rhs_bind[act_arr])
+        lp_m.optimize()
+        if lp_m.Status != gp.GRB.OPTIMAL:
+            raise RuntimeError(f"Gurobi baseline LP in LP-VCG failed with status {lp_m.Status}")
+        while lazy_mode:
+            cand_x = np.asarray(lp_x.X, dtype=np.float64)
+            viol = np.flatnonzero((a_bind @ cand_x) > rhs_bind + _TOL)
+            if viol.size == 0:
+                break
+            new_rows = [int(r) for r in viol.tolist() if int(r) not in lp_active]
+            if not new_rows:
+                raise RuntimeError("LP-VCG baseline LP violated materialized row")
+            lp_m.addMConstr(a_bind[new_rows, :], lp_x, gp.GRB.LESS_EQUAL, rhs_bind[new_rows])
+            lp_active.update(new_rows)
+            lp_m.Params.Method = 1
+            lp_m.optimize()
+            if lp_m.Status != gp.GRB.OPTIMAL:
+                raise RuntimeError(f"Gurobi lazy LP-VCG failed with status {lp_m.Status}")
+        z_full = float(lp_m.ObjVal)
+        x_full = np.asarray(lp_x.X, dtype=np.float64)
+        lp_mass = np.bincount(
+            np.maximum(rmp.col_flight_idx, 0),
+            weights=np.where(rmp.col_flight_idx >= 0, x_full, 0.0),
+            minlength=n_flights,
+        )
+        lp_m.Params.Method = 1
+        lp_f_handles = lp_f_constrs.tolist()
+        for f_idx in eval_indices:
+            val = float(rmp.objectives[sel_by_flight[f_idx]])
+            if lp_mass[f_idx] <= 1e-9:
+                z_minus_f = z_full
+            else:
+                lp_f_handles[f_idx].RHS = 0.0
+                z_minus_f = None
+                while True:
+                    lp_m.optimize()
+                    if lp_m.Status != gp.GRB.OPTIMAL:
+                        break
+                    if not lazy_mode:
+                        z_minus_f = float(lp_m.ObjVal)
+                        break
+                    cand_x = np.asarray(lp_x.X, dtype=np.float64)
+                    viol = np.flatnonzero((a_bind @ cand_x) > rhs_bind + _TOL)
+                    if viol.size == 0:
+                        z_minus_f = float(lp_m.ObjVal)
+                        break
+                    new_rows = [int(r) for r in viol.tolist() if int(r) not in lp_active]
+                    if not new_rows:
+                        z_minus_f = float(lp_m.ObjVal)
+                        break
+                    lp_m.addMConstr(a_bind[new_rows, :], lp_x, gp.GRB.LESS_EQUAL, rhs_bind[new_rows])
+                    lp_active.update(new_rows)
+                lp_f_handles[f_idx].RHS = 1.0
+                if z_minus_f is None:
+                    continue
+            prices[int(rmp.flight_ids[f_idx])] = max(0.0, float(z_minus_f - (z_full - val)))
+    finally:
+        lp_m.dispose()
+    return prices
+
+
 def _compute_vcg_highs(
     rmp: RmpMatrix,
+    a_bind: csr_matrix,
+    rhs_bind: np.ndarray,
     f_mat: csr_matrix,
     sel_by_flight: dict[int, int],
     w_hat: float,
@@ -1630,18 +1972,30 @@ def _compute_vcg_highs(
     baseline_ip_optimal: bool,
     per_flight_time_limit_s: float,
     flight_duals: np.ndarray | None,
-    uncontested: np.ndarray,
+    skip_mask: np.ndarray,
     started: float,
 ) -> VcgEvaluationResult:
     """HiGHS fallback for :func:`compute_rmp_vcg_prices` (for tests or Gurobi-less hosts)."""
     n_flights, n_cols = f_mat.shape
-    a_all = vstack([f_mat, rmp.a_cap], format="csr")
-    rhs_all = np.concatenate([np.ones(n_flights, dtype=np.float64), rmp.cap_rhs])
+    a_all = vstack([f_mat, a_bind], format="csr") if a_bind.shape[0] > 0 else f_mat
+    rhs_all = (
+        np.concatenate([np.ones(n_flights, dtype=np.float64), rhs_bind])
+        if a_bind.shape[0] > 0
+        else np.ones(n_flights, dtype=np.float64)
+    )
     z_full: float | None = None
+    lp_mass = np.ones(n_flights, dtype=np.float64)
     if compute_lp_vcg:
         lp_full = linprog(-rmp.objectives, A_ub=a_all, b_ub=rhs_all, bounds=(0.0, None), method="highs")
-        if lp_full.success:
+        if lp_full.success and lp_full.fun is not None:
             z_full = float(-lp_full.fun)
+            if lp_full.x is not None:
+                x_full = np.asarray(lp_full.x, dtype=np.float64)
+                lp_mass = np.bincount(
+                    np.maximum(rmp.col_flight_idx, 0),
+                    weights=np.where(rmp.col_flight_idx >= 0, x_full, 0.0),
+                    minlength=n_flights,
+                )
 
     records: dict[int, FlightVcgRecord] = {}
     for f_idx in target_indices:
@@ -1655,12 +2009,18 @@ def _compute_vcg_highs(
 
         z_minus_f: float | None = None
         if compute_lp_vcg and z_full is not None:
-            rhs_tmp = rhs_all.copy()
-            rhs_tmp[f_idx] = 0.0
-            lp_sub = linprog(-rmp.objectives, A_ub=a_all, b_ub=rhs_tmp, bounds=(0.0, None), method="highs")
-            z_minus_f = float(-lp_sub.fun) if lp_sub.success else None
+            if lp_mass[f_idx] <= 1e-9:
+                z_minus_f = z_full
+            else:
+                rhs_tmp = rhs_all.copy()
+                rhs_tmp[f_idx] = 0.0
+                lp_sub = linprog(
+                    -rmp.objectives, A_ub=a_all, b_ub=rhs_tmp, bounds=(0.0, None), method="highs"
+                )
+                z_minus_f = float(-lp_sub.fun) if lp_sub.success and lp_sub.fun is not None else None
 
-        fast_skip = bool(baseline_ip_optimal and uncontested[f_idx])
+        lp_zero_certified = z_minus_f is not None and z_minus_f <= w_others + 1e-6
+        fast_skip = bool(lp_zero_certified or (baseline_ip_optimal and skip_mask[f_idx]))
         if fast_skip:
             w_lb = w_others
             w_ub = w_others
@@ -1741,6 +2101,8 @@ def compute_rmp_vcg_prices(
     baseline_ip_optimal: bool = False,
     backend: str = "auto",
     threads: int | None = None,
+    vcg_workers: int | None = None,
+    zero_externality_prefilter: bool = True,
 ) -> VcgEvaluationResult:
     """Compute fixed-pool RMP VCG prices and exact 4-term gaps for a schedule ``x_hat``.
 
@@ -1760,10 +2122,14 @@ def compute_rmp_vcg_prices(
     - per_flight_time_limit_s (float): Gurobi/HiGHS wall budget per leave-one-out MIP.
     - mip_gap (float): relative MIP optimality tolerance (scaled internally for ``N * M``).
     - compute_lp_vcg (bool): also solve leave-one-out LP relaxation ``z(F \\ {f})``.
-    - baseline_ip_optimal (bool): enable exact O(1) skip when flight ``f`` touches no shared row
-      and ``x_hat`` is certified optimal over ``rmp``.
+    - baseline_ip_optimal (bool): enable exact zero-externality skips when ``x_hat`` is
+      certified optimal over ``rmp``.
     - backend (str): ``"auto"``, ``"gurobi"``, or ``"highs"``.
-    - threads (int | None): optional Gurobi thread count override.
+    - threads (int | None): optional Gurobi total thread budget override.
+    - vcg_workers (int | None): parallel Gurobi worker models for leave-one-out MIPs;
+      ``None`` defaults to ``total_threads`` (1 thread per worker model).
+    - zero_externality_prefilter (bool): when True and ``baseline_ip_optimal=True``, run the
+      exact loss-bounded backward-vacating BFS to skip zero-externality flights identically.
 
     Return
     --------
@@ -1797,7 +2163,14 @@ def compute_rmp_vcg_prices(
         )
     drift_map = {} if drift_prices is None else drift_prices.records
     flight_duals = None if dual_solution is None else dual_solution.flight_duals
-    uncontested = _uncontested_flights_mask(rmp)
+    a_bind, rhs_bind = _bindable_capacity_submatrix(rmp)
+    skip_mask = (
+        _zero_externality_vcg_mask(
+            rmp, a_bind, rhs_bind, sel_by_flight, baseline_ip_optimal=baseline_ip_optimal
+        )
+        if zero_externality_prefilter
+        else _uncontested_flights_mask(rmp)
+    )
 
     gp = None if backend == "highs" else _import_gurobi()
     if backend == "gurobi" and gp is None:
@@ -1805,6 +2178,8 @@ def compute_rmp_vcg_prices(
     if gp is None:
         return _compute_vcg_highs(
             rmp,
+            a_bind,
+            rhs_bind,
             f_mat,
             sel_by_flight,
             w_hat,
@@ -1814,13 +2189,13 @@ def compute_rmp_vcg_prices(
             baseline_ip_optimal=baseline_ip_optimal,
             per_flight_time_limit_s=per_flight_time_limit_s,
             flight_duals=flight_duals,
-            uncontested=uncontested,
+            skip_mask=skip_mask,
             started=started,
         )
 
-    n_threads = gurobi_threads() if threads is None else int(threads)
-    n_cap_rows = rmp.a_cap.shape[0]
-    lazy_mode = n_cap_rows > 5000
+    total_threads = max(1, gurobi_threads() if threads is None else int(threads))
+    n_bind_rows = a_bind.shape[0]
+    lazy_mode = n_bind_rows > 5000
     cols_by_flight: list[list[int]] = [[] for _ in range(n_flights)]
     for col_i, f_i in enumerate(rmp.col_flight_idx.tolist()):
         if f_i >= 0:
@@ -1830,88 +2205,68 @@ def compute_rmp_vcg_prices(
     if sel_idx.size:
         base_start[sel_idx] = 1.0
 
-    lp_m = None
-    lp_x = None
-    lp_flight_handles = None
     lp_active: set[int] = set()
     z_full: float | None = None
+    z_minus_map: dict[int, float | None] = {}
 
     if lazy_mode:
         seed_vec = base_start if dual_solution is None else (base_start + np.maximum(dual_solution.x, 0.0))
-        seed_rows = np.flatnonzero((rmp.a_cap @ seed_vec) > 1e-4).astype(np.int64)
+        seed_rows = np.flatnonzero((a_bind @ seed_vec) > 1e-4).astype(np.int64)
         lp_active = set(seed_rows.tolist())
     else:
-        lp_active = set(range(n_cap_rows))
+        lp_active = set(range(n_bind_rows))
 
     if compute_lp_vcg:
         lp_m = gp.Model("drift-vcg-lp")
-        lp_m.Params.OutputFlag = 0
-        lp_m.Params.Threads = n_threads
-        lp_m.Params.Seed = 0
-        lp_m.Params.Method = 2
-        lp_m.Params.Crossover = 1
-        lp_m.ModelSense = gp.GRB.MAXIMIZE
-        lp_x = lp_m.addMVar(n_cols, lb=0.0, obj=rmp.objectives)
-        lp_f_constrs = lp_m.addMConstr(f_mat, lp_x, gp.GRB.LESS_EQUAL, np.ones(n_flights, dtype=np.float64))
-        if lp_active:
-            act_arr = np.asarray(sorted(lp_active), dtype=np.int64)
-            lp_m.addMConstr(rmp.a_cap[act_arr, :], lp_x, gp.GRB.LESS_EQUAL, rmp.cap_rhs[act_arr])
-        lp_m.optimize()
-        if lp_m.Status != gp.GRB.OPTIMAL:
-            raise RuntimeError(f"Gurobi baseline LP in VCG failed with status {lp_m.Status}")
-        while lazy_mode:
-            cand_x = np.asarray(lp_x.X, dtype=np.float64)
-            viol = np.flatnonzero((rmp.a_cap @ cand_x) > rmp.cap_rhs + _TOL)
-            if viol.size == 0:
-                break
-            new_rows = [int(r) for r in viol.tolist() if int(r) not in lp_active]
-            if not new_rows:
-                raise RuntimeError("LP violated already-materialized capacity row")
-            lp_m.addMConstr(rmp.a_cap[new_rows, :], lp_x, gp.GRB.LESS_EQUAL, rmp.cap_rhs[new_rows])
-            lp_active.update(new_rows)
-            lp_m.Params.Method = 1
+        try:
+            lp_m.Params.OutputFlag = 0
+            lp_m.Params.Threads = total_threads
+            lp_m.Params.Seed = 0
+            lp_m.Params.Method = 2
+            lp_m.Params.Crossover = 1
+            lp_m.ModelSense = gp.GRB.MAXIMIZE
+            lp_x = lp_m.addMVar(n_cols, lb=0.0, obj=rmp.objectives)
+            lp_f_constrs = lp_m.addMConstr(
+                f_mat, lp_x, gp.GRB.LESS_EQUAL, np.ones(n_flights, dtype=np.float64)
+            )
+            if lp_active:
+                act_arr = np.asarray(sorted(lp_active), dtype=np.int64)
+                lp_m.addMConstr(a_bind[act_arr, :], lp_x, gp.GRB.LESS_EQUAL, rhs_bind[act_arr])
             lp_m.optimize()
             if lp_m.Status != gp.GRB.OPTIMAL:
-                raise RuntimeError(f"Gurobi baseline lazy LP failed with status {lp_m.Status}")
-        z_full = float(lp_m.ObjVal)
-        # Switch to dual simplex so changing one flight row RHS warm-starts cleanly from the basis.
-        lp_m.Params.Method = 1
-        lp_flight_handles = lp_f_constrs.tolist()
-        if flight_duals is None:
-            flight_duals = np.maximum(np.asarray(lp_f_constrs.Pi, dtype=np.float64), 0.0)
-
-    mip_active = set(lp_active)
-    mip_m = gp.Model("drift-vcg-mip")
-    mip_m.Params.OutputFlag = 0
-    mip_m.Params.Threads = n_threads
-    mip_m.Params.Seed = 0
-    mip_m.Params.TimeLimit = float(per_flight_time_limit_s)
-    mip_m.Params.MIPGap = 0.0
-    mip_m.Params.MIPGapAbs = max(1e-6, float(mip_gap))
-    mip_m.ModelSense = gp.GRB.MAXIMIZE
-    mip_x = mip_m.addMVar(n_cols, vtype=gp.GRB.BINARY, obj=rmp.objectives)
-    mip_f_constrs = mip_m.addMConstr(f_mat, mip_x, gp.GRB.LESS_EQUAL, np.ones(n_flights, dtype=np.float64))
-    if mip_active:
-        act_arr = np.asarray(sorted(mip_active), dtype=np.int64)
-        mip_m.addMConstr(rmp.a_cap[act_arr, :], mip_x, gp.GRB.LESS_EQUAL, rmp.cap_rhs[act_arr])
-    mip_m.update()
-    flight_row_handles = mip_f_constrs.tolist()
-    mip_vars = mip_x.tolist()
-
-    records: dict[int, FlightVcgRecord] = {}
-    try:
-        for f_idx in target_indices:
-            fid = int(rmp.flight_ids[f_idx])
-            col_idx = sel_by_flight.get(f_idx)
-            assigned = col_idx is not None
-            val = float(rmp.objectives[col_idx]) if col_idx is not None else 0.0
-            w_others = w_hat - val
-            p_drift = drift_map[fid].drift_price if fid in drift_map else 0.0
-            u_hat = val - p_drift
-
-            z_minus_f: float | None = None
-            if lp_m is not None and lp_x is not None and lp_flight_handles is not None:
+                raise RuntimeError(f"Gurobi baseline LP in VCG failed with status {lp_m.Status}")
+            while lazy_mode:
+                cand_x = np.asarray(lp_x.X, dtype=np.float64)
+                viol = np.flatnonzero((a_bind @ cand_x) > rhs_bind + _TOL)
+                if viol.size == 0:
+                    break
+                new_rows = [int(r) for r in viol.tolist() if int(r) not in lp_active]
+                if not new_rows:
+                    raise RuntimeError("LP violated already-materialized capacity row")
+                lp_m.addMConstr(a_bind[new_rows, :], lp_x, gp.GRB.LESS_EQUAL, rhs_bind[new_rows])
+                lp_active.update(new_rows)
+                lp_m.Params.Method = 1
+                lp_m.optimize()
+                if lp_m.Status != gp.GRB.OPTIMAL:
+                    raise RuntimeError(f"Gurobi baseline lazy LP failed with status {lp_m.Status}")
+            z_full = float(lp_m.ObjVal)
+            x_full = np.asarray(lp_x.X, dtype=np.float64)
+            lp_mass = np.bincount(
+                np.maximum(rmp.col_flight_idx, 0),
+                weights=np.where(rmp.col_flight_idx >= 0, x_full, 0.0),
+                minlength=n_flights,
+            )
+            # Switch to dual simplex so changing one flight row RHS warm-starts cleanly.
+            lp_m.Params.Method = 1
+            lp_flight_handles = lp_f_constrs.tolist()
+            if flight_duals is None:
+                flight_duals = np.maximum(np.asarray(lp_f_constrs.Pi, dtype=np.float64), 0.0)
+            for f_idx in target_indices:
+                if lp_mass[f_idx] <= 1e-9:
+                    z_minus_map[f_idx] = z_full
+                    continue
                 lp_flight_handles[f_idx].RHS = 0.0
+                z_minus_f: float | None = None
                 while True:
                     lp_m.optimize()
                     if lp_m.Status != gp.GRB.OPTIMAL:
@@ -1920,7 +2275,7 @@ def compute_rmp_vcg_prices(
                         z_minus_f = float(lp_m.ObjVal)
                         break
                     cand_x = np.asarray(lp_x.X, dtype=np.float64)
-                    viol = np.flatnonzero((rmp.a_cap @ cand_x) > rmp.cap_rhs + _TOL)
+                    viol = np.flatnonzero((a_bind @ cand_x) > rhs_bind + _TOL)
                     if viol.size == 0:
                         z_minus_f = float(lp_m.ObjVal)
                         break
@@ -1928,97 +2283,167 @@ def compute_rmp_vcg_prices(
                     if not new_rows:
                         z_minus_f = float(lp_m.ObjVal)
                         break
-                    lp_m.addMConstr(
-                        rmp.a_cap[new_rows, :], lp_x, gp.GRB.LESS_EQUAL, rmp.cap_rhs[new_rows]
-                    )
+                    lp_m.addMConstr(a_bind[new_rows, :], lp_x, gp.GRB.LESS_EQUAL, rhs_bind[new_rows])
                     lp_active.update(new_rows)
                 lp_flight_handles[f_idx].RHS = 1.0
-
-            lp_zero_certified = z_minus_f is not None and z_minus_f <= w_others + 1e-6
-            fast_skip = bool(lp_zero_certified or (baseline_ip_optimal and uncontested[f_idx]))
-            if fast_skip:
-                w_lb = w_others
-                w_ub = w_others
-                ip_opt = True
-            else:
-                flight_row_handles[f_idx].RHS = 0.0
-                for c_i in cols_by_flight[f_idx]:
-                    mip_vars[c_i].UB = 0.0
-                start_vec = base_start.copy()
-                if col_idx is not None:
-                    start_vec[col_idx] = 0.0
-                t_end = time.monotonic() + float(per_flight_time_limit_s)
-                best_ub = z_minus_f if z_minus_f is not None else math.inf
-                w_lb = w_others
-                ip_opt = False
-                while True:
-                    rem_s = t_end - time.monotonic()
-                    if rem_s <= 0.01:
-                        break
-                    mip_m.Params.TimeLimit = rem_s
-                    mip_x.Start = start_vec
-                    mip_m.optimize()
-                    raw_ub = float(mip_m.ObjBound)
-                    if math.isfinite(raw_ub) and abs(raw_ub) < 0.5 * float(gp.GRB.INFINITY):
-                        best_ub = min(best_ub, raw_ub)
-                    if mip_m.SolCount < 1:
-                        break
-                    if not lazy_mode:
-                        w_lb = max(w_others, float(mip_m.ObjVal))
-                        ip_opt = mip_m.Status == gp.GRB.OPTIMAL
-                        break
-                    cand_x = np.asarray(mip_x.X, dtype=np.float64)
-                    viol = np.flatnonzero((rmp.a_cap @ cand_x) > rmp.cap_rhs + 1e-6)
-                    if viol.size == 0:
-                        w_lb = max(w_others, float(mip_m.ObjVal))
-                        ip_opt = mip_m.Status == gp.GRB.OPTIMAL
-                        break
-                    new_rows = [int(r) for r in viol.tolist() if int(r) not in mip_active]
-                    if not new_rows:
-                        raise RuntimeError("MIP violated already-materialized capacity row")
-                    mip_m.addMConstr(
-                        rmp.a_cap[new_rows, :], mip_x, gp.GRB.LESS_EQUAL, rmp.cap_rhs[new_rows]
-                    )
-                    mip_active.update(new_rows)
-                w_ub = max(w_lb, best_ub)
-                for c_i in cols_by_flight[f_idx]:
-                    mip_vars[c_i].UB = 1.0
-                flight_row_handles[f_idx].RHS = 1.0
-
-            if z_minus_f is not None:
-                w_ub = min(w_ub, max(w_lb, z_minus_f))
-            vcg_lb = max(0.0, w_lb - w_others)
-            vcg_ub = max(vcg_lb, w_ub - w_others)
-            lp_vcg = None if (z_full is None or z_minus_f is None) else float(z_minus_f - (z_full - val))
-            pi_f = None if flight_duals is None else float(flight_duals[f_idx])
-            term_a = None if z_full is None else float(z_full - w_hat)
-            term_d = None if z_minus_f is None else float(z_minus_f - w_lb)
-            term_b = None if pi_f is None else float(pi_f - u_hat)
-            term_c = None if (z_full is None or z_minus_f is None or pi_f is None) else float(
-                z_full - pi_f - z_minus_f
-            )
-            records[fid] = FlightVcgRecord(
-                flight_id=fid,
-                assigned=assigned,
-                route_value=val,
-                drift_price=p_drift,
-                vcg_price_lb=vcg_lb,
-                vcg_price_ub=vcg_ub,
-                ip_optimal=ip_opt,
-                lp_vcg_price=lp_vcg,
-                coalition_excess_lb=vcg_lb - p_drift,
-                coalition_excess_ub=vcg_ub - p_drift,
-                underpriced_strictly=(vcg_lb - p_drift) > 1e-5,
-                term_a_f_integrality_gap=term_a,
-                term_d_minus_f_integrality_gap=term_d,
-                term_b_surplus_regret=term_b,
-                term_c_dual_slack=term_c,
-                fast_exact_skip=fast_skip,
-            )
-    finally:
-        mip_m.dispose()
-        if lp_m is not None:
+                z_minus_map[f_idx] = z_minus_f
+        finally:
             lp_m.dispose()
+
+    fast_skip_map: dict[int, bool] = {}
+    todo_mip: list[int] = []
+    for f_idx in target_indices:
+        col_idx = sel_by_flight.get(f_idx)
+        val = float(rmp.objectives[col_idx]) if col_idx is not None else 0.0
+        w_others = w_hat - val
+        z_minus_f = z_minus_map.get(f_idx)
+        lp_zero_certified = z_minus_f is not None and z_minus_f <= w_others + 1e-6
+        fast_skip = bool(lp_zero_certified or (baseline_ip_optimal and skip_mask[f_idx]))
+        fast_skip_map[f_idx] = fast_skip
+        if not fast_skip:
+            todo_mip.append(f_idx)
+
+    mip_results: dict[int, tuple[float, float, bool]] = {}
+    if todo_mip:
+        seed_active = tuple(sorted(lp_active))
+        req_workers = total_threads if vcg_workers is None else max(1, int(vcg_workers))
+        actual_workers = min(req_workers, len(todo_mip))
+        per_worker_threads = max(1, total_threads // actual_workers)
+
+        def _solve_chunk(chunk: Sequence[int]) -> dict[int, tuple[float, float, bool]]:
+            chunk_out: dict[int, tuple[float, float, bool]] = {}
+            mip_active = set(seed_active)
+            mip_m = gp.Model("drift-vcg-mip")
+            try:
+                mip_m.Params.OutputFlag = 0
+                mip_m.Params.Threads = per_worker_threads
+                mip_m.Params.Seed = 0
+                mip_m.Params.TimeLimit = float(per_flight_time_limit_s)
+                mip_m.Params.MIPGap = 0.0
+                mip_m.Params.MIPGapAbs = max(1e-6, float(mip_gap))
+                mip_m.ModelSense = gp.GRB.MAXIMIZE
+                mip_x = mip_m.addMVar(n_cols, vtype=gp.GRB.BINARY, obj=rmp.objectives)
+                mip_f_constrs = mip_m.addMConstr(
+                    f_mat, mip_x, gp.GRB.LESS_EQUAL, np.ones(n_flights, dtype=np.float64)
+                )
+                if mip_active:
+                    act_arr = np.asarray(sorted(mip_active), dtype=np.int64)
+                    mip_m.addMConstr(a_bind[act_arr, :], mip_x, gp.GRB.LESS_EQUAL, rhs_bind[act_arr])
+                mip_m.update()
+                flight_row_handles = mip_f_constrs.tolist()
+                mip_vars = mip_x.tolist()
+
+                for f_idx in chunk:
+                    col_idx = sel_by_flight.get(f_idx)
+                    val = float(rmp.objectives[col_idx]) if col_idx is not None else 0.0
+                    w_others = w_hat - val
+                    z_minus_f = z_minus_map.get(f_idx)
+                    flight_row_handles[f_idx].RHS = 0.0
+                    for c_i in cols_by_flight[f_idx]:
+                        mip_vars[c_i].UB = 0.0
+                    start_vec = base_start.copy()
+                    if col_idx is not None:
+                        start_vec[col_idx] = 0.0
+                    t_end = time.monotonic() + float(per_flight_time_limit_s)
+                    best_ub = z_minus_f if z_minus_f is not None else math.inf
+                    w_lb = w_others
+                    ip_opt = False
+                    while True:
+                        rem_s = t_end - time.monotonic()
+                        if rem_s <= 0.01:
+                            break
+                        mip_m.Params.TimeLimit = rem_s
+                        mip_x.Start = start_vec
+                        mip_m.optimize()
+                        raw_ub = float(mip_m.ObjBound)
+                        if math.isfinite(raw_ub) and abs(raw_ub) < 0.5 * float(gp.GRB.INFINITY):
+                            best_ub = min(best_ub, raw_ub)
+                        if mip_m.SolCount < 1:
+                            break
+                        if not lazy_mode:
+                            w_lb = max(w_others, float(mip_m.ObjVal))
+                            ip_opt = mip_m.Status == gp.GRB.OPTIMAL
+                            break
+                        cand_x = np.asarray(mip_x.X, dtype=np.float64)
+                        viol = np.flatnonzero((a_bind @ cand_x) > rhs_bind + 1e-6)
+                        if viol.size == 0:
+                            w_lb = max(w_others, float(mip_m.ObjVal))
+                            ip_opt = mip_m.Status == gp.GRB.OPTIMAL
+                            break
+                        new_rows = [int(r) for r in viol.tolist() if int(r) not in mip_active]
+                        if not new_rows:
+                            raise RuntimeError("MIP violated already-materialized capacity row")
+                        mip_m.addMConstr(
+                            a_bind[new_rows, :], mip_x, gp.GRB.LESS_EQUAL, rhs_bind[new_rows]
+                        )
+                        mip_active.update(new_rows)
+                    w_ub = max(w_lb, best_ub)
+                    for c_i in cols_by_flight[f_idx]:
+                        mip_vars[c_i].UB = 1.0
+                    flight_row_handles[f_idx].RHS = 1.0
+                    chunk_out[f_idx] = (w_lb, w_ub, ip_opt)
+            finally:
+                mip_m.dispose()
+            return chunk_out
+
+        if actual_workers == 1:
+            mip_results.update(_solve_chunk(todo_mip))
+        else:
+            chunks = [todo_mip[w::actual_workers] for w in range(actual_workers)]
+            with ThreadPoolExecutor(max_workers=actual_workers) as pool:
+                for chunk_out in pool.map(_solve_chunk, chunks):
+                    mip_results.update(chunk_out)
+
+    records: dict[int, FlightVcgRecord] = {}
+    for f_idx in target_indices:
+        fid = int(rmp.flight_ids[f_idx])
+        col_idx = sel_by_flight.get(f_idx)
+        assigned = col_idx is not None
+        val = float(rmp.objectives[col_idx]) if col_idx is not None else 0.0
+        w_others = w_hat - val
+        p_drift = drift_map[fid].drift_price if fid in drift_map else 0.0
+        u_hat = val - p_drift
+        z_minus_f = z_minus_map.get(f_idx)
+        fast_skip = fast_skip_map[f_idx]
+        if fast_skip:
+            w_lb = w_others
+            w_ub = w_others
+            ip_opt = True
+        else:
+            w_lb, w_ub, ip_opt = mip_results[f_idx]
+
+        if z_minus_f is not None:
+            w_ub = min(w_ub, max(w_lb, z_minus_f))
+        vcg_lb = max(0.0, w_lb - w_others)
+        vcg_ub = max(vcg_lb, w_ub - w_others)
+        lp_vcg = None if (z_full is None or z_minus_f is None) else float(z_minus_f - (z_full - val))
+        pi_f = None if flight_duals is None else float(flight_duals[f_idx])
+        term_a = None if z_full is None else float(z_full - w_hat)
+        term_d = None if z_minus_f is None else float(z_minus_f - w_lb)
+        term_b = None if pi_f is None else float(pi_f - u_hat)
+        term_c = (
+            None
+            if (z_full is None or z_minus_f is None or pi_f is None)
+            else float(z_full - pi_f - z_minus_f)
+        )
+        records[fid] = FlightVcgRecord(
+            flight_id=fid,
+            assigned=assigned,
+            route_value=val,
+            drift_price=p_drift,
+            vcg_price_lb=vcg_lb,
+            vcg_price_ub=vcg_ub,
+            ip_optimal=ip_opt,
+            lp_vcg_price=lp_vcg,
+            coalition_excess_lb=vcg_lb - p_drift,
+            coalition_excess_ub=vcg_ub - p_drift,
+            underpriced_strictly=(vcg_lb - p_drift) > 1e-5,
+            term_a_f_integrality_gap=term_a,
+            term_d_minus_f_integrality_gap=term_d,
+            term_b_surplus_regret=term_b,
+            term_c_dual_slack=term_c,
+            fast_exact_skip=fast_skip,
+        )
 
     total_drift = math.fsum(rec.drift_price for rec in records.values())
     total_vcg_lb = math.fsum(rec.vcg_price_lb for rec in records.values())
@@ -2056,6 +2481,7 @@ __all__ = [
     "compute_day_raghavan_prices_from_master",
     "compute_drift_prices",
     "compute_drift_prices_from_matrix",
+    "compute_rmp_lp_vcg_prices",
     "compute_rmp_vcg_prices",
     "extract_rmp_matrix",
     "resolve_selection_indices",

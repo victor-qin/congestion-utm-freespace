@@ -108,10 +108,15 @@ Foreign or replaced outputs go through canonical validation.
 
 **Pricing preparation** shares immutable topology, packed prices, forbidden
 rows, and root calculations between bootstrap and full DP. Incumbent-dependent
-bounds are rebuilt for each stage. The native bootstrap and sink bound screening
+bounds and root class IDs are rebuilt for each stage. Visit windows use copied
+cumulative prices; corrections for claims already charged at the route's start
+use the original individual prices, packed once and reused across stages.
+The native bootstrap and sink bound screening
 avoid Python work; complete route certification still checks actual geometry.
-Native tie comparisons walk immutable parent chains without constructing whole
-paths. Hash collisions and shared suffixes do not change lexicographic ordering.
+Pricing tie comparisons walk immutable parent chains without constructing whole
+paths or allocating path buffers. Feasible search retains buffers for comparisons
+between paths of different lengths. Hash collisions and shared suffixes do not
+change lexicographic ordering.
 
 **Capacity separation** uses the existing row-to-column index. It skips rows
 already in the model and proves that some remaining rows cannot violate capacity
@@ -120,7 +125,7 @@ scan for unusual public inputs, changed fixed loads, and tight tolerances.
 
 ## Measured results and limits
 
-The latest controlled comparison isolates capacity separation and worker
+The latest full-simulation comparison isolates capacity separation and worker
 certification against branch commit `40c25e9`, which already contains the earlier
 pricing improvements. Both arms used 1200 seconds of outbound FAA demand,
 12 pricing workers, 4 Gurobi threads, six extra hops, one priced column per flight,
@@ -149,6 +154,17 @@ path comparison changes and 7.35% from shared preparation plus compiled bootstra
 These use different successive baselines and must not be added. A 25-second IP
 cap helped seed 0 but required an extra round on seed 1; retain 30 seconds.
 Each comparison has one serial trial per arm and seed, without a variance estimate.
+
+The September 16 price-passing cleanup removes unused exact-row packing and
+reuses sorted starting-claim prices across search stages. Isolated `prepare_duals`
+timings on 32 matched flights per seed/round improved by 33–42% across rounds 1
+and 6. Final first-round pricing replays with 12 workers took 84.35 → 82.86 seconds
+on seed 0 and 89.54 → 89.75 seconds on seed 1, with exact routes, claims, costs,
+reduced costs and recorded search work. This does not establish a whole-pricing
+speedup. A shared compiled visit-price helper was tested and removed after adding
+overhead; the original native call sequence remains. There was one final paired
+trial per seed and no new full-simulation/IP run. Detailed evidence is in the local
+`.context/colgen/price_preparation_20260916/REPORT.md` and the sibling `_final` folder.
 
 See [the benchmark tools](../analysis/colgen/README.md) for reproduction and
 [the consolidated evidence](../analysis/colgen/results.json) for precise values,

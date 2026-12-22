@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import heapq
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numba import njit, types
@@ -27,13 +28,53 @@ from .dp_kernel import (
     _visit_hits_forbidden,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import MutableMapping, MutableSequence, Set as AbstractSet
+    from typing import TypeVar
+
+    from numpy.typing import NDArray
+
+    from ...config import SimConfig
+    from .network import FlightGraph, RowKey
+    from .objective import CostModel
+    from .pricing import DualView
+    from .translate import Column
+
+    _LabelArrays = tuple[
+        NDArray[np.int32], NDArray[np.int64], NDArray[np.int32],
+        NDArray[np.float64], NDArray[np.int32], NDArray[np.int64],
+    ]
+    _TopologyArrays = tuple[
+        NDArray[np.int32], NDArray[np.int32], NDArray[np.uint8],
+        NDArray[np.int32], NDArray[np.uint8], NDArray[np.int32], NDArray[np.int32],
+    ]
+    _DualArrays = tuple[
+        NDArray[np.int32], NDArray[np.int32], NDArray[np.int64], NDArray[np.float64],
+    ]
+    _PaidRowArrays = tuple[
+        NDArray[np.int32], NDArray[np.int32], NDArray[np.int32], NDArray[np.float64],
+    ]
+    _SinkScreen = tuple[
+        NDArray[np.int32], NDArray[np.int32], NDArray[np.float64],
+        NDArray[np.int32], NDArray[np.float64],
+    ]
+    _Incumbent = tuple[float, Column] | None
+    _BootstrapResult = tuple[_Incumbent, int]
+    _ArrayScalar = TypeVar("_ArrayScalar", bound=np.generic)
+
 # Unique serials settle every tie before the compact label and finished fields.
 _QUEUE_ITEM = types.Tuple((types.float64, types.int64, types.int64, types.int64, types.boolean))
 _DONE, _GOAL, _YIELD, _DECLINED = range(4)
 
 
 @njit(cache=True, nogil=True)
-def _priority(hops, distance, paid, delay, destination):
+def _priority(
+    hops: int,
+    distance: int,
+    paid: float,
+    delay: NDArray[np.float64],
+    destination: NDArray[np.float64],
+) -> float:
     """Preserve the reference's order of operations, including max's first argument."""
     total = max(1, hops + distance)
     if total >= len(delay):
@@ -45,22 +86,48 @@ def _priority(hops, distance, paid, delay, destination):
 
 
 @njit(cache=True, nogil=True)
-def _advance(frontier, states, control, labels, topology, duals, paid_rows,
-             forbidden, limits, delay, destination, screen, partials, recent, other):
+def _advance(
+    frontier: MutableSequence[tuple[float, int, int, int, bool]],
+    states: MutableMapping[np.uint64, np.int64],
+    control: NDArray[np.int64],
+    labels: _LabelArrays,
+    topology: _TopologyArrays,
+    duals: _DualArrays,
+    paid_rows: _PaidRowArrays,
+    forbidden: tuple[NDArray[np.uint64], int, int],
+    limits: tuple[int, int, int, int, int, int, int, int, int, int],
+    delay: NDArray[np.float64],
+    destination: NDArray[np.float64],
+    screen: _SinkScreen,
+    partials: NDArray[np.float64],
+    recent: NDArray[np.int32],
+    other: NDArray[np.int32],
+) -> tuple[int, int]:
     """Expand until a sink, bounded host deadline checkpoint, or exhaustion.
 
     Parameters
     ------------
-    - frontier, states: Persistent heap and collision-chain heads for this root.
-    - control, labels: Caller-owned resume counters and parent-chain arrays.
-    - topology, duals, paid_rows, forbidden: Read-only packed graph and prices.
-    - limits, delay, destination: Root clock, search limits and completion estimates.
-    - screen: Stage-local admissible sink-bound inputs; never the queue priority.
-    - partials, recent, other: Reusable exact-sum and history scratch.
+    - frontier (MutableSequence): Numba heap of (bound, distance, serial, label, finished).
+    - states (MutableMapping): Numba map from state hashes to collision-chain heads.
+    - control (NDArray[int64]): Expansion, label, serial, sink-request and sink-skip counts.
+    - labels (_LabelArrays): Cell, parent, hops, paid cost, first cell and collision link.
+    - topology (_TopologyArrays): Arc starts, targets, roles, distances, destination mask
+      and axial cell coordinates.
+    - duals (_DualArrays): Cell series, first steps, prefix starts and price prefixes.
+    - paid_rows (_PaidRowArrays): Root-paid row starts, cells, steps and prices.
+    - forbidden (tuple): Forbidden-row bitset, row step count and first row step.
+    - limits (tuple): Start, last step, hop cap, revisit/history depths, first-hop flag,
+      expansion budget, lower/upper window offsets and turn-rule flag.
+    - delay (NDArray[float64]): Delay bounds indexed by total hops.
+    - destination (NDArray[float64]): Positive destination costs indexed by total hops.
+    - screen (_SinkScreen): Envelope starts/lengths, cutoff, active flag and objective inputs.
+    - partials (NDArray[float64]): Reusable exact-sum scratch.
+    - recent (NDArray[int32]): Current label's recent-cell scratch.
+    - other (NDArray[int32]): Comparison label's recent-cell scratch.
 
     Return
     --------
-    - (status, label): Pause reason and candidate label, or -1 without a candidate.
+    - result (tuple[int, int]): Pause reason and candidate label, or -1 without a candidate.
     """
     cells, parent, hops_array, paid_array, first_array, links = labels
     arc_start, arc_target, roles, remaining, destinations, cell_q, cell_r = topology
@@ -178,23 +245,53 @@ def _advance(frontier, states, control, labels, topology, duals, paid_rows,
 
 
 def goal_directed_bootstrap(
-    fg, duals, pi_f, cfg, benefit, forbidden_rows, model,
-    variants, order, topology, envelopes, *, incumbent, max_labels, deadline,
-    prepared_rows=None, prepared_duals=None, prepared_forbidden=None, diagnostics=None,
-):
+    fg: FlightGraph,
+    duals: DualView,
+    pi_f: float,
+    cfg: SimConfig,
+    benefit: float,
+    forbidden_rows: AbstractSet[RowKey],
+    model: CostModel,
+    variants: dp_prepare.PreparedVariants,
+    order: NDArray[np.intp],
+    topology: dp_prepare.PreparedTopology,
+    envelopes: dp_prepare.CompletionEnvelopes,
+    *,
+    incumbent: _Incumbent,
+    max_labels: int,
+    deadline: float | None,
+    prepared_rows: dp_prepare.PreparedRows | None = None,
+    prepared_duals: dp_prepare.PreparedDuals | None = None,
+    prepared_forbidden: dp_prepare.PreparedForbidden | None = None,
+    diagnostics: dict[str, bool | int | str | None] | None = None,
+) -> _BootstrapResult | None:
     """Run exactly the bounded Python goal search, pausing for its sink certifier.
 
     Parameters
     ------------
-    - fg, duals, pi_f, cfg, benefit, forbidden_rows, model: Pricing subproblem.
-    - variants, order, topology, envelopes: Already ranked roots and shared preparation.
-    - incumbent, max_labels, deadline: Initial cutoff, total expansion cap and deadline.
-    - prepared_rows, prepared_duals, prepared_forbidden: Optional shared packed inputs.
+    - fg (FlightGraph): Single-flight pricing graph and timing limits.
+    - duals (DualView): Current capacity prices and claim-window offsets.
+    - pi_f (float): Flight constraint's dual price.
+    - cfg (SimConfig): Simulation geometry and timing configuration.
+    - benefit (float): Objective benefit of serving this flight.
+    - forbidden_rows (AbstractSet[RowKey]): Capacity rows excluded from candidate routes.
+    - model (CostModel): Ground-delay and airborne-detour objective weights.
+    - variants (PreparedVariants): Packed departure/lane roots with initial paid costs.
+    - order (NDArray[intp]): Root indices in the caller's search order.
+    - topology (PreparedTopology): Shared graph arrays and cell-coordinate mapping.
+    - envelopes (CompletionEnvelopes): Shared delay and destination-cost bounds.
+    - incumbent (_Incumbent): Initial (reduced cost, column), or None without a candidate.
+    - max_labels (int): Total expansion budget across roots.
+    - deadline (float | None): Monotonic wall-clock deadline, or None without a deadline.
+    - prepared_rows (PreparedRows | None): Shared row indexing, or None to prepare here.
+    - prepared_duals (PreparedDuals | None): Shared packed prices, or None to prepare here.
+    - prepared_forbidden (PreparedForbidden | None): Shared exclusions, or None to pack here.
     - diagnostics (dict | None): Native-use, expansion, sink ask/skip and decline evidence.
 
     Return
     --------
-    - result (tuple | None): (incumbent, expansion count), or None to use the oracle.
+    - result (_BootstrapResult | None): (incumbent, expansion count), where incumbent may
+      be None; an outer None requests the Python oracle instead of a native result.
 
     The sink screen reuses the DP's admissible delay and unavoidable positive endpoint
     costs, with the same negative-credit allowance and recomputation slack. It uses ZERO
@@ -208,13 +305,13 @@ def goal_directed_bootstrap(
     """
     from . import pricing
 
-    def decline(reason):
+    def decline(reason: str | None) -> None:
         """Return an explicit unsupported verdict without hiding programming errors."""
         if diagnostics is not None:
             diagnostics.update(native_used=False, decline_reason=reason)
         return None
 
-    def completed(value, expanded):
+    def completed(value: _Incumbent, expanded: int) -> _BootstrapResult:
         """Keep diagnostic counts separate from the caller's global search record."""
         if diagnostics is not None:
             diagnostics.update(native_used=True, expanded=expanded, decline_reason=None,
@@ -351,7 +448,7 @@ def warm_kernel() -> bool:
     Production workers deliberately do not call this: their first-call cache loading
     belongs in solve time. A benchmark may call it before timing and record that cost.
     """
-    def readonly(array):
+    def readonly(array: NDArray[_ArrayScalar]) -> NDArray[_ArrayScalar]:
         """Match shared topology/duals and forbidden-array Numba mutability types."""
         array.setflags(write=False)
         return array

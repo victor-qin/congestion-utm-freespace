@@ -928,9 +928,15 @@ def test_zeta_pool_work_stealing_async_settle_and_streamed_seeds(monkeypatch):
         # worker 0, exercising a genuine cross-worker steal, _WireKnownColumns, and deferred_drops.
         orig_collect = pool._collect
         r1_steal_active = [True]
+        w1_owned_count = sum(1 for w in owners_after_seed.values() if w == 1)
 
         def _delay_w0(deadline, workers):
-            if r1_steal_active[0] and 0 in workers and 1 in workers and len(wire_sent[1]) < 3:
+            if (
+                r1_steal_active[0]
+                and 0 in workers
+                and 1 in workers
+                and len(wire_sent[1]) <= w1_owned_count
+            ):
                 return orig_collect(deadline, {w for w in workers if w != 0})
             return orig_collect(deadline, workers)
 

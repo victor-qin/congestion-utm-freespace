@@ -19,6 +19,7 @@ payments ``p_f`` directly over an integer RMP allocation ``x_hat`` on fixed colu
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -497,6 +498,8 @@ def _solve_separation_gurobi_direct(
     threads: int,
     sep_started: float,
     solution_pool_size: int = 1,
+    persisted_lazy_rows: set[int] | None = None,
+    lazy_lock: threading.Lock | None = None,
 ) -> _SeparationOutcome:
     """Solve the separation binary MIP directly with all bindable capacity rows.
 
@@ -600,6 +603,8 @@ def _solve_separation_gurobi_lazy(
     threads: int,
     sep_started: float,
     solution_pool_size: int = 1,
+    persisted_lazy_rows: set[int] | None = None,
+    lazy_lock: threading.Lock | None = None,
 ) -> _SeparationOutcome:
     """Solve large separation MIP via dual-simplex lazy LP + LP-seeded ``cbLazy`` Gurobi tree.
 
@@ -630,6 +635,16 @@ def _solve_separation_gurobi_lazy(
     ws_obj = float(np.dot(v_tilde_act, ws_act))
     ws_cols = np.flatnonzero(ws_act > 0.5).astype(np.int64)
     seed_set = set(np.flatnonzero((a_bind @ ws_act) > 0.5).astype(int).tolist())
+    if persisted_lazy_rows and bindable_rows.size > 0:
+        if lazy_lock is not None:
+            with lazy_lock:
+                persisted_snap = set(persisted_lazy_rows)
+        else:
+            persisted_snap = set(persisted_lazy_rows)
+        for r_loc, r_glob in enumerate(bindable_rows.tolist()):
+            if r_glob in persisted_snap:
+                seed_set.add(r_loc)
+    newly_sep_global: set[int] = set()
 
     # Stage A: Dual-simplex lazy separation LP to tighten the root bound & seed active rows.
     z_sep_lp = math.inf
@@ -668,13 +683,24 @@ def _solve_separation_gurobi_lazy(
                 break
             m_lp.addMConstr(a_bind[new_rows, :], x_lp, gp.GRB.LESS_EQUAL, rhs_bind[new_rows])
             seed_set.update(new_rows)
+            for r_loc in new_rows:
+                newly_sep_global.add(int(bindable_rows[r_loc]))
             m_lp.Params.Method = 1
     finally:
         m_lp.dispose()
 
+    def _flush_lazy_rows() -> None:
+        if persisted_lazy_rows is not None and newly_sep_global:
+            if lazy_lock is not None:
+                with lazy_lock:
+                    persisted_lazy_rows.update(newly_sep_global)
+            else:
+                persisted_lazy_rows.update(newly_sep_global)
+
     # LP certificate & integral-LP shortcuts avoid building a MIP when already certified.
     if cx_lp is not None and math.isfinite(z_sep_lp):
         if z_sep_lp - sum_p_cur <= eps_cur + tol:
+            _flush_lazy_rows()
             return _SeparationOutcome(
                 active_cols=active_cols,
                 bindable_rows=bindable_rows,
@@ -689,6 +715,7 @@ def _solve_separation_gurobi_lazy(
             if not np.any((a_bind @ x_int) > rhs_bind + 1e-6):
                 sol_obj = float(np.dot(v_tilde_act, x_int))
                 chosen = np.flatnonzero(x_int > 0.5).astype(np.int64)
+                _flush_lazy_rows()
                 return _SeparationOutcome(
                     active_cols=active_cols,
                     bindable_rows=bindable_rows,
@@ -704,6 +731,7 @@ def _solve_separation_gurobi_lazy(
     # Stage B: LP-seeded single-tree binary MIP with exact cbLazy row separation.
     rem_mip = float(time_limit_s) - (time.monotonic() - sep_started)
     if rem_mip <= 0.05:
+        _flush_lazy_rows()
         return _SeparationOutcome(
             active_cols=active_cols,
             bindable_rows=bindable_rows,
@@ -748,6 +776,7 @@ def _solve_separation_gurobi_lazy(
                 if r_int in added_rows:
                     continue
                 added_rows.add(r_int)
+                newly_sep_global.add(int(bindable_rows[r_int]))
                 s_i = int(a_bind.indptr[r_int])
                 e_i = int(a_bind.indptr[r_int + 1])
                 cols_r = a_bind.indices[s_i:e_i]
@@ -799,7 +828,10 @@ def _solve_separation_gurobi_lazy(
                 rem_rows = [int(r) for r in viol.tolist()]
             m_cb.addMConstr(a_bind[rem_rows, :], x_cb, gp.GRB.LESS_EQUAL, rhs_bind[rem_rows])
             added_rows.update(rem_rows)
+            for r_loc in rem_rows:
+                newly_sep_global.add(int(bindable_rows[r_loc]))
 
+        _flush_lazy_rows()
         return _SeparationOutcome(
             active_cols=active_cols,
             bindable_rows=bindable_rows,
@@ -833,6 +865,8 @@ def _solve_single_separation(
     threads: int,
     solution_pool_size: int,
     sep_started: float,
+    persisted_lazy_rows: set[int] | None = None,
+    lazy_lock: threading.Lock | None = None,
 ) -> _SeparationOutcome:
     """Dispatch one (full or component) separation problem to HiGHS, direct, or lazy Gurobi."""
     if gp is None:
@@ -880,6 +914,8 @@ def _solve_single_separation(
         threads=threads,
         sep_started=sep_started,
         solution_pool_size=solution_pool_size,
+        persisted_lazy_rows=persisted_lazy_rows,
+        lazy_lock=lazy_lock,
     )
 
 
@@ -900,6 +936,8 @@ def _solve_separation(
     threads: int,
     decompose_components: bool = True,
     solution_pool_size: int = 15,
+    persisted_lazy_rows: set[int] | None = None,
+    lazy_lock: threading.Lock | None = None,
 ) -> _SeparationOutcome:
     """Filter active/bindable sets and solve the Day-Raghavan separation MIP.
 
@@ -970,6 +1008,8 @@ def _solve_separation(
             threads=threads,
             solution_pool_size=solution_pool_size,
             sep_started=sep_started,
+            persisted_lazy_rows=persisted_lazy_rows,
+            lazy_lock=lazy_lock,
         )
 
     n_b = int(a_bind.shape[0])
@@ -1038,6 +1078,8 @@ def _solve_separation(
             threads=threads,
             solution_pool_size=solution_pool_size,
             sep_started=sep_started,
+            persisted_lazy_rows=persisted_lazy_rows,
+            lazy_lock=lazy_lock,
         )
 
     coupled_local_all = np.flatnonzero(is_coupled_col).astype(np.int64)
@@ -1102,6 +1144,8 @@ def _solve_separation(
             threads=per_comp_threads,
             solution_pool_size=solution_pool_size,
             sep_started=sep_started,
+            persisted_lazy_rows=persisted_lazy_rows,
+            lazy_lock=lazy_lock,
         )
 
     if comp_workers == 1:
@@ -1163,15 +1207,22 @@ def _build_master_cut_matrix(
     col_indices: list[int] = []
     rhs_list: list[float] = []
     eps_cut_lb = 0.0
-    row_pos = 0
+    max_rhs_by_excl: dict[tuple[int, ...], float] = {}
     for cut in cuts:
         if not cut.excluded_served_flight_ids:
             eps_cut_lb = max(eps_cut_lb, float(cut.rhs))
             continue
-        for fid in cut.excluded_served_flight_ids:
+        key = cut.excluded_served_flight_ids
+        rhs_val = float(cut.rhs)
+        prev = max_rhs_by_excl.get(key)
+        if prev is None or rhs_val > prev:
+            max_rhs_by_excl[key] = rhs_val
+    row_pos = 0
+    for excl_fids, rhs_val in max_rhs_by_excl.items():
+        for fid in excl_fids:
             row_indices.append(row_pos)
             col_indices.append(served_fid_to_wpos[fid])
-        rhs_list.append(float(cut.rhs))
+        rhs_list.append(rhs_val)
         row_pos += 1
     if row_pos == 0:
         return csr_matrix((0, n_served), dtype=np.float64), np.empty(0, dtype=np.float64), eps_cut_lb
@@ -2110,7 +2161,17 @@ def _reproject_cuts(
         if sig_r not in seen_cut_sigs:
             seen_cut_sigs.add(sig_r)
             reprojected.append(new_cut)
-    return reprojected, seen_cut_sigs
+    # Keep only the strongest cut per excluded_served_flight_ids so dominated duplicates
+    # never bloat Stage-1 LP / Stage-2 QP or post-solve Day-Raghavan carry-forward.
+    best_by_excl: dict[tuple[int, ...], CoreConstraintCut] = {}
+    for cut in reprojected:
+        key = cut.excluded_served_flight_ids
+        prev = best_by_excl.get(key)
+        if prev is None or cut.rhs > prev.rhs:
+            best_by_excl[key] = cut
+    deduped = list(best_by_excl.values())
+    deduped_sigs = {(c.excluded_served_flight_ids, round(c.rhs, 7)) for c in deduped}
+    return deduped, deduped_sigs
 
 
 def compute_day_raghavan_prices(
@@ -2135,6 +2196,7 @@ def compute_day_raghavan_prices(
     solution_pool_size: int = 15,
     persistent_master: bool = True,
     vcg_workers: int | None = None,
+    cert_sep_time_limit_s: float | None = None,
 ) -> DayRaghavanResult:
     """Compute Base Day-Raghavan (2007) + Day-Cramton (2012) quadratic core payments on an RMP.
 
@@ -2171,6 +2233,8 @@ def compute_day_raghavan_prices(
       models across 0-core CCG iterations.
     - vcg_workers (int | None): parallel Gurobi worker count forwarded to
       :func:`compute_rmp_vcg_prices`.
+    - cert_sep_time_limit_s (float | None): optional override for the final certification
+      separation pass (defaults to ``sep_time_limit_s``).
 
     Return
     --------
@@ -2277,7 +2341,7 @@ def compute_day_raghavan_prices(
     if n_served > 0:
         base_eps_lb = max(base_eps_lb, float(np.max(p_hard_lb_w - v_hat_w)))
 
-    a_cap_csc = rmp.a_cap.tocsc()
+    a_cap_csc = rmp.csc()
     cap_int = np.floor(rmp.cap_rhs + 1e-9).astype(np.int64)
     valid_col_mask = rmp.col_flight_idx >= 0
     safe_col_fidx = np.maximum(rmp.col_flight_idx, 0)
@@ -2288,6 +2352,9 @@ def compute_day_raghavan_prices(
         else np.empty(0, dtype=np.int64)
     )
     schedule_upgrades = 0
+    upgrade_tol = max(float(tol), 1e-6)
+    persisted_lazy_rows: set[int] = set()
+    lazy_lock = threading.Lock()
 
     t_ccg_start = time.monotonic()
     cuts: list[CoreConstraintCut] = []
@@ -2303,10 +2370,86 @@ def compute_day_raghavan_prices(
     if gp is not None and persistent_master and n_served > 0:
         pm = _PersistentMasterGurobi(gp, v_hat_w, p_hard_lb_w, p_ref_w, n_threads)
 
-    try:
-        if initial_cuts:
+    def _apply_schedule_upgrade(cand_sel: np.ndarray, cand_w: float) -> None:
+        nonlocal sel_idx, schedule_upgrades, v_hat, sel_col_by_fpos, served_mask
+        nonlocal served_fpos, n_served, v_hat_w, w_hat, served_fid_to_wpos, unserved_mask
+        nonlocal baseline_row_holders, sat_rows, vcg_solve_s, p_ref_all, p_ref_w
+        nonlocal p_hard_lb_all, p_hard_lb_w, base_eps_lb, pm
+        sel_idx = cand_sel
+        schedule_upgrades += 1
+        v_hat = np.zeros(n_flights, dtype=np.float64)
+        sel_col_by_fpos = np.full(n_flights, -1, dtype=np.int64)
+        for col_idx in sel_idx:
+            c_int = int(col_idx)
+            f_pos = int(rmp.col_flight_idx[c_int])
+            v_hat[f_pos] = max(0.0, float(rmp.objectives[c_int]))
+            sel_col_by_fpos[f_pos] = c_int
+        served_mask = sel_col_by_fpos >= 0
+        served_fpos = np.flatnonzero(served_mask).astype(np.int64)
+        n_served = int(served_fpos.size)
+        v_hat_w = v_hat[served_fpos]
+        w_hat = cand_w
+        served_fid_to_wpos = {
+            int(rmp.flight_ids[int(f_pos)]): w_pos
+            for w_pos, f_pos in enumerate(served_fpos.tolist())
+        }
+        unserved_mask = ~served_mask
+        baseline_row_holders, sat_rows = _build_baseline_row_index(rmp, a_cap_csc, sel_idx)
+        if reference == "vcg":
+            t_vcg = time.monotonic()
+            vcg_eval = compute_rmp_vcg_prices(
+                rmp,
+                sel_idx,
+                per_flight_time_limit_s=vcg_per_flight_time_limit_s,
+                compute_lp_vcg=True,
+                baseline_ip_optimal=False,
+                backend="highs" if gp is None else "gurobi",
+                threads=n_threads,
+                vcg_workers=vcg_workers,
+            )
+            vcg_solve_s += time.monotonic() - t_vcg
+            p_ref_all = np.zeros(n_flights, dtype=np.float64)
+            for i, fid in enumerate(rmp.flight_ids):
+                p_ref_all[i] = max(0.0, float(vcg_eval.records[fid].vcg_price_lb))
+        elif reference == "lp_vcg":
+            t_vcg = time.monotonic()
+            lp_vcg_map = compute_rmp_lp_vcg_prices(
+                rmp,
+                sel_idx,
+                backend="highs" if gp is None else "gurobi",
+                threads=n_threads,
+            )
+            vcg_solve_s += time.monotonic() - t_vcg
+            p_ref_all = np.zeros(n_flights, dtype=np.float64)
+            for f_pos in served_fpos.tolist():
+                fid = int(rmp.flight_ids[f_pos])
+                p_ref_all[f_pos] = min(
+                    float(v_hat[f_pos]), max(0.0, float(lp_vcg_map.get(fid, 0.0)))
+                )
+        else:
+            p_ref_all = np.zeros(n_flights, dtype=np.float64)
+        p_ref_w = p_ref_all[served_fpos]
+        p_hard_lb_all = (
+            p_ref_all if reference == "vcg" else np.zeros(n_flights, dtype=np.float64)
+        )
+        p_hard_lb_w = p_hard_lb_all[served_fpos]
+        base_eps_lb = 0.0
+        if np.any(unserved_mask):
+            base_eps_lb = max(base_eps_lb, float(np.max(p_hard_lb_all[unserved_mask])))
+        if n_served > 0:
+            base_eps_lb = max(base_eps_lb, float(np.max(p_hard_lb_w - v_hat_w)))
+        if pm is not None:
+            pm.close()
+            pm = None
+        if gp is not None and persistent_master and n_served > 0:
+            pm = _PersistentMasterGurobi(gp, v_hat_w, p_hard_lb_w, p_ref_w, n_threads)
+
+    def _reproject_and_upgrade(source_cuts: Sequence[CoreConstraintCut]) -> None:
+        nonlocal cuts, seen_cut_sigs
+        cur_cuts = source_cuts
+        for _ in range(16):
             cuts, seen_cut_sigs = _reproject_cuts(
-                initial_cuts,
+                cur_cuts,
                 rmp,
                 a_cap_csc,
                 sel_idx,
@@ -2318,6 +2461,124 @@ def compute_day_raghavan_prices(
                 served_fid_to_wpos,
                 p_cur,
             )
+            if on_better_schedule != "upgrade":
+                break
+            empty_imp = [
+                c
+                for c in cuts
+                if not c.excluded_served_flight_ids
+                and c.rhs > upgrade_tol
+                and (c.mover_col_indices or c.coalition_col_indices)
+            ]
+            if not empty_imp:
+                break
+            empty_imp.sort(key=lambda c: -c.rhs)
+            movers_comb: list[int] = []
+            seen_m: set[int] = set()
+            for c in empty_imp:
+                for col_i in (c.mover_col_indices or c.coalition_col_indices):
+                    if col_i not in seen_m:
+                        seen_m.add(col_i)
+                        movers_comb.append(int(col_i))
+            cand_sel, cand_w = _complete_schedule_from_coalition(
+                rmp, a_cap_csc, np.asarray(movers_comb, dtype=np.int64), sel_idx, greedy_order
+            )
+            if cand_w <= w_hat + upgrade_tol:
+                best_single_sel: np.ndarray | None = None
+                best_single_w = w_hat
+                for c in empty_imp:
+                    cs, cw = _complete_schedule_from_coalition(
+                        rmp,
+                        a_cap_csc,
+                        np.asarray(c.coalition_col_indices or c.mover_col_indices, dtype=np.int64),
+                        sel_idx,
+                        greedy_order,
+                    )
+                    if cw > best_single_w + upgrade_tol:
+                        best_single_sel, best_single_w = cs, cw
+                if best_single_sel is None:
+                    break
+                cand_sel, cand_w = best_single_sel, best_single_w
+            _apply_schedule_upgrade(cand_sel, cand_w)
+            cur_cuts = cuts
+
+    def _find_upgrade_from_sep(sep_out: _SeparationOutcome) -> tuple[np.ndarray, float] | None:
+        if sep_out.chosen_global_cols.size > 0:
+            cand_sel, cand_w = _complete_schedule_from_coalition(
+                rmp, a_cap_csc, sep_out.chosen_global_cols, sel_idx, greedy_order
+            )
+            if cand_w > w_hat + upgrade_tol:
+                return cand_sel, cand_w
+        cands_all = sep_out.pool_chosen_cols or (
+            (sep_out.chosen_global_cols,) if sep_out.chosen_global_cols.size > 0 else ()
+        )
+        if not cands_all:
+            return None
+        best_sel: np.ndarray | None = None
+        best_w = w_hat
+        sel_set = {int(c) for c in sel_idx.tolist()}
+        seen_mover_sigs: set[tuple[int, ...]] = set()
+        imp_clusters: list[tuple[float, tuple[int, ...]]] = []
+        for cand in cands_all:
+            if cand.size == 0:
+                continue
+            cand_sel, cand_w = _complete_schedule_from_coalition(
+                rmp, a_cap_csc, cand, sel_idx, greedy_order
+            )
+            if cand_w > best_w + upgrade_tol:
+                best_sel, best_w = cand_sel, cand_w
+            if decompose_components:
+                diff_cols = [int(c) for c in cand.tolist() if int(c) not in sel_set]
+                if not diff_cols:
+                    continue
+                for sub_cols in _partition_diff_cols(
+                    diff_cols, rmp, a_cap_csc, baseline_row_holders, sat_rows
+                ):
+                    msig = tuple(sorted(sub_cols))
+                    if msig in seen_mover_sigs:
+                        continue
+                    seen_mover_sigs.add(msig)
+                    cut = _lift_swap_cluster(
+                        rmp,
+                        a_cap_csc,
+                        msig,
+                        sel_col_by_fpos,
+                        baseline_row_holders,
+                        v_hat,
+                        served_mask,
+                        served_fpos,
+                        p_cur,
+                        0,
+                    )
+                    if cut is None or cut.rhs <= upgrade_tol:
+                        continue
+                    if not cut.excluded_served_flight_ids:
+                        imp_clusters.append((float(cut.rhs), msig))
+                    else:
+                        cs, cw = _complete_schedule_from_coalition(
+                            rmp, a_cap_csc, np.asarray(msig, dtype=np.int64), sel_idx, greedy_order
+                        )
+                        if cw > best_w + upgrade_tol:
+                            best_sel, best_w = cs, cw
+        if imp_clusters:
+            imp_clusters.sort(key=lambda item: -item[0])
+            combined_movers: list[int] = []
+            seen_cm: set[int] = set()
+            for _rhs, msig in imp_clusters:
+                for col_i in msig:
+                    if col_i not in seen_cm:
+                        seen_cm.add(col_i)
+                        combined_movers.append(col_i)
+            cs, cw = _complete_schedule_from_coalition(
+                rmp, a_cap_csc, np.asarray(combined_movers, dtype=np.int64), sel_idx, greedy_order
+            )
+            if cw > best_w + upgrade_tol:
+                best_sel, best_w = cs, cw
+        return None if best_sel is None else (best_sel, best_w)
+
+    try:
+        if initial_cuts:
+            _reproject_and_upgrade(initial_cuts)
             if cuts or base_eps_lb > 1e-11:
                 a_cuts, b_cuts, eps_cut_lb = _build_master_cut_matrix(
                     cuts, served_fid_to_wpos, n_served
@@ -2334,6 +2595,7 @@ def compute_day_raghavan_prices(
                         gp, v_hat_w, p_ref_w, a_cuts, b_cuts, eps_lb, n_threads,
                         p_hard_lb_w=p_hard_lb_w,
                     )
+                p_cur = np.zeros(n_flights, dtype=np.float64)
                 if n_served > 0:
                     p_cur[served_fpos] = p_w_init
                 eps_cur = float(eps_init)
@@ -2373,6 +2635,8 @@ def compute_day_raghavan_prices(
                 threads=n_threads,
                 decompose_components=decompose_components,
                 solution_pool_size=solution_pool_size,
+                persisted_lazy_rows=persisted_lazy_rows,
+                lazy_lock=lazy_lock,
             )
 
             excess_inc = float(sep.obj_val - sum_p_cur)
@@ -2380,175 +2644,96 @@ def compute_day_raghavan_prices(
             violation = float(excess_inc - eps_cur)
             needs_final_cert = False
 
-            if on_better_schedule == "upgrade" and sep.chosen_global_cols.size > 0:
-                cand_sel, cand_w = _complete_schedule_from_coalition(
-                    rmp, a_cap_csc, sep.chosen_global_cols, sel_idx, greedy_order
+            upgrade_cand = (
+                _find_upgrade_from_sep(sep)
+                if on_better_schedule == "upgrade"
+                else None
+            )
+            if upgrade_cand is not None:
+                cand_sel, cand_w = upgrade_cand
+                _apply_schedule_upgrade(cand_sel, cand_w)
+                _reproject_and_upgrade(cuts)
+                cands_up = sep.pool_chosen_cols or (sep.chosen_global_cols,)
+                new_up_cuts = _extract_cuts_from_candidates(
+                    cands_up,
+                    sep.chosen_global_cols,
+                    rmp,
+                    a_cap_csc,
+                    sel_idx,
+                    sel_col_by_fpos,
+                    baseline_row_holders,
+                    sat_rows,
+                    v_hat,
+                    served_mask,
+                    served_fpos,
+                    served_fid_to_wpos,
+                    p_cur,
+                    0.0,
+                    tol,
+                    seen_cut_sigs,
+                    round_idx,
+                    decompose_clusters=decompose_components,
                 )
-                if cand_w > w_hat + max(float(tol), 1e-6):
-                    sel_idx = cand_sel
-                    schedule_upgrades += 1
-                    v_hat = np.zeros(n_flights, dtype=np.float64)
-                    sel_col_by_fpos = np.full(n_flights, -1, dtype=np.int64)
-                    for col_idx in sel_idx:
-                        c_int = int(col_idx)
-                        f_pos = int(rmp.col_flight_idx[c_int])
-                        v_hat[f_pos] = max(0.0, float(rmp.objectives[c_int]))
-                        sel_col_by_fpos[f_pos] = c_int
-                    served_mask = sel_col_by_fpos >= 0
-                    served_fpos = np.flatnonzero(served_mask).astype(np.int64)
-                    n_served = int(served_fpos.size)
-                    v_hat_w = v_hat[served_fpos]
-                    w_hat = cand_w
-                    served_fid_to_wpos = {
-                        int(rmp.flight_ids[int(f_pos)]): w_pos
-                        for w_pos, f_pos in enumerate(served_fpos.tolist())
-                    }
-                    unserved_mask = ~served_mask
-                    baseline_row_holders, sat_rows = _build_baseline_row_index(
-                        rmp, a_cap_csc, sel_idx
-                    )
-                    if reference == "vcg":
-                        t_vcg = time.monotonic()
-                        vcg_eval = compute_rmp_vcg_prices(
-                            rmp,
-                            sel_idx,
-                            per_flight_time_limit_s=vcg_per_flight_time_limit_s,
-                            compute_lp_vcg=True,
-                            baseline_ip_optimal=False,
-                            backend="highs" if gp is None else "gurobi",
-                            threads=n_threads,
-                            vcg_workers=vcg_workers,
-                        )
-                        vcg_solve_s += time.monotonic() - t_vcg
-                        p_ref_all = np.zeros(n_flights, dtype=np.float64)
-                        for i, fid in enumerate(rmp.flight_ids):
-                            p_ref_all[i] = max(0.0, float(vcg_eval.records[fid].vcg_price_lb))
-                    elif reference == "lp_vcg":
-                        t_vcg = time.monotonic()
-                        lp_vcg_map = compute_rmp_lp_vcg_prices(
-                            rmp,
-                            sel_idx,
-                            backend="highs" if gp is None else "gurobi",
-                            threads=n_threads,
-                        )
-                        vcg_solve_s += time.monotonic() - t_vcg
-                        p_ref_all = np.zeros(n_flights, dtype=np.float64)
-                        for f_pos in served_fpos.tolist():
-                            fid = int(rmp.flight_ids[f_pos])
-                            p_ref_all[f_pos] = min(
-                                float(v_hat[f_pos]), max(0.0, float(lp_vcg_map.get(fid, 0.0)))
-                            )
-                    else:
-                        p_ref_all = np.zeros(n_flights, dtype=np.float64)
-                    p_ref_w = p_ref_all[served_fpos]
-                    p_hard_lb_all = (
-                        p_ref_all if reference == "vcg" else np.zeros(n_flights, dtype=np.float64)
-                    )
-                    p_hard_lb_w = p_hard_lb_all[served_fpos]
-                    base_eps_lb = 0.0
-                    if np.any(unserved_mask):
-                        base_eps_lb = max(base_eps_lb, float(np.max(p_hard_lb_all[unserved_mask])))
-                    if n_served > 0:
-                        base_eps_lb = max(base_eps_lb, float(np.max(p_hard_lb_w - v_hat_w)))
+                cuts.extend(new_up_cuts)
+                if any(not c.excluded_served_flight_ids and c.rhs > upgrade_tol for c in new_up_cuts):
+                    _reproject_and_upgrade(cuts)
 
+                master_started = time.monotonic()
+                if any(c.rhs > 1e-9 for c in cuts) or base_eps_lb > 1e-11:
+                    a_cuts, b_cuts, eps_cut_lb = _build_master_cut_matrix(
+                        cuts, served_fid_to_wpos, n_served
+                    )
+                    eps_lb = max(base_eps_lb, eps_cut_lb)
                     if pm is not None:
-                        pm.close()
-                        pm = None
-                    if gp is not None and persistent_master and n_served > 0:
-                        pm = _PersistentMasterGurobi(gp, v_hat_w, p_hard_lb_w, p_ref_w, n_threads)
-
-                    cuts, seen_cut_sigs = _reproject_cuts(
-                        cuts,
-                        rmp,
-                        a_cap_csc,
-                        sel_idx,
-                        sel_col_by_fpos,
-                        baseline_row_holders,
-                        v_hat,
-                        served_mask,
-                        served_fpos,
-                        served_fid_to_wpos,
-                        p_cur,
-                    )
-                    cands_up = sep.pool_chosen_cols or (sep.chosen_global_cols,)
-                    new_up_cuts = _extract_cuts_from_candidates(
-                        cands_up,
-                        sep.chosen_global_cols,
-                        rmp,
-                        a_cap_csc,
-                        sel_idx,
-                        sel_col_by_fpos,
-                        baseline_row_holders,
-                        sat_rows,
-                        v_hat,
-                        served_mask,
-                        served_fpos,
-                        served_fid_to_wpos,
-                        p_cur,
-                        0.0,
-                        tol,
-                        seen_cut_sigs,
-                        round_idx,
-                        decompose_clusters=decompose_components,
-                    )
-                    cuts.extend(new_up_cuts)
-
-                    master_started = time.monotonic()
-                    if any(c.rhs > 1e-9 for c in cuts) or base_eps_lb > 1e-11:
-                        a_cuts, b_cuts, eps_cut_lb = _build_master_cut_matrix(
-                            cuts, served_fid_to_wpos, n_served
+                        p_w_new, mu_new, eps_new = pm.solve(a_cuts, b_cuts, eps_lb)
+                    elif gp is None:
+                        p_w_new, mu_new, eps_new = _solve_master_scipy(
+                            v_hat_w, p_ref_w, a_cuts, b_cuts, eps_lb, p_hard_lb_w=p_hard_lb_w
                         )
-                        eps_lb = max(base_eps_lb, eps_cut_lb)
-                        if pm is not None:
-                            p_w_new, mu_new, eps_new = pm.solve(a_cuts, b_cuts, eps_lb)
-                        elif gp is None:
-                            p_w_new, mu_new, eps_new = _solve_master_scipy(
-                                v_hat_w, p_ref_w, a_cuts, b_cuts, eps_lb, p_hard_lb_w=p_hard_lb_w
-                            )
-                        else:
-                            p_w_new, mu_new, eps_new = _solve_master_gurobi(
-                                gp, v_hat_w, p_ref_w, a_cuts, b_cuts, eps_lb, n_threads,
-                                p_hard_lb_w=p_hard_lb_w,
-                            )
-                        p_cur = np.zeros(n_flights, dtype=np.float64)
-                        if n_served > 0:
-                            p_cur[served_fpos] = p_w_new
-                        eps_cur = float(eps_new)
-                        mu_after = float(mu_new)
                     else:
-                        p_cur = np.zeros(n_flights, dtype=np.float64)
-                        if n_served > 0:
-                            p_cur[served_fpos] = np.minimum(v_hat_w, np.maximum(0.0, p_hard_lb_w))
-                        eps_cur = (
-                            float(np.max(np.maximum(0.0, p_hard_lb_all - p_cur)))
-                            if n_flights > 0
-                            else 0.0
+                        p_w_new, mu_new, eps_new = _solve_master_gurobi(
+                            gp, v_hat_w, p_ref_w, a_cuts, b_cuts, eps_lb, n_threads,
+                            p_hard_lb_w=p_hard_lb_w,
                         )
-                        mu_after = float(np.sum(p_cur[served_fpos])) if n_served > 0 else 0.0
-                    master_s = time.monotonic() - master_started
-                    needs_final_cert = True
-                    l2_now = (
-                        float(np.linalg.norm(p_cur[served_fpos] - p_ref_w)) if n_served > 0 else 0.0
+                    p_cur = np.zeros(n_flights, dtype=np.float64)
+                    if n_served > 0:
+                        p_cur[served_fpos] = p_w_new
+                    eps_cur = float(eps_new)
+                    mu_after = float(mu_new)
+                else:
+                    p_cur = np.zeros(n_flights, dtype=np.float64)
+                    if n_served > 0:
+                        p_cur[served_fpos] = np.minimum(v_hat_w, np.maximum(0.0, p_hard_lb_w))
+                    eps_cur = (
+                        float(np.max(np.maximum(0.0, p_hard_lb_all - p_cur)))
+                        if n_flights > 0
+                        else 0.0
                     )
-                    trace.append(
-                        DayRaghavanRoundRecord(
-                            round_idx=round_idx,
-                            active_cols=int(sep.active_cols.size),
-                            bindable_rows=int(sep.bindable_rows.size),
-                            violation=violation,
-                            excess_incumbent=excess_inc,
-                            excess_ub=excess_ub,
-                            mu=mu_after,
-                            epsilon=eps_cur,
-                            l2_dist_to_ref=l2_now,
-                            sep_s=sep.sep_s,
-                            master_s=master_s,
-                            round_s=time.monotonic() - round_started,
-                            cuts_added=len(new_up_cuts),
-                            n_components=sep.n_components,
-                        )
+                    mu_after = float(np.sum(p_cur[served_fpos])) if n_served > 0 else 0.0
+                master_s = time.monotonic() - master_started
+                needs_final_cert = True
+                l2_now = (
+                    float(np.linalg.norm(p_cur[served_fpos] - p_ref_w)) if n_served > 0 else 0.0
+                )
+                trace.append(
+                    DayRaghavanRoundRecord(
+                        round_idx=round_idx,
+                        active_cols=int(sep.active_cols.size),
+                        bindable_rows=int(sep.bindable_rows.size),
+                        violation=violation,
+                        excess_incumbent=excess_inc,
+                        excess_ub=excess_ub,
+                        mu=mu_after,
+                        epsilon=eps_cur,
+                        l2_dist_to_ref=l2_now,
+                        sep_s=sep.sep_s,
+                        master_s=master_s,
+                        round_s=time.monotonic() - round_started,
+                        cuts_added=len(new_up_cuts),
+                        n_components=sep.n_components,
                     )
-                    continue
+                )
+                continue
 
             if excess_ub <= eps_cur + tol:
                 l2_now = (
@@ -2709,10 +2894,15 @@ def compute_day_raghavan_prices(
                 certified_max_excess_ub = math.inf
                 final_incumbent_excess = math.inf
             else:
+                cert_cap = (
+                    float(sep_time_limit_s)
+                    if cert_sep_time_limit_s is None
+                    else float(cert_sep_time_limit_s)
+                )
                 rem_cert = (
-                    min(float(sep_time_limit_s), max(0.05, float(time_limit_s) - elapsed_ccg))
+                    min(cert_cap, max(0.05, float(time_limit_s) - elapsed_ccg))
                     if time_limit_s is not None
-                    else float(sep_time_limit_s)
+                    else cert_cap
                 )
                 sum_p_cur = float(np.sum(p_cur[served_fpos])) if n_served > 0 else 0.0
                 u_flight = np.zeros(n_flights, dtype=np.float64)
@@ -2735,6 +2925,8 @@ def compute_day_raghavan_prices(
                     threads=n_threads,
                     decompose_components=decompose_components,
                     solution_pool_size=1,
+                    persisted_lazy_rows=persisted_lazy_rows,
+                    lazy_lock=lazy_lock,
                 )
                 certified_max_excess_ub = float(cert_sep.obj_bound - sum_p_cur)
                 final_incumbent_excess = float(cert_sep.obj_val - sum_p_cur)

@@ -2,6 +2,19 @@
 
 Durable record of mistakes likely to recur between PRs. Format follows the `CONTINUITY.md` rules in `AGENTS.md`.
 
+- 2026-12-22T23:50Z [CODE/TOOL] Two `dr_spatial` pool and warm-up pitfalls:
+  (1) `ZetaPricingPool` must track `"obstacle"` sweep durations in a separate `self._obs_cost` map
+  (including cold `build_s` measurement on `op == "obstacle"`) and invoke
+  `self._rebalance(active_fids=..., obstacle_specs=...)` before obstacle sweeps while leaving
+  `self._cost` untouched for dual-pricing `run_sweep`; omitting obstacle rebalancing dropped
+  44-worker `dr_spatial` utilization to `18.8%` (`365.7 s -> 99.9 s`, `72.1%` util).
+  (2) `experiments/search_warmup.py:warm_case` must clamp
+  `min_iterations=min(params.min_iterations, warm_max_iters)` alongside
+  `max_iterations=warm_max_iters`, or CLI runs with `--param min_iterations=2` fail in
+  `ColGenParams.__post_init__`.
+  Files: `freespace_sim/planner/colgen/zeta_pool.py`, `experiments/search_warmup.py`,
+  `tests/{test_drift_pricing,test_colgen_full_cohort}.py`.
+
 - 2026-12-22T20:00Z [CODE/TOOL] Two Phase-2 lexicographic / Day-Raghavan settlement pitfalls:
   (1) Lazy-row Phase-2 `NoRel` MIPs must use single-tree `cbLazy` (`LazyConstraints=1`) seeded
   with warm-start rows plus active-column conflict rows (`RestrictedMaster.solve_ip_lazy_lexicographic`),

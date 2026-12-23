@@ -968,6 +968,25 @@ def _unpack_sweep(
     return duals, index
 
 
+def _view_multiplier(views: Sequence[ObstacleView]) -> float:
+    """Estimate relative obstacle search cost from view count and fallback retries."""
+    if not views:
+        return 1.0
+    return math.fsum(1.5 if v.fallback_extra_forbidden else 1.0 for v in views)
+
+
+def _static_flight_weight(graph: ZetaGraph) -> float:
+    """Compute a non-lazy static complexity weight without reading ``fg.corridor_cells``."""
+    fg = graph.fg
+    max_hops = max(1, int(getattr(fg, "max_air_hops", 1)))
+    dep_span = max(
+        1,
+        int(getattr(fg, "latest_departure_step", 0)) - int(getattr(fg, "base_step", 0)) + 1,
+    )
+    rt_mult = 2.0 if getattr(fg, "return_graph", None) is not None else 1.0
+    return float(max_hops * dep_span) * rt_mult
+
+
 def _worker_main(
     conn: Connection, worker: int, params: ColGenParams,
     native_artifact: tuple[str, str] | None = None,
@@ -1058,9 +1077,15 @@ def _worker_main(
                 wire_or_result: Any = wire_result
                 hit_deadline = seed_result.reason == "deadline"
             elif op == "obstacle":
+                had_topology = hasattr(graph_obj, "_forward_topology") or bool(
+                    getattr(graph_obj, "_rt_topology_built", False)
+                )
+                load_started = time.perf_counter()
                 known_by_flight[flight_id] = _load_known_columns(
                     graph_obj, columns, extend, cached_model, known_by_flight.get(flight_id),
                 )
+                if was_cold:
+                    build_s += time.perf_counter() - load_started
                 obs_res = price_obstacle_views(
                     graph_obj,
                     task_arg,
@@ -1071,6 +1096,12 @@ def _worker_main(
                     obs_index=obs_index,
                     deadline=deadline,
                 )
+                if was_cold:
+                    has_topology = hasattr(graph_obj, "_forward_topology") or bool(
+                        getattr(graph_obj, "_rt_topology_built", False)
+                    )
+                    if not had_topology and has_topology:
+                        build_s += max(0.0, float(obs_res.wall_s))
                 hit_deadline = obs_res.reason == "deadline"
                 wire_or_result = _pack_wire_obstacle_result(obs_res, known_by_flight[flight_id])
             else:
@@ -1314,11 +1345,32 @@ class ZetaPricingPool:
             worker: host for host, indices in self._host_plan for worker in indices
         }
         self._host_group: RemoteHostGroup | None = None
-        self._worker_of = _worker_assignment(self._flight_ids, self._n_workers)
-        self._owned = tuple(
-            tuple(fid for fid in self._flight_ids if self._worker_of[fid] == worker)
-            for worker in range(self._n_workers)
-        )
+        self._initial_weights: dict[int, float] = {}
+        if (
+            self._work_stealing
+            and self._n_workers > 1
+            and all(isinstance(graphs[fid], ZetaGraph) for fid in self._flight_ids)
+        ):
+            self._initial_weights = {
+                fid: _static_flight_weight(graphs[fid]) for fid in self._flight_ids
+            }
+            init_loads = [0.0] * self._n_workers
+            self._worker_of = {}
+            by_w: list[list[int]] = [[] for _ in range(self._n_workers)]
+            for fid in sorted(
+                self._flight_ids, key=lambda f: (-self._initial_weights[f], f)
+            ):
+                worker = min(range(self._n_workers), key=lambda w: (init_loads[w], w))
+                self._worker_of[fid] = worker
+                init_loads[worker] += self._initial_weights[fid]
+                by_w[worker].append(fid)
+            self._owned = tuple(tuple(fids) for fids in by_w)
+        else:
+            self._worker_of = _worker_assignment(self._flight_ids, self._n_workers)
+            self._owned = tuple(
+                tuple(fid for fid in self._flight_ids if self._worker_of[fid] == worker)
+                for worker in range(self._n_workers)
+            )
         self._channels: list[_WorkerChannel] | None = None
         # Per worker: flights whose graph it holds, columns it already holds per flight
         # (by identity, to detect non-append-only callers), and graphs it must release.
@@ -1329,9 +1381,10 @@ class ZetaPricingPool:
         self._seed_unpacked: dict[int, tuple[Column, ...]] = {}
         self._worker_canonical_columns: set[Column] = set()
         self._pending_settle: tuple[tuple[str, int], set[int]] | None = None
-        # Latest warm pricing search seconds and measured cold-rebuild overhead per flight
-        # (seed times excluded so R1 reuses seeded graphs and columns).
+        # Latest warm pricing search seconds, obstacle search seconds, and measured cold-rebuild
+        # overhead per flight (seed times excluded so R1 reuses seeded graphs and columns).
         self._cost: dict[int, float] = {}
+        self._obs_cost: dict[int, float] = {}
         self._move_cost: dict[int, float] = {}
         self.graphs_released = 0
         self._rss: dict[int, int] = {}
@@ -1347,7 +1400,12 @@ class ZetaPricingPool:
         """Return a copy so callers cannot mutate worker ownership."""
         return dict(self._worker_of)
 
-    def _rebalance(self) -> None:
+    def _rebalance(
+        self,
+        *,
+        active_fids: AbstractSet[int] | None = None,
+        obstacle_specs: Mapping[int, tuple[ObstacleView, ...]] | None = None,
+    ) -> None:
         """Repack owners longest-first from warm search times, accounting for cold-rebuild cost.
 
         Flights are visited heaviest first. Each stays with its current owner unless keeping it
@@ -1355,35 +1413,110 @@ class ZetaPricingPool:
         times ``_REBALANCE_SLACK`` and moving it to the least-loaded worker—including that
         destination worker's cold graph-rebuild penalty—reduces the resulting load. Moved
         flights are released by their old owner and rebuilt cold by the new one, so results are
-        unchanged: only which process prices a flight changes.
+        unchanged: only which process prices a flight changes. On partial ``"obstacle"`` sweeps,
+        only active flights are weighted (by view count and fallback retries) and rebalanced,
+        leaving inactive flights pinned on their current owners with zero unnecessary drops.
         """
-        if self._n_workers <= 1 or not self._cost:
+        if self._n_workers <= 1:
             return
-        default = math.fsum(self._cost.values()) / len(self._cost)
+        is_obstacle = active_fids is not None and obstacle_specs is not None
+        if not is_obstacle:
+            if not self._cost:
+                return
+            default = math.fsum(self._cost.values()) / len(self._cost)
+            default_move = (
+                math.fsum(self._move_cost.values()) / len(self._move_cost)
+                if self._move_cost
+                else _DEFAULT_MOVE_COST_S
+            )
+            cost = {fid: self._cost.get(fid, default) for fid in self._flight_ids}
+            target = max(math.fsum(cost.values()) / self._n_workers, max(cost.values()))
+            loads = [0.0] * self._n_workers
+            assignment: dict[int, int] = {}
+            order = sorted(self._flight_ids, key=lambda fid: (-cost[fid], fid))
+            for fid in order:
+                worker = self._worker_of[fid]
+                stay_load = loads[worker] + cost[fid]
+                if stay_load > target * _REBALANCE_SLACK:
+                    move_penalty = self._move_cost.get(fid, default_move)
+                    candidate = min(range(self._n_workers), key=lambda index: (loads[index], index))
+                    if (
+                        candidate != worker
+                        and loads[candidate] + cost[fid] + move_penalty < stay_load
+                    ):
+                        worker = candidate
+                        loads[worker] += cost[fid] + move_penalty
+                        assignment[fid] = worker
+                        continue
+                loads[worker] += cost[fid]
+                assignment[fid] = worker
+            for fid, worker in assignment.items():
+                previous = self._worker_of[fid]
+                if worker != previous:
+                    self._drops[previous].add(fid)
+                    self._drops[worker].discard(fid)
+                    self._loaded[previous].discard(fid)
+                    self._shipped[previous].pop(fid, None)
+            self._worker_of = assignment
+            # Heaviest first within a worker, so a deadline leaves the cheap tail unpriced.
+            self._owned = tuple(
+                tuple(fid for fid in order if assignment[fid] == worker)
+                for worker in range(self._n_workers)
+            )
+            return
+
+        if not active_fids:
+            return
+        active_list = sorted(active_fids)
+        view_mult = {fid: _view_multiplier(obstacle_specs.get(fid, ())) for fid in active_list}
+        obs_cost_src = self._obs_cost or self._cost
+        if not obs_cost_src:
+            # No measured obstacle/sweep cost yet: order active flights heaviest-first using
+            # static weights * view_mult without triggering cold graph drops.
+            weight_src = self._initial_weights
+            by_w: list[list[int]] = []
+            for worker in range(self._n_workers):
+                owned_active = [fid for fid in self._owned[worker] if fid in active_fids]
+                owned_idle = [fid for fid in self._owned[worker] if fid not in active_fids]
+                owned_active.sort(
+                    key=lambda fid: (-weight_src.get(fid, 1.0) * view_mult[fid], fid)
+                )
+                by_w.append(owned_active + owned_idle)
+            self._owned = tuple(tuple(fids) for fids in by_w)
+            return
+
+        default = math.fsum(obs_cost_src.values()) / len(obs_cost_src)
         default_move = (
             math.fsum(self._move_cost.values()) / len(self._move_cost)
             if self._move_cost
             else _DEFAULT_MOVE_COST_S
         )
-        cost = {fid: self._cost.get(fid, default) for fid in self._flight_ids}
-        target = max(math.fsum(cost.values()) / self._n_workers, max(cost.values()))
+        est_cost = {
+            fid: obs_cost_src.get(fid, self._cost.get(fid, default)) * view_mult[fid]
+            for fid in active_list
+        }
+        target = max(math.fsum(est_cost.values()) / self._n_workers, max(est_cost.values()))
         loads = [0.0] * self._n_workers
-        assignment: dict[int, int] = {}
-        order = sorted(self._flight_ids, key=lambda fid: (-cost[fid], fid))
+        assignment = dict(self._worker_of)
+        order = sorted(active_list, key=lambda fid: (-est_cost[fid], fid))
         for fid in order:
             worker = self._worker_of[fid]
-            stay_load = loads[worker] + cost[fid]
+            stay_load = loads[worker] + est_cost[fid]
             if stay_load > target * _REBALANCE_SLACK:
                 move_penalty = self._move_cost.get(fid, default_move)
                 candidate = min(range(self._n_workers), key=lambda index: (loads[index], index))
-                if candidate != worker and loads[candidate] + cost[fid] + move_penalty < stay_load:
+                if (
+                    candidate != worker
+                    and loads[candidate] + est_cost[fid] + move_penalty < stay_load
+                ):
                     worker = candidate
-                    loads[worker] += cost[fid] + move_penalty
+                    loads[worker] += est_cost[fid] + move_penalty
                     assignment[fid] = worker
                     continue
-            loads[worker] += cost[fid]
+            loads[worker] += est_cost[fid]
             assignment[fid] = worker
-        for fid, worker in assignment.items():
+        for fid in active_list:
+            worker = assignment[fid]
             previous = self._worker_of[fid]
             if worker != previous:
                 self._drops[previous].add(fid)
@@ -1391,10 +1524,15 @@ class ZetaPricingPool:
                 self._loaded[previous].discard(fid)
                 self._shipped[previous].pop(fid, None)
         self._worker_of = assignment
-        # Heaviest first within a worker, so a deadline leaves the cheap tail unpriced.
+        active_by_w: list[list[int]] = [[] for _ in range(self._n_workers)]
+        for fid in order:
+            active_by_w[assignment[fid]].append(fid)
+        idle_by_w: list[list[int]] = [[] for _ in range(self._n_workers)]
+        for fid in self._flight_ids:
+            if fid not in active_fids:
+                idle_by_w[assignment[fid]].append(fid)
         self._owned = tuple(
-            tuple(fid for fid in order if assignment[fid] == worker)
-            for worker in range(self._n_workers)
+            tuple(active_by_w[w] + idle_by_w[w]) for w in range(self._n_workers)
         )
 
     def _column_payload(
@@ -1952,6 +2090,8 @@ class ZetaPricingPool:
                 )
             if operation == "sweep":
                 self._rebalance()
+            elif operation == "obstacle":
+                self._rebalance(active_fids=active_set, obstacle_specs=obstacle_specs)
             if gc_was_enabled:
                 gc.disable()
             base = None
@@ -1985,13 +2125,27 @@ class ZetaPricingPool:
                     deque(fid for fid in self._owned[w] if fid in active_set)
                     for w in range(self._n_workers)
                 ]
+                cost_src = (
+                    (self._obs_cost or self._cost)
+                    if operation == "obstacle"
+                    else self._cost
+                )
                 default_cost = (
-                    (math.fsum(self._cost.values()) / len(self._cost))
-                    if self._cost
+                    (math.fsum(cost_src.values()) / len(cost_src))
+                    if cost_src
                     else 1.0
                 )
+                ws_cost = {
+                    fid: cost_src.get(fid, default_cost)
+                    * (
+                        _view_multiplier(obstacle_specs.get(fid, ()))
+                        if (operation == "obstacle" and obstacle_specs is not None)
+                        else 1.0
+                    )
+                    for fid in active_fids
+                }
                 queue_loads = [
-                    math.fsum(self._cost.get(fid, default_cost) for fid in queues[w])
+                    math.fsum(ws_cost[fid] for fid in queues[w])
                     for w in range(self._n_workers)
                 ]
 
@@ -1999,18 +2153,18 @@ class ZetaPricingPool:
                     """Pop ``worker_idx``'s next local flight or steal from the busiest queue."""
                     if queues[worker_idx]:
                         next_fid = queues[worker_idx].popleft()
-                        queue_loads[worker_idx] -= self._cost.get(next_fid, default_cost)
+                        queue_loads[worker_idx] -= ws_cost[next_fid]
                         return next_fid
                     non_empty = [v for v in range(self._n_workers) if queues[v]]
                     if not non_empty:
                         return None
-                    if operation in ("sweep", "obstacle") and self._cost:
+                    if operation in ("sweep", "obstacle") and cost_src:
                         victim = max(non_empty, key=lambda v: (queue_loads[v], len(queues[v]), -v))
                         next_fid = queues[victim].popleft()
                     else:
                         victim = max(non_empty, key=lambda v: (len(queues[v]), -v))
                         next_fid = queues[victim].pop()
-                    queue_loads[victim] -= self._cost.get(next_fid, default_cost)
+                    queue_loads[victim] -= ws_cost[next_fid]
                     prev = self._worker_of[next_fid]
                     if prev != worker_idx:
                         self._worker_of[next_fid] = worker_idx
@@ -2249,6 +2403,18 @@ class ZetaPricingPool:
                         cold_s = float(build_s)
                         if fid in cold_dispatched and cold_s > 0.0:
                             self._move_cost[fid] = cold_s
+                        warm_s = (
+                            max(0.0, float(task_s) - cold_s)
+                            if fid in cold_dispatched
+                            else float(task_s)
+                        )
+                        mult = (
+                            _view_multiplier(obstacle_specs.get(fid, ()))
+                            if obstacle_specs is not None
+                            else 1.0
+                        )
+                        if result.expanded > 0 or fid not in self._obs_cost:
+                            self._obs_cost[fid] = warm_s / max(1.0, mult)
                         if result.columns:
                             self._worker_canonical_columns.update(result.columns)
                         for pcol in result.primary_columns:

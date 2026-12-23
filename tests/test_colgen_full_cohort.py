@@ -509,3 +509,22 @@ def test_spatial_diversity_cli_flags(tmp_path, monkeypatch, flag_pair, expected)
     assert commands[1][commands[1].index("--zeta-obstacle-mode") + 1] == expected["zeta_obstacle_mode"]
     expected_init_flag = "--zeta-parallel-init" if expected["zeta_parallel_init"] else "--no-zeta-parallel-init"
     assert expected_init_flag in commands[1]
+
+
+def test_warm_case_clamps_min_and_max_iterations_and_disables_post_dr():
+    """Two-flight warm-up stays valid when cohort params require multiple iterations."""
+    from experiments.search_warmup import warm_case
+
+    params = ColGenParams(
+        min_iterations=2,
+        max_iterations=8,
+        zeta_pricing_mode="dr_spatial",
+        zeta_dr_ip_mode="boolean_ls",
+        zeta_final_mode="boolean_lex_lazy_ip",
+        zeta_post_dr_reference="zero",
+    )
+    _, _, warm_params = warm_case(SimConfig(), params)
+    assert warm_params.min_iterations == 1
+    assert warm_params.max_iterations == 1
+    assert warm_params.zeta_post_dr_reference == "off"
+

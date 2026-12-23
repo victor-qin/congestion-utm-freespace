@@ -2273,9 +2273,8 @@ def solve_boolean_local(
     - output (BooleanLocalResult): feasible route selection and detailed stage metrics.
     """
     setup_started = time.monotonic()
-    # Materialize bindable rows cleanly up front so setup cost is explicitly measured and
-    # the master remains consistent with eager IP setup if boolean_ip runs next.
-    master.materialize_bindable_rows()
+    # C++ CDCL/Tabu reads only master's append-only integer CSR buffers; deferring Gurobi
+    # row materialization keeps empty-model lazy MIP solves free of full row sync overhead.
     lib = load_boolean_local_lib()
     csr_offsets, csr_indices, col_flight, col_obj, _ = master._csr_arrays()
     rem_cap = master._initial_rem_caps()
@@ -2284,14 +2283,14 @@ def solve_boolean_local(
     M = float(master.params.M)
     col_delay = M - col_obj
     # Check usability: positive net reward (delay < M) and no row already at/below zero rem_cap.
-    usable = np.ones(n_cols, dtype=np.uint8)
-    for c in range(n_cols):
-        if col_obj[c] <= 0.0:
-            usable[c] = 0
-            continue
-        sl = csr_indices[csr_offsets[c] : csr_offsets[c + 1]]
-        if sl.size and np.any(rem_cap[sl] < 1):
-            usable[c] = 0
+    usable = (col_obj > 0.0).astype(np.uint8)
+    if n_cols > 0 and rem_cap.size > 0 and np.any(rem_cap < 1):
+        bad = (rem_cap[csr_indices] < 1).astype(np.int32)
+        cs = np.empty(bad.size + 1, dtype=np.int32)
+        cs[0] = 0
+        np.cumsum(bad, out=cs[1:])
+        has_bad = (cs[csr_offsets[1:]] - cs[csr_offsets[:-1]]) > 0
+        usable[has_bad] = 0
 
     col_warm = np.zeros(n_cols, dtype=np.uint8)
     for col in incumbent.values():

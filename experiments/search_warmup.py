@@ -39,8 +39,22 @@ def warm_case(
     requests = [FlightRequest(0, point(-2, 0), point(2, 0), 0.0, 0.0),
                 FlightRequest(1, point(0, -2), point(0, 2), 0.0, 0.0)]
     if isinstance(params, ColGenParams):
-        warm_params = replace(params, n_pricing_workers=0, max_air_overrun_hops=1,
-                              time_limit_s=60.0, ip_time_limit_s=5.0, ip_reserve_s=6.0)
+        warm_max_iters = min(params.max_iterations, 1)
+        warm_params = replace(
+            params,
+            n_pricing_workers=0,
+            max_air_overrun_hops=1,
+            min_iterations=min(params.min_iterations, warm_max_iters),
+            max_iterations=warm_max_iters,
+            time_limit_s=15.0,
+            ip_time_limit_s=min(params.ip_time_limit_s, 1.0) if params.ip_time_limit_s > 0 else 0.0,
+            ip_reserve_s=2.0,
+            zeta_dr_ip_time_limit_s=min(params.zeta_dr_ip_time_limit_s, 0.5),
+            zeta_dr_time_limit_s=min(params.zeta_dr_time_limit_s, 0.5),
+            zeta_dr_max_iters=min(params.zeta_dr_max_iters, 2),
+            zeta_local_search_time_limit_s=min(params.zeta_local_search_time_limit_s, 0.5),
+            zeta_post_dr_reference="off",
+        )
     else:
         warm_params = replace(params, max_air_overrun_hops=1, time_limit_s=60.0)
     return warm_cfg, requests, warm_params

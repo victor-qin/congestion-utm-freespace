@@ -1741,6 +1741,8 @@ class RestrictedMaster:
         self._heuristic_selection: dict[int, Column] = {}
         self._flight_to_idx: dict[int, int] = {fid: idx for idx, fid in enumerate(self.flight_ids)}
         self._csr_row_caps: list[int] = []
+        self._csr_row_keys: list[RowKey] = []
+        self._bindable_rids: list[int] = []
         self._csr_offsets: list[int] = [0]
         self._csr_indices_buf = np.empty(4096, dtype=np.int32)
         self._csr_nnz = 0
@@ -1876,6 +1878,8 @@ class RestrictedMaster:
         row_first_flight = self._row_first_flight
         row_flight_sets = self._row_flight_sets
         csr_row_caps = self._csr_row_caps
+        csr_row_keys = self._csr_row_keys
+        bindable_rids = self._bindable_rids
         csr_nnz = self._csr_nnz
         claim_len = len(normalized_claims)
         csr_need = csr_nnz + claim_len
@@ -1898,7 +1902,10 @@ class RestrictedMaster:
                 )
                 rid = len(csr_row_caps)
                 csr_row_caps.append(row_cap)
+                csr_row_keys.append(row)
                 columns_by_row[row] = _RowBucket(index, rid)
+                if row in bindable:
+                    bindable_rids.append(rid)
             else:
                 rid = bucket.rid  # type: ignore[attr-defined]
                 row_cap = csr_row_caps[rid]
@@ -1912,12 +1919,14 @@ class RestrictedMaster:
             headroom = row_cap - (fixed_loads.get(row, 0) if has_fixed else 0)
             if headroom <= 0:
                 bindable.add(row)
+                bindable_rids.append(rid)
             elif headroom == 1:
                 first = row_first_flight.get(row)
                 if first is None:
                     row_first_flight[row] = fid
                 elif first != fid:
                     bindable.add(row)
+                    bindable_rids.append(rid)
                     del row_first_flight[row]
             else:
                 seen = row_flight_sets.get(row)
@@ -1927,6 +1936,7 @@ class RestrictedMaster:
                     seen.add(fid)
                     if len(seen) > headroom:
                         bindable.add(row)
+                        bindable_rids.append(rid)
                         del row_flight_sets[row]
         self._csr_nnz = write_pos
         self._csr_offsets.append(write_pos)
@@ -3042,7 +3052,12 @@ class RestrictedMaster:
         from .drift_pricing import extract_rmp_matrix
 
         setup_started = time.monotonic()
-        rmp = extract_rmp_matrix(self, materialize_bindable=True, sync_backend=False)
+        rmp = extract_rmp_matrix(
+            self,
+            materialize_bindable=True,
+            sync_backend=False,
+            include_row_keys=False,
+        )
         n_cols = int(rmp.objectives.size)
         pos_mask = rmp.objectives > 0.0
         pos_indices = np.flatnonzero(pos_mask)

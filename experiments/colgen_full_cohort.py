@@ -976,14 +976,16 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         _mark("probe_ready")
         if options is not None and (
             options.compiled_loop
-            or params.zeta_final_mode in ("boolean_ls", "boolean_ip", "boolean_lex_ip")
+            or params.zeta_final_mode
+            in ("boolean_ls", "boolean_ip", "boolean_lex_ip", "boolean_lex_lazy_ip")
             or params.zeta_dr_ip_mode == "boolean_ls"
         ):
             started = time.monotonic()
             if options.compiled_loop:
                 artifact = prepare_compiled_loop()
             if (
-                params.zeta_final_mode in ("boolean_ls", "boolean_ip", "boolean_lex_ip")
+                params.zeta_final_mode
+                in ("boolean_ls", "boolean_ip", "boolean_lex_ip", "boolean_lex_lazy_ip")
                 or params.zeta_dr_ip_mode == "boolean_ls"
             ):
                 from freespace_sim.planner.colgen.boolean_local import load_boolean_local_lib
@@ -996,7 +998,11 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
             warm_cfg, warm_requests, warm_params = warm_case(cfg, params)
             _mark("warmup_start")
             warm_started = time.monotonic()
-            if options is not None and options.endpoint_dp_check:
+            if (
+                options is not None
+                and options.endpoint_dp_check
+                and params.zeta_pricing_mode != "dr_spatial"
+            ):
                 from freespace_sim.planner.zeta.endpoint_dp import warm_endpoint_dp
                 warm_endpoint_dp()
             if options is not None and args.zeta_seed == "astar_fcfs":
@@ -1040,7 +1046,14 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     intents = (dict(result.intents) if args.pricing == "zeta" else
                {fid: column_to_intent(column, by_id[fid], cfg)
                 for fid, column in result.columns.items()})
-    conflict = find_interflight_conflict(list(intents.values()), cfg, terms)
+    if (
+        args.pricing == "zeta"
+        and "collision_pair" in result.stats
+        and result.stats["collision_pair"] is None
+    ):
+        conflict = None
+    else:
+        conflict = find_interflight_conflict(list(intents.values()), cfg, terms)
     model = cost_model(cfg, params)
     physical = math.fsum(model.intent_cost(intent, cfg) for intent in intents.values())
     ground_s = math.fsum(intent.ground_delay_s for intent in intents.values())

@@ -1815,3 +1815,402 @@ def test_lazy_lexicographic_ip_and_unsynced_extract(monkeypatch: pytest.MonkeyPa
     sel_eager = master.solve_ip({1: c1_slow, 2: c2_1, 3: c3_0}, eager=True, lexicographic=True)
     assert set(sel_eager) == {1, 2, 3}
     assert math.isclose(lazy_obj, master.last_ip_objective or 0.0, abs_tol=1e-6)
+
+
+def test_upgrade_blind_spot_persisted_cut_and_local_swap_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify both on_better_schedule='upgrade' blind spots in compute_day_raghavan_prices:
+    (1) persisted initial_cuts lifting to empty-LHS rhs > tol immediately upgrade x_hat to
+        eps=0 instead of pinning eps=rhs;
+    (2) a monolithic separation coalition whose union lowers raw welfare still upgrades
+        x_hat when one of its partitioned local swap clusters strictly improves welfare.
+    """
+    from freespace_sim.planner.colgen import day_raghavan as dr_mod
+    from freespace_sim.planner.colgen.day_raghavan import CoreConstraintCut, _SeparationOutcome
+
+    # Blind Spot 1: persisted cut lifts to empty LHS with rhs=+15.0 on suboptimal baseline [1].
+    rmp1 = _make_rmp(
+        (1, 2),
+        [
+            (1, 100.0, (0,)),  # 0 (better for f1)
+            (1, 85.0, (0,)),   # 1 (suboptimal baseline for f1)
+            (2, 90.0, (1,)),   # 2 (unconflicting bystander)
+        ],
+        [1.0, 1.0],
+        benefit=100.0,
+    )
+    persisted = (
+        CoreConstraintCut(
+            round_idx=1,
+            coalition_flight_ids=(1, 2),
+            excluded_served_flight_ids=(),
+            coalition_welfare=190.0,
+            retained_baseline_welfare=175.0,
+            rhs=15.0,
+            coalition_col_indices=(0, 2),
+            mover_col_indices=(0,),
+        ),
+    )
+    keep_res = compute_day_raghavan_prices(
+        rmp1,
+        [1, 2],
+        reference="zero",
+        on_better_schedule="keep",
+        initial_cuts=persisted,
+        max_iters=0,
+        backend="scipy",
+    )
+    assert math.isclose(keep_res.epsilon, 15.0, abs_tol=1e-6)
+    assert keep_res.schedule_upgrades == 0
+
+    upg_res = compute_day_raghavan_prices(
+        rmp1,
+        [1, 2],
+        reference="zero",
+        on_better_schedule="upgrade",
+        initial_cuts=persisted,
+        max_iters=5,
+        backend="scipy",
+    )
+    assert upg_res.schedule_upgrades >= 1
+    assert math.isclose(upg_res.epsilon, 0.0, abs_tol=1e-6)
+    assert math.isclose(upg_res.baseline_welfare, 190.0, abs_tol=1e-6)
+    assert list(upg_res.selected_col_indices) == [0, 2]
+
+    # Blind Spot 2: Component A (f1) improves +15; Component B (f2) detours -40 -> monolithic -25.
+    rmp2 = _make_rmp(
+        (1, 2),
+        [
+            (1, 100.0, (0,)),  # 0 (Cluster A improvement: +15)
+            (1, 85.0, (0,)),   # 1 (baseline f1)
+            (2, 100.0, (1,)),  # 2 (baseline f2)
+            (2, 60.0, (2,)),   # 3 (Cluster B detour: -40)
+        ],
+        [1.0, 1.0, 1.0],
+        benefit=100.0,
+    )
+    orig_solve_sep = dr_mod._solve_separation
+    injected = {"done": False}
+
+    def _fake_sep(*args, **kwargs):
+        if not injected["done"]:
+            injected["done"] = True
+            return _SeparationOutcome(
+                active_cols=np.array([0, 3], dtype=np.int64),
+                bindable_rows=np.array([0, 1, 2], dtype=np.int64),
+                chosen_global_cols=np.array([0, 3], dtype=np.int64),
+                obj_val=200.0,
+                obj_bound=200.0,
+                timed_out=False,
+                sep_s=0.0,
+                pool_chosen_cols=(np.array([0, 3], dtype=np.int64),),
+                n_components=2,
+            )
+        return orig_solve_sep(*args, **kwargs)
+
+    monkeypatch.setattr(dr_mod, "_solve_separation", _fake_sep)
+    upg2 = compute_day_raghavan_prices(
+        rmp2,
+        [1, 2],
+        reference="zero",
+        on_better_schedule="upgrade",
+        decompose_components=True,
+        max_iters=5,
+        backend="scipy",
+    )
+    assert upg2.schedule_upgrades >= 1
+    assert math.isclose(upg2.epsilon, 0.0, abs_tol=1e-6)
+    assert math.isclose(upg2.baseline_welfare, 200.0, abs_tol=1e-6)
+    assert list(upg2.selected_col_indices) == [0, 2]
+
+
+def test_fast_integer_rmp_extract_and_boolean_local_no_materialize() -> None:
+    """Vectorized include_row_keys=False extraction matches sorted RowKey extraction
+    (including fixed_loads, empty-claim columns, and materialized non-bindable rows)
+    without mutating master._backend, and solve_boolean_local never materializes rows.
+    """
+    from freespace_sim.planner.colgen.boolean_local import solve_boolean_local
+    from freespace_sim.planner.colgen.drift_pricing import extract_rmp_matrix
+    from freespace_sim.planner.colgen.master import RestrictedMaster
+    from freespace_sim.planner.colgen.network import RowIndex, RowKey
+    from freespace_sim.planner.colgen.translate import Column
+
+    def _col(fid: int, delay_s: float, shift: int, rows: tuple[RowKey, ...]) -> Column:
+        return Column(
+            flight_id=fid,
+            delay_s=delay_s,
+            departure_step=shift,
+            level=0,
+            origin_lane_idx=0,
+            dest_lane_idx=0,
+            cell_path=((0, 0), (1, 0)),
+            claims=frozenset(rows),
+        )
+
+    r_sat = RowKey.cell(0, 0, 0, 0)
+    r_bind = RowKey.cell(1, 0, 0, 0)
+    r_zero_col = RowKey.cell(2, 0, 0, 0)
+    r_single_mat = RowKey.cell(3, 0, 0, 0)
+    r_term = RowKey.term("hub", 0)
+    row_index = RowIndex()
+    row_index.register_terminal("hub", 2)
+    params = ColGenParams(solver="highs", M=100.0, ip_gap=1e-6, time_limit_s=30.0)
+    master = RestrictedMaster(
+        (1, 2, 3),
+        row_index,
+        params,
+        fixed_loads={r_sat: 1, r_zero_col: 1},
+    )
+    c1_bad = _col(1, 1.0, 0, (r_sat,))
+    c1_ok = _col(1, 5.0, 1, (r_bind, r_term))
+    c2_ok = _col(2, 10.0, 0, (r_bind, r_term))
+    c2_empty = _col(2, 40.0, 1, ())
+    c3_ok = _col(3, 8.0, 0, (r_single_mat, r_term))
+    c3_neg = _col(3, 150.0, 1, (r_bind,))
+    master.add_columns([c1_bad, c1_ok, c2_ok, c2_empty, c3_ok, c3_neg])
+    master.materialize_rows([r_single_mat])
+    mat_before = set(master.materialized_rows)
+
+    bl_res = solve_boolean_local(
+        master, {1: c1_ok, 3: c3_ok}, None, lp_cost=None, budget_s=1.0, run_local_search=False
+    )
+    assert set(master.materialized_rows) == mat_before
+    assert 1 in bl_res.selection and bl_res.selection[1] == c1_ok
+    assert 3 in bl_res.selection and bl_res.selection[3] == c3_ok
+
+    rmp_fast = extract_rmp_matrix(
+        master, materialize_bindable=True, sync_backend=False, include_row_keys=False
+    )
+    assert rmp_fast.cap_row_keys is None and rmp_fast.a_cap_csc is not None
+    assert set(master.materialized_rows) == mat_before
+
+    rmp_full = extract_rmp_matrix(
+        master, materialize_bindable=True, sync_backend=False, include_row_keys=True
+    )
+    assert rmp_fast.a_cap.shape == rmp_full.a_cap.shape
+    sig_fast = sorted(
+        (float(rmp_fast.cap_rhs[i]), tuple(rmp_fast.a_cap.getrow(i).indices.tolist()))
+        for i in range(rmp_fast.a_cap.shape[0])
+    )
+    sig_full = sorted(
+        (float(rmp_full.cap_rhs[i]), tuple(rmp_full.a_cap.getrow(i).indices.tolist()))
+        for i in range(rmp_full.a_cap.shape[0])
+    )
+    assert sig_fast == sig_full
+    dr_fast = compute_day_raghavan_prices(rmp_fast, [1, 3, 4], reference="zero", backend="scipy")
+    dr_full = compute_day_raghavan_prices(rmp_full, [1, 3, 4], reference="zero", backend="scipy")
+    assert math.isclose(dr_fast.total_core_revenue, dr_full.total_core_revenue, abs_tol=1e-6)
+    assert math.isclose(dr_fast.epsilon, dr_full.epsilon, abs_tol=1e-6)
+
+
+def test_dr_spatial_fast_csr_parity_and_view_cache_soundness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fast integer CSR contested-row scanning matches Python RowKey fallback (including
+    cap-2 terminal holder exclusion), and _dr_view_cache skips repeated/dominated
+    0-improvement views while re-searching when obstacles relax or pi_f decreases.
+    """
+    from types import SimpleNamespace
+    from freespace_sim.planner.colgen import spatial_diversity as sd_mod
+    from freespace_sim.planner.colgen.day_raghavan import CoreConstraintCut
+    from freespace_sim.planner.colgen.drift_pricing import extract_rmp_matrix
+    from freespace_sim.planner.colgen.master import RestrictedMaster
+    from freespace_sim.planner.colgen.network import RowIndex, RowKey
+    from freespace_sim.planner.colgen.translate import Column
+    from freespace_sim.planner.colgen.zeta import ZetaPricingResult
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(20_000.0, 20_000.0),
+        max_ground_delay_s=20.0,
+    )
+
+    def pt(cell: tuple[int, int]):
+        x, y = hg.hex_center(*cell, hg.circumradius(cfg))
+        return vec(x, y, cfg.ground_level_m)
+
+    from freespace_sim.planner.colgen.network import StaticTerminalCatalog, build_flight_graph
+    from freespace_sim.planner.colgen.zeta import ZetaGraph
+
+    r_cell = RowKey.cell(0, 0, 0, 0)
+    r_term = RowKey.term("hub", 0)
+    row_index = RowIndex()
+    row_index.register_terminal("hub", 2)
+    params = ColGenParams(solver="highs", M=100.0, time_limit_s=30.0)
+    catalog = StaticTerminalCatalog((), cfg)
+    opts = ZetaOptions(backend="compiled")
+    graphs = {
+        1: ZetaGraph(
+            build_flight_graph(FlightRequest(1, pt((-2, 0)), pt((2, 0)), 0.0, 0.0), cfg, catalog, params),
+            cfg, row_index, opts,
+        ),
+        2: ZetaGraph(
+            build_flight_graph(FlightRequest(2, pt((0, -2)), pt((0, 2)), 0.0, 0.0), cfg, catalog, params),
+            cfg, row_index, opts,
+        ),
+    }
+
+    def _col(fid: int, delay_s: float, shift: int, rows: tuple[RowKey, ...]) -> Column:
+        return Column(
+            flight_id=fid,
+            delay_s=delay_s,
+            departure_step=shift,
+            level=0,
+            origin_lane_idx=0,
+            dest_lane_idx=0,
+            cell_path=((0, 0), (1, 0)),
+            claims=frozenset(rows),
+        )
+
+    master = RestrictedMaster((1, 2), row_index, params)
+    c1_b = _col(1, 5.0, 0, (r_cell, r_term))
+    c2_b = _col(2, 5.0, 0, (r_term,))
+    c2_rival = _col(2, 2.0, 1, (r_cell, r_term))
+    master.add_columns([c1_b, c2_b, c2_rival])
+    rmp = extract_rmp_matrix(master, materialize_bindable=True, sync_backend=False, include_row_keys=False)
+    dr_res = SimpleNamespace(
+        selected_col_indices=(0, 1),
+        records={
+            1: SimpleNamespace(assigned=True, recognized_surplus=80.0, core_price=15.0, route_cost=5.0, route_value=95.0),
+            2: SimpleNamespace(assigned=True, recognized_surplus=95.0, core_price=0.0, route_cost=5.0, route_value=95.0),
+        },
+        cuts=(
+            CoreConstraintCut(
+                round_idx=1,
+                coalition_flight_ids=(2,),
+                excluded_served_flight_ids=(1,),
+                coalition_welfare=98.0,
+                retained_baseline_welfare=95.0,
+                rhs=3.0,
+                coalition_col_indices=(2,),
+                mover_col_indices=(2,),
+            ),
+        ),
+    )
+    fast_plan = sd_mod.build_dr_spatial_filter_specs(
+        master, rmp, dr_res, graphs, row_index, {}, {1: [c1_b], 2: [c2_b, c2_rival]}, params
+    )
+    shim = SimpleNamespace(
+        _columns=master._columns,
+        _columns_by_row=master._columns_by_row,
+        _column_indices=master._column_indices,
+    )
+    slow_plan = sd_mod.build_dr_spatial_filter_specs(
+        shim, rmp, dr_res, graphs, row_index, {}, {1: [c1_b], 2: [c2_b, c2_rival]}, params
+    )
+    assert fast_plan == slow_plan
+    assert r_cell in fast_plan.specs[1][0].extra_forbidden
+    assert r_term in fast_plan.specs[1][0].extra_forbidden  # via Source A cut claim
+    # Without Source A cuts, Source B must skip r_term because rival flight 2 already holds it.
+    dr_no_cuts = SimpleNamespace(
+        selected_col_indices=dr_res.selected_col_indices,
+        records=dr_res.records,
+        cuts=(),
+    )
+    fast_b = sd_mod.build_dr_spatial_filter_specs(
+        master, rmp, dr_no_cuts, graphs, row_index, {}, {1: [c1_b], 2: [c2_b, c2_rival]}, params
+    )
+    slow_b = sd_mod.build_dr_spatial_filter_specs(
+        shim, rmp, dr_no_cuts, graphs, row_index, {}, {1: [c1_b], 2: [c2_b, c2_rival]}, params
+    )
+    assert fast_b == slow_b
+    assert r_cell in fast_b.specs[1][0].extra_forbidden
+    assert r_term not in fast_b.specs[1][0].extra_forbidden
+
+    # View cache soundness: skip identical/superset/higher-pi 0-improvement views, re-search relaxed/lower-pi.
+    calls: list[tuple[frozenset[RowKey], float]] = []
+
+    def _fake_price(graph, duals, pi_val, step_params, **kw):
+        calls.append((kw["forbidden_rows"], float(pi_val)))
+        return ZetaPricingResult(None, 0.0, 0.0, True, "no_improvement", 12, 20, 0.0)
+
+    monkeypatch.setattr(sd_mod, "price_zeta", _fake_price)
+    g1 = graphs[1]
+    r_a = RowKey.cell(0, 0, 0, 0)
+    r_b = RowKey.cell(0, 1, 0, 0)
+    sd_mod.price_obstacle_views(g1, (sd_mod.ObstacleView(extra_forbidden=frozenset({r_a}), pi_f=50.0),), params)
+    sd_mod.price_obstacle_views(g1, (sd_mod.ObstacleView(extra_forbidden=frozenset({r_a}), pi_f=50.0),), params)
+    sd_mod.price_obstacle_views(g1, (sd_mod.ObstacleView(extra_forbidden=frozenset({r_a, r_b}), pi_f=55.0),), params)
+    assert len(calls) == 1
+    sd_mod.price_obstacle_views(g1, (sd_mod.ObstacleView(extra_forbidden=frozenset(), pi_f=55.0),), params)
+    assert len(calls) == 2
+    sd_mod.price_obstacle_views(g1, (sd_mod.ObstacleView(extra_forbidden=frozenset({r_a}), pi_f=40.0),), params)
+    assert len(calls) == 3
+
+
+def test_zeta_pool_obstacle_sweep_updates_cost_and_rebalances() -> None:
+    """ZetaPricingPool.run_obstacle_sweep updates _cost, rebalances active flights weighted
+    by view count without dropping idle flights, and matches serial price_obstacle_views.
+    """
+    pytest.importorskip("numba")
+    from dataclasses import replace
+    from freespace_sim.planner.colgen.network import RowIndex, RowKey, StaticTerminalCatalog, build_flight_graph
+    from freespace_sim.planner.colgen.spatial_diversity import ObstacleView, price_obstacle_views
+    from freespace_sim.planner.colgen.zeta import ZetaGraph
+    from freespace_sim.planner.colgen.zeta_pool import ZetaPricingPool
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(100.0,),
+        airspace_ceiling_m=125.0,
+        region_size_m=(20_000.0, 20_000.0),
+        max_ground_delay_s=8.0,
+        max_detour_factor=2.0,
+    )
+    params = ColGenParams(
+        solver="highs",
+        n_pricing_workers=2,
+        max_air_overrun_hops=1,
+        zeta_work_stealing=True,
+        time_limit_s=60.0,
+    )
+    catalog = StaticTerminalCatalog((), cfg)
+    row_index = RowIndex()
+    opts = ZetaOptions(backend="compiled", lazy_successors=True, max_labels=50_000)
+
+    def _req(fid: int, o: tuple[int, int], d: tuple[int, int]) -> FlightRequest:
+        ox, oy = hg.hex_center(*o, hg.circumradius(cfg))
+        dx, dy = hg.hex_center(*d, hg.circumradius(cfg))
+        return FlightRequest(fid, vec(ox, oy, cfg.ground_level_m), vec(dx, dy, cfg.ground_level_m), 0.0, 0.0)
+
+    graphs = {
+        fid: ZetaGraph(
+            replace(build_flight_graph(_req(fid, o, d), cfg, catalog, params),
+                    corridor_cells=frozenset(cells), max_air_hops=3),
+            cfg, row_index, opts,
+        )
+        for fid, o, d, cells in (
+            (1, (0, 0), (2, 0), {(0, 0), (1, 0), (1, -1), (2, 0)}),
+            (2, (0, 0), (0, 2), {(0, 0), (0, 1), (-1, 1), (0, 2)}),
+            (3, (0, 0), (2, 0), {(0, 0), (1, 0), (1, -1), (2, 0)}),
+        )
+    }
+    block = RowKey.cell(1, 0, 0, 2)
+    specs = {
+        1: (ObstacleView(extra_forbidden=frozenset({block}), pi_f=params.M - 1.0),),
+        2: (
+            ObstacleView(extra_forbidden=frozenset({block}), pi_f=params.M - 1.0),
+            ObstacleView(pi_f=params.M),
+        ),
+    }
+    known = {fid: tuple(g.seed_columns(params)) for fid, g in graphs.items()}
+    serial = {
+        fid: price_obstacle_views(graphs[fid], specs[fid], params, known_columns=known[fid])
+        for fid in sorted(specs)
+    }
+    with ZetaPricingPool(graphs, params) as pool:
+        pool.run_seed_sweep({})
+        sweep = pool.run_obstacle_sweep(specs, frozenset(), frozenset(), known)
+        assert sweep.complete and sweep.failure is None
+        assert not pool._cost
+        assert set(pool._obs_cost) == {1, 2}
+        assert all(v >= 0.0 for v in pool._obs_cost.values())
+        assert 3 not in pool._drops[0] and 3 not in pool._drops[1]
+        for fid, res in sweep.results:
+            assert res.complete == serial[fid].complete
+            assert res.reason == serial[fid].reason
+            assert len(res.primary_columns) == len(serial[fid].primary_columns)
+        # Re-run with skewed obstacle cost on flight 1 and idle flight 3 -> 3 must stay un-dropped.
+        pool._obs_cost = {1: 10.0, 2: 0.1}
+        sweep2 = pool.run_obstacle_sweep(specs, frozenset(), frozenset(), known)
+        assert sweep2.complete and sweep2.failure is None
+        assert 3 not in pool._drops[0] and 3 not in pool._drops[1]

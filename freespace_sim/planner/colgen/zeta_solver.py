@@ -305,6 +305,7 @@ def _run_dr_mip_and_ccg(
     *,
     initial_cuts: Sequence[Any] = (),
     seed: int = 0,
+    include_row_keys: bool = True,
 ) -> tuple[dict[int, Column], Any, Any, float, str, dict[str, Any]]:
     """Run one bounded warm-started RMP schedule step and Day-Raghavan CCG step."""
     from .day_raghavan import compute_day_raghavan_prices
@@ -328,6 +329,7 @@ def _run_dr_mip_and_ccg(
         master,
         materialize_bindable=True,
         sync_backend=params.zeta_dr_ip_mode not in {"bc", "bc_final_lex", "boolean_ls"},
+        include_row_keys=include_row_keys,
     )
     sel_cols = resolve_selection_indices(master, incumbent)
     rem_dr = max(0.0, pricing_deadline - time.monotonic())
@@ -496,6 +498,7 @@ def _run_dr_spatial_master_step(
         pricing_deadline,
         initial_cuts=initial_cuts,
         seed=seed,
+        include_row_keys=False,
     )
     return incumbent, rmp, dr_res, w_hat, dr_meta
 
@@ -793,6 +796,14 @@ def _solve_zeta(
     if reserve is None:
         reserve = min(5.0, 0.05 * params.time_limit_s)
     pricing_deadline = deadline - reserve
+    is_dr_pricing = params.zeta_pricing_mode == "day_raghavan"
+    is_dr_spatial = params.zeta_pricing_mode == "dr_spatial"
+    if is_dr_spatial and (options.endpoint_dp_check or options.endpoint_dp_table_handoff):
+        options = replace(
+            options,
+            endpoint_dp_check=False,
+            endpoint_dp_table_handoff=False,
+        )
     # The memory cap only ever tightens a caller's limits; options travel with the
     # graph definitions, so pool workers and serial pricing share the same caps.
     options = tighten_zeta_options(options, params.zeta_search_memory_bytes)
@@ -803,8 +814,6 @@ def _solve_zeta(
         row_index.register_terminal(terminal)
     fixed_loads = Counter(row for claims in fixed_claims for row in frozenset(claims))
     master = RestrictedMaster(flight_ids, row_index, params, fixed_loads=fixed_loads)
-    is_dr_pricing = params.zeta_pricing_mode == "day_raghavan"
-    is_dr_spatial = params.zeta_pricing_mode == "dr_spatial"
     if is_dr_pricing or is_dr_spatial:
         dual_rule: str | None = None
     else:
@@ -971,7 +980,16 @@ def _solve_zeta(
         seed_complete = (seed_failure is None and len(seed_results) == len(graphs)
                          and len(graphs) + len(infeasible) == len(flight_ids)
                          and all(seed.complete for _, seed in seed_results))
-        seed_spatial_keys = {_spatial_key(column) for column in master.columns}
+        spatial_key_cache: dict[Column, tuple[Any, ...]] = {}
+
+        def _cached_spatial_key(col: Column) -> tuple[Any, ...]:
+            key = spatial_key_cache.get(col)
+            if key is None:
+                key = _spatial_key(col)
+                spatial_key_cache[col] = key
+            return key
+
+        seed_spatial_keys = {_cached_spatial_key(column) for column in master.columns}
         incumbent = master.complete_selection({})
         master.set_heuristic(incumbent)
         if provided_primary and master.is_claim_feasible(provided_primary):
@@ -1652,6 +1670,7 @@ def _solve_zeta(
     bc_heuristic_wall_s: float | None = None
     use_dr_bc_pre_ip = (
         params.zeta_rounding_mode == "bc"
+        and params.zeta_final_mode == "ip"
         and x_final is None
         and (is_dr_pricing or is_dr_spatial)
         and params.zeta_dr_ip_mode != "mip"
@@ -1818,7 +1837,12 @@ def _solve_zeta(
             from .drift_pricing import extract_rmp_matrix, resolve_selection_indices
 
             post_dr_started = time.monotonic()
-            post_rmp = extract_rmp_matrix(master, materialize_bindable=True, sync_backend=False)
+            post_rmp = extract_rmp_matrix(
+                master,
+                materialize_bindable=True,
+                sync_backend=False,
+                include_row_keys=False,
+            )
             post_sel = resolve_selection_indices(master, incumbent)
             post_dr_persisted_in = len(persisted_dr_cuts) if params.zeta_dr_persist_cuts else 0
             post_dr_res = compute_day_raghavan_prices(
@@ -1829,7 +1853,8 @@ def _solve_zeta(
                 on_better_schedule=params.zeta_post_dr_on_better_schedule,
                 max_iters=800,
                 time_limit_s=post_dr_budget,
-                sep_time_limit_s=min(15.0, max(0.5, 0.25 * post_dr_budget)),
+                sep_time_limit_s=min(4.5, max(0.5, 0.1 * post_dr_budget)),
+                cert_sep_time_limit_s=min(15.0, max(0.5, 0.25 * post_dr_budget)),
                 vcg_per_flight_time_limit_s=15.0,
                 backend="gurobi" if master.backend_name == "gurobi" else "scipy",
                 initial_cuts=(
@@ -1925,10 +1950,22 @@ def _solve_zeta(
         "iterations": len(history),
         "columns": len(master.columns),
         "seed_columns": seed_count,
-        "new_spatial_routes": len({_spatial_key(column) for column in master.columns} - seed_spatial_keys),
-        "selected_new_spatial_routes": sum(_spatial_key(column) not in seed_spatial_keys for column in incumbent.values()),
-        "unique_rows": len({row for column in master.columns for row in column.claims}),
-        "nonzeros": sum(len(column.claims) for column in master.columns),
+        "new_spatial_routes": len(
+            {_cached_spatial_key(column) for column in master.columns} - seed_spatial_keys
+        ),
+        "selected_new_spatial_routes": sum(
+            _cached_spatial_key(column) not in seed_spatial_keys for column in incumbent.values()
+        ),
+        "unique_rows": (
+            len(master._csr_row_caps)
+            if hasattr(master, "_csr_row_caps")
+            else len({row for column in master.columns for row in column.claims})
+        ),
+        "nonzeros": (
+            int(master._csr_nnz)
+            if hasattr(master, "_csr_nnz")
+            else sum(len(column.claims) for column in master.columns)
+        ),
         "search_expanded": total_expanded,
         "search_generated": total_generated,
         "edge_evaluations": edge_evaluations,

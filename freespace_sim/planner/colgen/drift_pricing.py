@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp, linprog
-from scipy.sparse import csr_matrix, diags, vstack
+from scipy.sparse import csc_matrix, csr_matrix, diags, vstack
 
 from .master import RestrictedMaster, _row_sort_key, gurobi_threads
 from .network import RowKey
@@ -68,6 +68,7 @@ class RmpMatrix:
       ``flight_ids``.
     - objectives (np.ndarray): ``float64`` maximize values ``v_r = M - c_r`` per column.
     - benefit (float): per-flight denial penalty / service benefit ``M``.
+    - a_cap_csc (csc_matrix | None): optional precomputed CSC view of ``a_cap``.
     """
 
     a_cap: csr_matrix
@@ -77,6 +78,11 @@ class RmpMatrix:
     col_flight_idx: np.ndarray
     objectives: np.ndarray
     benefit: float
+    a_cap_csc: csc_matrix | None = None
+
+    def csc(self) -> csc_matrix:
+        """Return a cached CSC view of ``a_cap`` (converting once when absent)."""
+        return self.a_cap_csc if self.a_cap_csc is not None else self.a_cap.tocsc()
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +393,7 @@ def extract_rmp_matrix(
     *,
     materialize_bindable: bool = True,
     sync_backend: bool = True,
+    include_row_keys: bool = True,
 ) -> RmpMatrix:
     """Extract capacity CSR constraints and objectives from a :class:`RestrictedMaster`.
 
@@ -397,6 +404,9 @@ def extract_rmp_matrix(
     - sync_backend (bool): when True and ``materialize_bindable`` is True, materialize
       missing bindable rows onto ``master._backend``; when False, read them directly
       from ``master._bindable`` without mutating ``master._backend`` or ``master._materialized``.
+    - include_row_keys (bool): when False on ``materialize_bindable=True, sync_backend=False``,
+      build ``a_cap_csc`` and ``a_cap`` directly from ``master``'s append-only integer CSR
+      buffers without sorting Python ``RowKey`` tuples, leaving ``cap_row_keys=None``.
 
     Return
     --------
@@ -404,6 +414,87 @@ def extract_rmp_matrix(
     """
     if materialize_bindable and sync_backend:
         master.materialize_bindable_rows()
+    if (
+        not include_row_keys
+        and materialize_bindable
+        and not sync_backend
+        and hasattr(master, "_bindable_rids")
+        and hasattr(master, "_csr_row_caps")
+    ):
+        csr_offsets, csr_indices, col_flight_idx, objectives, _ = master._csr_arrays()
+        n_cols = int(objectives.size)
+        n_all_rows = len(master._csr_row_caps)
+        flight_ids = tuple(master.flight_ids)
+        rid_set: set[int] = set(master._bindable_rids)
+        empty_rhs: list[float] = []
+        cols_by_row = master._columns_by_row
+        mat_rows = master._materialized
+        if mat_rows:
+            for row, rhs in mat_rows.items():
+                bucket = cols_by_row.get(row)
+                if bucket is not None:
+                    rid_set.add(int(bucket.rid))  # type: ignore[attr-defined]
+                else:
+                    empty_rhs.append(float(rhs))
+        if len(master._bindable) > len(master._bindable_rids):
+            for row in master._bindable:
+                if row in mat_rows or row in cols_by_row:
+                    continue
+                rhs = float(master.row_index.cap(row) - master.fixed_loads.get(row, 0))
+                if rhs < 0.0:
+                    raise ValueError(f"fixed load exceeds capacity for row {row!r}")
+                empty_rhs.append(rhs)
+
+        n_rows_with_cols = len(rid_set)
+        n_rows_total = n_rows_with_cols + len(empty_rhs)
+        if n_rows_with_cols == 0 or n_cols == 0:
+            a_cap_csc = csc_matrix((n_rows_total, n_cols), dtype=np.float64)
+            cap_rhs = (
+                np.asarray(empty_rhs, dtype=np.float64)
+                if empty_rhs
+                else np.empty(0, dtype=np.float64)
+            )
+        else:
+            selected_rids = np.asarray(sorted(rid_set), dtype=np.int32)
+            rem_all = master._initial_rem_caps()
+            if np.any(rem_all[selected_rids] < 0):
+                bad_rid = int(selected_rids[int(np.flatnonzero(rem_all[selected_rids] < 0)[0])])
+                bad_row = master._csr_row_keys[bad_rid]
+                raise ValueError(f"fixed load exceeds capacity for row {bad_row!r}")
+            rhs_active = rem_all[selected_rids].astype(np.float64)
+            cap_rhs = (
+                np.concatenate([rhs_active, np.asarray(empty_rhs, dtype=np.float64)])
+                if empty_rhs
+                else rhs_active
+            )
+            remap = np.full(n_all_rows, -1, dtype=np.int32)
+            remap[selected_rids] = np.arange(n_rows_with_cols, dtype=np.int32)
+            mapped = remap[csr_indices]
+            keep_mask = mapped >= 0
+            kept_rows = mapped[keep_mask]
+            cs = np.empty(keep_mask.size + 1, dtype=np.int64)
+            cs[0] = 0
+            np.cumsum(keep_mask, out=cs[1:])
+            offsets_i64 = csr_offsets.astype(np.int64, copy=False)
+            col_counts = cs[offsets_i64[1:]] - cs[offsets_i64[:-1]]
+            csc_indptr = np.empty(n_cols + 1, dtype=np.int64)
+            csc_indptr[0] = 0
+            np.cumsum(col_counts, out=csc_indptr[1:])
+            data = np.ones(kept_rows.size, dtype=np.float64)
+            a_cap_csc = csc_matrix((data, kept_rows, csc_indptr), shape=(n_rows_total, n_cols))
+            a_cap_csc.sort_indices()
+        a_cap = a_cap_csc.tocsr()
+        return RmpMatrix(
+            a_cap=a_cap,
+            cap_rhs=cap_rhs,
+            cap_row_keys=None,
+            flight_ids=flight_ids,
+            col_flight_idx=col_flight_idx.copy(),
+            objectives=objectives.copy(),
+            benefit=float(master.params.M),
+            a_cap_csc=a_cap_csc,
+        )
+
     columns = master._columns
     n_cols = len(columns)
     flight_ids = tuple(master.flight_ids)
@@ -454,7 +545,7 @@ def extract_rmp_matrix(
     return RmpMatrix(
         a_cap=a_cap,
         cap_rhs=cap_rhs,
-        cap_row_keys=row_keys,
+        cap_row_keys=row_keys if include_row_keys else None,
         flight_ids=flight_ids,
         col_flight_idx=col_flight_idx,
         objectives=objectives,

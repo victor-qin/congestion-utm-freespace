@@ -532,11 +532,76 @@ def price_obstacle_views(
                 if rt is not None:
                     rt.options = dr_opts
                 pi_val = float(view.pi_f)
+                cur_gain_stop = float(getattr(params, "zeta_pricing_gain_stop", 0.0) or 0.0)
+                view_cache: list[tuple[frozenset[RowKey], int, int, float, float, int, str, bool]] | None = (
+                    getattr(graph, "_dr_view_cache", None)
+                )
+                if view_cache is None:
+                    view_cache = []
+                    graph._dr_view_cache = view_cache  # type: ignore[attr-defined]
+
+                def _lookup_dr_cache(
+                    view_forb: frozenset[RowKey],
+                    n_known: int,
+                ) -> tuple[str, bool] | None:
+                    v_len = len(view_forb)
+                    v_hash = hash(view_forb)
+                    for c_forb, c_hash, c_len, c_pi, c_gs, c_nk, c_reason, c_comp in view_cache:
+                        if c_comp and c_reason == "no_improvement":
+                            if c_len <= v_len and pi_val >= c_pi - 1e-9 and c_forb.issubset(view_forb):
+                                return c_reason, True
+                        elif c_reason == "gain_bound":
+                            if (
+                                c_len <= v_len
+                                and pi_val >= c_pi - 1e-9
+                                and cur_gain_stop >= c_gs - 1e-9
+                                and c_forb.issubset(view_forb)
+                            ):
+                                return c_reason, False
+                        elif (
+                            c_hash == v_hash
+                            and c_len == v_len
+                            and abs(pi_val - c_pi) <= 1e-9
+                            and abs(cur_gain_stop - c_gs) <= 1e-9
+                            and n_known == c_nk
+                            and c_forb == view_forb
+                        ):
+                            return c_reason, c_comp
+                    return None
+
+                def _record_dr_cache(
+                    view_forb: frozenset[RowKey],
+                    n_known: int,
+                    v_reason: str,
+                    v_comp: bool,
+                ) -> None:
+                    if v_reason == "deadline":
+                        return
+                    if len(view_cache) >= 16:
+                        del view_cache[0]
+                    view_cache.append((
+                        view_forb,
+                        hash(view_forb),
+                        len(view_forb),
+                        pi_val,
+                        cur_gain_stop,
+                        n_known,
+                        v_reason,
+                        v_comp,
+                    ))
 
                 def _run_dr_view(
                     view_forb: frozenset[RowKey],
                 ) -> tuple[Column | None, list[Column], str, bool]:
                     nonlocal expanded, generated, complete, reason
+                    n_known_now = len(cur_known)
+                    cached_hit = _lookup_dr_cache(view_forb, n_known_now)
+                    if cached_hit is not None:
+                        c_reason, c_comp = cached_hit
+                        if not c_comp and reason != "deadline":
+                            complete = False
+                            reason = c_reason
+                        return None, [], c_reason, c_comp
                     priced = price_zeta(
                         graph,
                         {},
@@ -571,6 +636,8 @@ def price_obstacle_views(
                         )
                         if rc > params.epsilon:
                             improving.append(cand)
+                    if not improving:
+                        _record_dr_cache(view_forb, n_known_now, priced.reason, priced.complete)
                     best_imp = min(
                         improving,
                         key=lambda c: (c.delay_s, c.departure_step, _spatial_corridor_key(c)),
@@ -1708,40 +1775,126 @@ def build_dr_spatial_filter_specs(
 
     contested_rows_by_fid: defaultdict[int, set[RowKey]] = defaultdict(set)
     if taxed_fids:
-        # Source A: rows claimed by Day-Raghavan blocking coalitions excluding taxed flight f.
-        for cut in dr_result.cuts:
-            if cut.rhs <= 1e-7 or not cut.coalition_col_indices:
-                continue
-            excl_taxed = [fid for fid in cut.excluded_served_flight_ids if fid in taxed_fids]
-            if not excl_taxed:
-                continue
-            cut_claims: set[RowKey] = set()
-            cols_for_claims = cut.mover_col_indices or cut.coalition_col_indices
-            for c_idx in cols_for_claims:
-                cut_claims.update(master._columns[int(c_idx)].claims)
-            if not cut_claims:
-                continue
-            for fid in excl_taxed:
-                contested_rows_by_fid[fid].update(base_cols[fid].claims & cut_claims)
-
-        # Source B: rows on r_hat_f contested by active rival columns (v_tilde > 1e-7).
         n_cols = int(rmp.objectives.size)
-        row_flights = base_tracker._row_flights
-        for c_idx in range(n_cols):
-            f_pos = int(rmp.col_flight_idx[c_idx])
-            if f_pos < 0:
-                continue
-            rival_fid = int(rmp.flight_ids[f_pos])
-            v_tilde = float(rmp.objectives[c_idx]) - u_by_fid.get(rival_fid, 0.0)
-            if v_tilde <= 1e-7:
-                continue
-            for row in master._columns[c_idx].claims:
-                holders = row_flights.get(row)
-                if not holders or rival_fid in holders:
+        has_fast_csr = (
+            hasattr(master, "_csr_arrays")
+            and hasattr(master, "_csr_row_keys")
+            and hasattr(master, "_csr_row_caps")
+            and hasattr(master, "_column_indices")
+        )
+        if has_fast_csr:
+            csr_offsets, csr_indices, _, _, _ = master._csr_arrays()
+            n_all_rows = len(master._csr_row_caps)
+            csr_row_keys = master._csr_row_keys
+            has_fast_csr = int(csr_offsets.size) - 1 >= n_cols and n_all_rows == len(csr_row_keys)
+        if has_fast_csr:
+            base_rids_by_fid: dict[int, np.ndarray] = {}
+            taxed_rows_mask = np.zeros(n_all_rows, dtype=bool)
+            row_taxed_holders: dict[int, list[int]] = {}
+            col_indices_map = master._column_indices
+            for fid in taxed_fids:
+                c_base = col_indices_map.get(base_cols[fid])
+                if c_base is None:
                     continue
-                for fid in holders:
-                    if fid in taxed_fids:
-                        contested_rows_by_fid[fid].add(row)
+                rids_f = csr_indices[int(csr_offsets[c_base]) : int(csr_offsets[c_base + 1])]
+                base_rids_by_fid[fid] = rids_f
+                if rids_f.size:
+                    taxed_rows_mask[rids_f] = True
+                    for rid in rids_f.tolist():
+                        row_taxed_holders.setdefault(rid, []).append(fid)
+
+            contested_rids_by_fid: defaultdict[int, set[int]] = defaultdict(set)
+            # Source A: rows claimed by Day-Raghavan blocking coalitions excluding taxed flight f.
+            if base_rids_by_fid and n_all_rows > 0:
+                cut_stamp = np.zeros(n_all_rows, dtype=np.int32)
+                stamp = 0
+                for cut in dr_result.cuts:
+                    if cut.rhs <= 1e-7 or not cut.coalition_col_indices:
+                        continue
+                    excl_taxed = [
+                        fid for fid in cut.excluded_served_flight_ids if fid in base_rids_by_fid
+                    ]
+                    if not excl_taxed:
+                        continue
+                    stamp += 1
+                    cols_for_claims = cut.mover_col_indices or cut.coalition_col_indices
+                    for c_raw in cols_for_claims:
+                        c_int = int(c_raw)
+                        sl = csr_indices[int(csr_offsets[c_int]) : int(csr_offsets[c_int + 1])]
+                        if sl.size:
+                            cut_stamp[sl] = stamp
+                    for fid in excl_taxed:
+                        rids_f = base_rids_by_fid[fid]
+                        if rids_f.size:
+                            hits = rids_f[cut_stamp[rids_f] == stamp]
+                            if hits.size:
+                                contested_rids_by_fid[fid].update(hits.tolist())
+
+                # Source B: rows on r_hat_f contested by active rival columns (v_tilde > 1e-7).
+                row_flights = base_tracker._row_flights
+                row_all_holders: dict[int, set[int]] = {
+                    rid: row_flights[csr_row_keys[rid]]
+                    for rid in row_taxed_holders
+                }
+                u_vec = np.asarray(
+                    [u_by_fid.get(int(fid), 0.0) for fid in rmp.flight_ids],
+                    dtype=np.float64,
+                )
+                valid_mask = rmp.col_flight_idx >= 0
+                safe_fpos = np.maximum(rmp.col_flight_idx, 0)
+                v_tilde = np.where(valid_mask, rmp.objectives - u_vec[safe_fpos], -1.0)
+                active_rivals = np.flatnonzero(v_tilde > 1e-7)
+                for c_int in active_rivals.tolist():
+                    rival_fid = int(rmp.flight_ids[int(rmp.col_flight_idx[c_int])])
+                    sl = csr_indices[int(csr_offsets[c_int]) : int(csr_offsets[c_int + 1])]
+                    if not sl.size:
+                        continue
+                    hits = sl[taxed_rows_mask[sl]]
+                    if not hits.size:
+                        continue
+                    for rid in hits.tolist():
+                        holders = row_all_holders[rid]
+                        if rival_fid in holders:
+                            continue
+                        for fid in row_taxed_holders[rid]:
+                            contested_rids_by_fid[fid].add(rid)
+
+                for fid, rids in contested_rids_by_fid.items():
+                    contested_rows_by_fid[fid].update(csr_row_keys[rid] for rid in rids)
+        else:
+            # Source A: rows claimed by Day-Raghavan blocking coalitions excluding taxed flight f.
+            for cut in dr_result.cuts:
+                if cut.rhs <= 1e-7 or not cut.coalition_col_indices:
+                    continue
+                excl_taxed = [fid for fid in cut.excluded_served_flight_ids if fid in taxed_fids]
+                if not excl_taxed:
+                    continue
+                cut_claims: set[RowKey] = set()
+                cols_for_claims = cut.mover_col_indices or cut.coalition_col_indices
+                for c_idx in cols_for_claims:
+                    cut_claims.update(master._columns[int(c_idx)].claims)
+                if not cut_claims:
+                    continue
+                for fid in excl_taxed:
+                    contested_rows_by_fid[fid].update(base_cols[fid].claims & cut_claims)
+
+            # Source B: rows on r_hat_f contested by active rival columns (v_tilde > 1e-7).
+            row_flights = base_tracker._row_flights
+            for c_idx in range(n_cols):
+                f_pos = int(rmp.col_flight_idx[c_idx])
+                if f_pos < 0:
+                    continue
+                rival_fid = int(rmp.flight_ids[f_pos])
+                v_tilde = float(rmp.objectives[c_idx]) - u_by_fid.get(rival_fid, 0.0)
+                if v_tilde <= 1e-7:
+                    continue
+                for row in master._columns[c_idx].claims:
+                    holders = row_flights.get(row)
+                    if not holders or rival_fid in holders:
+                        continue
+                    for fid in holders:
+                        if fid in taxed_fids:
+                            contested_rows_by_fid[fid].add(row)
 
     specs: dict[int, tuple[ObstacleView, ...]] = {}
     n_satisfied = 0

@@ -870,6 +870,7 @@ class _FlightSearchCache:
         "dag_budget",
         "endpoint_claims",
         "prepared",
+        "level_graphs",
         "cpu_completion",
         "gpu_geometry",
         "gpu_packing",
@@ -890,15 +891,14 @@ class _FlightSearchCache:
         # Weak identity proofs are removed when their columns die; this registry owns no routes.
         self.certified_columns: dict[int, tuple[Any, Any, float]] = {}
         self.pricing_context = None
-        # `(PreparedTopology, PreparedRows)` for the compiled pricing path, built on first
-        # use.  Both are pure functions of the graph and its `SimConfig`, so this is a
-        # memo rather than state -- but it is not an optional one: the same flight is
-        # priced on EVERY colgen iteration, and rebuilding was measured at up to 80% of the
-        # compiled search's own time on a cheap density flight.  See `dp_prepare.prepared_for`.
-        self.prepared: Any | None = None
-        # `dp_prepare._FixedCompletion`: price-independent completion-bound geometry and
-        # unweighted air seconds, rebuilt whenever the config or objective differs.
-        self.cpu_completion: Any | None = None
+        # `{level: (PreparedTopology, PreparedRows)}` for the compiled pricing path, built
+        # on first use.  Both are pure functions of the graph, its `SimConfig`, and the cruise
+        # level, so this is a memo rather than state -- see `dp_prepare.prepared_for`.
+        self.prepared: dict[int, Any] = {}
+        self.level_graphs: dict[int, Any] = {}
+        # `{(level, cfg, model): dp_prepare._FixedCompletion}`: price-independent
+        # completion-bound geometry and unweighted air seconds.
+        self.cpu_completion: dict[tuple[Any, ...], Any] = {}
         # One topology/config/objective-keyed geometry bound; prices and root subsets
         # remain call-local. See `gpu_bounds.CompletionBounds._prepare_geometry`.
         self.gpu_geometry: Any | None = None
@@ -1049,7 +1049,7 @@ class FlightGraph:
         )
 
     def outbound_arrival_step(
-        self, departure_step: int, origin_lane_idx: int | None, hops: int
+        self, departure_step: int, origin_lane_idx: int | None, hops: int, level: int = 0
     ) -> int:
         """Return the outbound destination arrival clock step.
 
@@ -1058,13 +1058,71 @@ class FlightGraph:
         - departure_step (int): outbound takeoff clock step.
         - origin_lane_idx (int | None): outbound origin terminal lane index, or ``None``.
         - hops (int): outbound cruise hop count.
+        - level (int): cruise flight-level index.
 
         Return
         --------
         - output (int): arrival clock step at the outbound destination cell.
         """
         lane_steps = 0 if origin_lane_idx is None else self.origin_lanes[origin_lane_idx].steps
-        return departure_step + self.takeoff_steps[0] + lane_steps + hops
+        return departure_step + self.takeoff_steps[level] + lane_steps + hops
+
+    def for_level(self, level: int) -> FlightGraph:
+        """Return a graph view whose static-wall hop checks target flight ``level``.
+
+        Parameters
+        ------------
+        - level (int): flight-level index in ``[0, len(self.levels))``.
+
+        Return
+        --------
+        - output (FlightGraph): ``self`` when there are no static walls or ``forbidden_hops``
+          already targets ``level``, else a cached shallow view with level-specific wall checks.
+        """
+        if not 0 <= level < len(self.levels):
+            raise ValueError(f"level {level} is outside [0, {len(self.levels)})")
+        if not self.static_walls:
+            return self
+        lazy = self.forbidden_hops
+        if isinstance(lazy, _LazyForbiddenHops) and lazy._level == level:
+            return self
+        if level == 0 and not isinstance(lazy, _LazyForbiddenHops):
+            return self
+        cache = self._search_cache
+        with cache.lock:
+            hit = cache.level_graphs.get(level)
+            if hit is not None:
+                return hit
+            if isinstance(lazy, _LazyForbiddenHops):
+                level_hops: frozenset[tuple[Cell, Cell]] | _LazyForbiddenHops = _LazyForbiddenHops(
+                    lazy._corridor,
+                    lazy._walls,
+                    lazy._request,
+                    lazy._origin_terminal,
+                    lazy._dest_terminal,
+                    lazy._origin_lanes,
+                    lazy._dest_lanes,
+                    lazy._cfg,
+                    lazy._wall_index,
+                    level=level,
+                )
+            else:
+                level_hops = _forbidden_static_hops(
+                    frozenset(self.corridor_cells),
+                    self.static_walls,
+                    self.request,
+                    self.origin_terminal,
+                    self.dest_terminal,
+                    self.origin_lanes,
+                    self.dest_lanes,
+                    self._cfg,
+                    level=level,
+                )
+            ret = None if self.return_graph is None else self.return_graph.for_level(level)
+            view = replace(self, forbidden_hops=level_hops, return_graph=ret)
+            view._search_cache.pricing_context = cache.pricing_context
+            cache.level_graphs[level] = view
+            return view
 
     def outbound_release_s(self, arrival_step: int, level: int = 0) -> float:
         """Return the wall-clock release time in seconds when outbound landing clears the pad.
@@ -1351,6 +1409,8 @@ def _forbidden_static_hops(
     origin_lanes: tuple[hg.Lane, ...],
     dest_lanes: tuple[hg.Lane, ...],
     cfg: SimConfig,
+    *,
+    level: int = 0,
 ) -> frozenset[tuple[Cell, Cell]]:
     """Find directed centre-to-centre lattice hops rejected by permanent walls.
 
@@ -1381,7 +1441,7 @@ def _forbidden_static_hops(
         return frozenset()
 
     radius = hg.circumradius(cfg)
-    z = cfg.flight_levels_m[0]
+    z = cfg.flight_levels_m[level]
     segment_len = cfg.corridor_segment_len_m
     origin_lane_cells = {lane.cell for lane in origin_lanes}
     dest_lane_cells = {lane.cell for lane in dest_lanes}
@@ -1486,6 +1546,8 @@ def _static_hop_allowed_roles(
     origin_lane_cells: frozenset[Cell],
     dest_lane_cells: frozenset[Cell],
     cfg: SimConfig,
+    *,
+    level: int = 0,
 ) -> int:
     """Return a bit mask of wall-safe internal/endpoint roles for one hop.
 
@@ -1515,7 +1577,7 @@ def _static_hop_allowed_roles(
     if not all_wall_bounds:
         return _ALL_ARC_ROLES
     radius = hg.circumradius(cfg)
-    z = cfg.flight_levels_m[0]
+    z = cfg.flight_levels_m[level]
     source_xy = hg.hex_center(*source, radius)
     target_xy = hg.hex_center(*target, radius)
     p0 = (float(source_xy[0]), float(source_xy[1]), float(z))
@@ -1632,6 +1694,7 @@ class _LazyForbiddenHops(AbstractSet[tuple[Cell, Cell]]):
         "_dest_lane_cells",
         "_dest_lanes",
         "_dest_terminal",
+        "_level",
         "_lock",
         "_origin_lane_cells",
         "_origin_lanes",
@@ -1653,6 +1716,8 @@ class _LazyForbiddenHops(AbstractSet[tuple[Cell, Cell]]):
         dest_lanes: tuple[hg.Lane, ...],
         cfg: SimConfig,
         wall_index: _WallSpatialIndex | None = None,
+        *,
+        level: int = 0,
     ) -> None:
         """Store the corridor, walls, and endpoint geometry; arc verdicts stay lazy per source."""
         self._corridor = corridor
@@ -1670,6 +1735,7 @@ class _LazyForbiddenHops(AbstractSet[tuple[Cell, Cell]]):
         self._origin_lane_cells = frozenset(lane.cell for lane in origin_lanes)
         self._dest_lane_cells = frozenset(lane.cell for lane in dest_lanes)
         self._cfg = cfg
+        self._level = int(level)
         self._allowed: dict[Cell, tuple[Cell, ...]] = {}
         self._blocked: set[tuple[Cell, Cell]] = set()
         self._roles: dict[tuple[Cell, Cell], int] = {}
@@ -1713,6 +1779,7 @@ class _LazyForbiddenHops(AbstractSet[tuple[Cell, Cell]]):
                     self._origin_lane_cells,
                     self._dest_lane_cells,
                     self._cfg,
+                    level=self._level,
                 )
                 self._roles[(source, target)] = roles
                 if not roles:
@@ -1735,7 +1802,7 @@ class _LazyForbiddenHops(AbstractSet[tuple[Cell, Cell]]):
         self.outgoing(source)
         return self._roles.get((source, target), 0)
 
-    def describes(self, fg: "FlightGraph") -> bool:
+    def describes(self, fg: "FlightGraph", level: int | None = None) -> bool:
         """Whether these verdicts were built for ``fg``'s own corridor, walls, endpoints and config.
 
         ``dataclasses.replace`` can pair a graph with another graph's oracle.  A caller that
@@ -1744,6 +1811,7 @@ class _LazyForbiddenHops(AbstractSet[tuple[Cell, Cell]]):
         Parameters
         ------------
         - fg (FlightGraph): the graph the caller is certifying routes on.
+        - level (int | None): flight-level index expected; ``None`` preserves ``self._level``.
 
         Return
         --------
@@ -1760,6 +1828,7 @@ class _LazyForbiddenHops(AbstractSet[tuple[Cell, Cell]]):
             and self._origin_lanes == fg.origin_lanes
             and self._dest_lanes == fg.dest_lanes
             and self._cfg == fg._cfg
+            and (level is None or self._level == int(level))
         )
 
     def allows(
@@ -1850,6 +1919,7 @@ class _LazyForbiddenHops(AbstractSet[tuple[Cell, Cell]]):
                 and self._origin_lanes == other._origin_lanes
                 and self._dest_lanes == other._dest_lanes
                 and self._cfg == other._cfg
+                and self._level == other._level
                 and self._request.flight_id == other._request.flight_id
                 and np.array_equal(self._request.origin, other._request.origin)
                 and np.array_equal(self._request.dest, other._request.dest)
@@ -1864,8 +1934,23 @@ class _LazyForbiddenHops(AbstractSet[tuple[Cell, Cell]]):
     def __reduce__(self):
         # Geometry caches are deterministic, so a transported copy rebuilds them cold
         # rather than shipping them.
+        if self._level == 0:
+            return (
+                type(self),
+                (
+                    self._corridor,
+                    self._walls,
+                    self._request,
+                    self._origin_terminal,
+                    self._dest_terminal,
+                    self._origin_lanes,
+                    self._dest_lanes,
+                    self._cfg,
+                    self._wall_index,
+                ),
+            )
         return (
-            type(self),
+            _rebuild_lazy_forbidden_hops,
             (
                 self._corridor,
                 self._walls,
@@ -1876,8 +1961,36 @@ class _LazyForbiddenHops(AbstractSet[tuple[Cell, Cell]]):
                 self._dest_lanes,
                 self._cfg,
                 self._wall_index,
+                self._level,
             ),
         )
+
+
+def _rebuild_lazy_forbidden_hops(
+    corridor,
+    walls,
+    request,
+    origin_terminal,
+    dest_terminal,
+    origin_lanes,
+    dest_lanes,
+    cfg,
+    wall_index,
+    level: int,
+) -> _LazyForbiddenHops:
+    """Restore a level-specific ``_LazyForbiddenHops`` oracle from pickle state."""
+    return _LazyForbiddenHops(
+        corridor,
+        walls,
+        request,
+        origin_terminal,
+        dest_terminal,
+        origin_lanes,
+        dest_lanes,
+        cfg,
+        wall_index,
+        level=level,
+    )
 
 
 class FlightGraphInfeasible(ValueError):
@@ -1915,10 +2028,6 @@ def build_flight_graph(
     - output (FlightGraph): the frozen flight domain (corridor cells, lanes, timing bounds, and
       lazy answer-neutral caches); raises on a degenerate/excluded endpoint or a config mismatch.
     """
-    if cfg.n_levels != 1:
-        raise NotImplementedError(
-            "colgen v1 supports a single flight level; multi-level level choice is a planned extension"
-        )
     validate_edge_locality(cfg)
     # A flat hop budget over the geodesic, identical for every flight (see ColGenParams, which
     # owns the default).  Read once and threaded down: it sizes the corridor below AND caps
@@ -2108,15 +2217,16 @@ def build_flight_graph(
             for d_cell in dest_ends
         )
         min_arr_1 = base_step + takeoff_steps[0] + min_transit_steps
-        dest_dwell_s = column_dwell_s(req.dest, dest_terminal, cfg, levels[0])
+        dest_dwell_min_s = column_dwell_s(req.dest, dest_terminal, cfg, levels[0])
+        dest_dwell_max_s = column_dwell_s(req.dest, dest_terminal, cfg, levels[-1])
         turnaround = cfg.turnaround_s if req.turnaround_s is None else req.turnaround_s
         out_release_min = max(
-            min_arr_1 * dt + cfg.hover_time_s + dest_dwell_s,
+            min_arr_1 * dt + cfg.hover_time_s + dest_dwell_min_s,
             min_arr_1 * dt + cfg.time_buffer_s,
         )
         ret_base_step = int(math.ceil((out_release_min + turnaround) / dt))
         out_release_max = max(
-            max_step * dt + cfg.hover_time_s + dest_dwell_s,
+            max_step * dt + cfg.hover_time_s + dest_dwell_max_s,
             max_step * dt + cfg.time_buffer_s,
         )
         ret_latest_step = int(math.ceil((out_release_max + turnaround) / dt)) + max_ground_steps

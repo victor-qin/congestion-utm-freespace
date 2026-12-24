@@ -19,7 +19,7 @@ from typing import AbstractSet
 
 from ...config import SimConfig
 from ...conflict import volumes_conflict
-from ...geometry import BoxSpec
+from ...geometry import BoxSpec, CylinderSpec
 from ...types import OperationalIntent
 from ...volumes import (
     Volume4D, column_dwell_s, corridor_segment_volume, enroute_reference_m,
@@ -28,7 +28,7 @@ from ...volumes import (
 from .. import hexgrid as hg
 from ..reservation_windows import terminal_claim_steps
 from ..route_domain import FlightGraph, RowIndex, RowKey
-from ..route_cost import CostModel
+from ..route_cost import CostModel, level_altitude_s
 from .model import SearchSettings
 from ..route_geometry import _fold_leg_s, _terminal_fold_leg_s
 from .model import Route
@@ -355,6 +355,7 @@ class _Label:
     retired_charge: int = 0
     history_id: int = -1
     priced_floor: float = -math.inf
+    level: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +381,7 @@ class ZetaGraph:
         self, fg: FlightGraph, cfg: SimConfig, row_index: RowIndex,
         options: ZetaOptions = ZetaOptions(),
         *, endpoint_validator: Callable[[OperationalIntent], bool] | None = None,
+        active_levels: tuple[int, ...] | None = None,
     ) -> None:
         """Freeze the declared route universe and validate terminal protection.
 
@@ -392,13 +394,22 @@ class ZetaGraph:
         - endpoint_validator (Callable | None): frozen endpoint feasibility check. It must
           depend only on departure/context and final arrival, or reject routes already
           ruled out by reservation rows; arbitrary path predicates invalidate dominance.
+        - active_levels (tuple[int, ...] | None): cruise level indices searched by this graph;
+          defaults to all configured levels ``range(len(fg.levels))``.
 
         Return
         --------
         - output (None): initializes lazy static geometry and seed caches.
         """
-        if cfg != fg._cfg or len(fg.levels) != 1:
-            raise ValueError("prototype requires the graph's one-level configuration")
+        if cfg != fg._cfg:
+            raise ValueError("graph configuration mismatch")
+        if active_levels is None:
+            resolved_levels = tuple(range(len(fg.levels)))
+        else:
+            resolved_levels = tuple(int(lv) for lv in active_levels)
+            if not resolved_levels or any(lv < 0 or lv >= len(fg.levels) for lv in resolved_levels):
+                raise ValueError(f"active_levels {active_levels!r} out of range for {len(fg.levels)} levels")
+        self.active_levels: tuple[int, ...] = resolved_levels
         self.fg, self.cfg, self.row_index, self.options = fg, cfg, row_index, options
         self.endpoint_validator = endpoint_validator
         self.pitch = cfg.nominal_speed_mps * cfg.dt_s
@@ -424,12 +435,14 @@ class ZetaGraph:
         self.reference = enroute_reference_m(fg.request.origin, fg.request.dest,
                                             fg.origin_terminal, fg.dest_terminal, cfg)
         self._points: dict[Cell, Point] = {}
+        self._points_by_level: dict[tuple[Cell, int], Point] = {}
         self._goal_distances: dict[tuple[Cell, Cell], float] = {}
-        self._edges: dict[tuple[Cell, Cell, bool, bool], tuple[_Part, ...] | None] = {}
-        self._edge_lengths: dict[tuple[Cell, Cell, bool, bool], float] = {}
+        self._edges: dict[tuple, tuple[_Part, ...] | None] = {}
+        self._edge_lengths: dict[tuple, float] = {}
         self._neighbors: dict[Cell, tuple[Cell, ...]] = {}
         self._hub_distance_tables: dict[Cell, dict[Cell, int]] = {}
         self._seeds: tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...] | None = None
+        self._seeds_by_level: dict[int, tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...]] = {}
         self._canonical: dict[tuple[object, ...], Route | None] = {}
         self._endpoint_dp_static: object | None = None
         from .route_cache import RouteCoverageCache
@@ -472,12 +485,33 @@ class ZetaGraph:
 
         return prepare_dijkstra(self, deadline)
 
-    def point(self, cell: Cell) -> Point:
+    def _level_seeds(self, level: int = 0) -> tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...] | None:
+        """Return cached static seed paths for ``level`` (level 0 stays in ``_seeds``)."""
+        return self._seeds if level == 0 else self._seeds_by_level.get(level)
+
+    def _set_level_seeds(
+        self, level: int, seeds: tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...],
+    ) -> None:
+        """Store cached static seed paths for ``level`` (level 0 stays in ``_seeds``)."""
+        if level == 0:
+            self._seeds = seeds
+        else:
+            self._seeds_by_level[level] = seeds
+
+    def point(self, cell: Cell, level: int = 0) -> Point:
         """Return one stable physical waypoint without allocating NumPy arrays."""
-        if cell not in self._points:
+        if level == 0:
+            if cell not in self._points:
+                x, y = hg.hex_center(*cell, hg.circumradius(self.cfg))
+                self._points[cell] = (float(x), float(y), self.fg.levels[0])
+            return self._points[cell]
+        key = (cell, level)
+        pt = self._points_by_level.get(key)
+        if pt is None:
             x, y = hg.hex_center(*cell, hg.circumradius(self.cfg))
-            self._points[cell] = (float(x), float(y), self.fg.levels[0])
-        return self._points[cell]
+            pt = (float(x), float(y), self.fg.levels[level])
+            self._points_by_level[key] = pt
+        return pt
 
     def goal_distance(self, cell: Cell, goal: Cell) -> float:
         """Return the direct physical distance to this departure context's destination cell."""
@@ -558,7 +592,9 @@ class ZetaGraph:
                 return True
         return False
 
-    def parts(self, source: Cell, target: Cell, first: bool, last: bool) -> tuple[_Part, ...] | None:
+    def parts(
+        self, source: Cell, target: Cell, first: bool, last: bool, level: int = 0,
+    ) -> tuple[_Part, ...] | None:
         """Cache exact sub-box geometry, duration increments and static feasibility.
 
         Parameters
@@ -567,12 +603,14 @@ class ZetaGraph:
         - target (Cell): segment destination waypoint.
         - first (bool): whether this is the route's first segment.
         - last (bool): whether this is the route's final segment.
+        - level (int): fixed cruise level index.
 
         Return
         --------
         - output (tuple[_Part, ...] | None): builder-equivalent subsegments, or forbidden edge.
         """
-        key = source, target, first, last
+        # Keep 4-tuple cache keys at level 0 for existing callers and tests.
+        key = (source, target, first, last) if level == 0 else (source, target, first, last, level)
         if key in self._edges:
             return self._edges[key]
         corridor = self.fg.corridor_cells if self._cells is None else self._cells
@@ -582,7 +620,7 @@ class ZetaGraph:
             or (target[0] - source[0], target[1] - source[1]) not in self._offset_set
         ):
             return None
-        a, b = self.point(source), self.point(target)
+        a, b = self.point(source, level), self.point(target, level)
         if self._cuts_own_disk(a, b):
             self._edges[key] = None
             return None
@@ -642,13 +680,13 @@ class ZetaGraph:
         self._edge_lengths[key] = sum(p.length for p in result_parts)
         return result_parts
 
-    def endpoint(self, origin: bool, stamp: float) -> Volume4D:
+    def endpoint(self, origin: bool, stamp: float, level: int = 0) -> Volume4D:
         """Build the unchanged customer or terminal hover reservation at its true stamp."""
         fg, cfg = self.fg, self.cfg
         point, term = (fg.request.origin, fg.origin_terminal) if origin else (fg.request.dest, fg.dest_terminal)
         return hover_reservation(point, stamp, cfg, terminal_id=term.id if term else None,
                                  radius=terminal_radius(term, cfg) if term else None,
-                                 climb_time_s=column_dwell_s(point, term, cfg, fg.levels[0]))
+                                 climb_time_s=column_dwell_s(point, term, cfg, fg.levels[level]))
 
     def rows(self, volume: Volume4D) -> frozenset[RowKey]:
         """Use the same full-volume claim conversion as canonical returned columns."""
@@ -679,6 +717,8 @@ class ZetaGraph:
         --------
         - output (Route | None): complete physical column, or an infeasible route.
         """
+        if column.level not in self.active_levels:
+            return None
         key = (column.flight_id, column.departure_step, column.level,
                column.origin_lane_idx, column.dest_lane_idx, column.cell_path, model)
         if key in self._canonical:
@@ -690,7 +730,11 @@ class ZetaGraph:
             return None
         length = 0.0
         for i, (a, b) in enumerate(zip(path, path[1:])):
-            parts = self.parts(a, b, i == 0, i + 2 == len(path))
+            parts = (
+                self.parts(a, b, i == 0, i + 2 == len(path))
+                if column.level == 0
+                else self.parts(a, b, i == 0, i + 2 == len(path), column.level)
+            )
             if parts is None:
                 self._canonical[key] = None
                 return None
@@ -721,6 +765,7 @@ class ZetaGraph:
         deadline: float | None,
         *,
         distance_bound: object | None = None,
+        level: int = 0,
     ) -> tuple[Cell, ...] | None:
         """
         Find a static shortest seed; failure never certifies dynamic infeasibility.
@@ -736,12 +781,15 @@ class ZetaGraph:
         - goal (Cell): destination waypoint for this seed pair.
         - deadline (float | None): monotonic cutoff for seed construction.
         - distance_bound (object | None): optional remaining-distance heuristic.
+        - level (int): fixed cruise level index.
 
         Return
         --------
         - path (tuple[Cell, ...] | None): feasible static shortest cell sequence, if found.
         """
         extra = {} if distance_bound is None else {"distance_bound": distance_bound}
+        if level != 0:
+            extra["level"] = level
         path = self._static_shortest(start, goal, deadline, headings=False, **extra)
         if self.turns is None or path is None or path_turns_valid(path):
             return path
@@ -755,6 +803,7 @@ class ZetaGraph:
         *,
         headings: bool,
         distance_bound: object | None = None,
+        level: int = 0,
     ) -> tuple[Cell, ...] | None:
         """
         Run the static A* over waypoints, or over waypoint/heading states when requested.
@@ -766,6 +815,7 @@ class ZetaGraph:
         - deadline (float | None): monotonic cutoff for seed construction.
         - headings (bool): whether states track incoming heading classes for the turn rule.
         - distance_bound (object | None): optional remaining-distance heuristic.
+        - level (int): fixed cruise level index.
 
         Return
         --------
@@ -809,11 +859,11 @@ class ZetaGraph:
                 rev.reverse()
                 return tuple(rev)
             is_first = depth == 0
-            pt_node = self.point(node)
+            pt_node = self.point(node, level)
             for target in (self.turn_neighbors(node, heading) if use_headings else self.neighbors(node)):
                 if table is not None and target not in table:
                     continue
-                lower = length + math.dist(pt_node, self.point(target))
+                lower = length + math.dist(pt_node, self.point(target, level))
                 remaining = (
                     self.goal_distance(target, goal)
                     if distance_bound is None
@@ -828,10 +878,19 @@ class ZetaGraph:
                 if lower + remaining > self.max_length + 1e-7 or lower >= best.get(state, math.inf) - 1e-8:
                     continue
                 is_goal = target == goal
-                parts = self.parts(node, target, is_first, is_goal)
+                parts = (
+                    self.parts(node, target, is_first, is_goal)
+                    if level == 0
+                    else self.parts(node, target, is_first, is_goal, level)
+                )
                 if parts is None:
                     continue
-                edge_len = self._edge_lengths[(node, target, is_first, is_goal)]
+                edge_key = (
+                    (node, target, is_first, is_goal)
+                    if level == 0
+                    else (node, target, is_first, is_goal, level)
+                )
+                edge_len = self._edge_lengths[edge_key]
                 new_length = length + edge_len
                 best[state] = new_length
                 heapq.heappush(
@@ -839,6 +898,20 @@ class ZetaGraph:
                     (new_length + remaining, next(serial), new_length, target, depth + 1, (target, chain)),
                 )
         return None
+
+    def _walls_span_active_levels(self) -> bool:
+        """Return True when every static wall is a cylinder spanning all active cruise bands."""
+        if "_static_shortest" in self.__dict__ or "parts" in self.__dict__:
+            return False
+        half_h = 0.5 * float(self.cfg.corridor_height_m)
+        min_z = min(float(self.fg.levels[lv]) for lv in self.active_levels) - half_h
+        max_z = max(float(self.fg.levels[lv]) for lv in self.active_levels) + half_h
+        return all(
+            isinstance(w.shape, CylinderSpec)
+            and float(w.shape.z_lo) <= min_z
+            and float(w.shape.z_hi) >= max_z
+            for w in self.fg.static_walls
+        )
 
     def seed_routes(
         self,
@@ -858,53 +931,71 @@ class ZetaGraph:
         --------
         - output (tuple[Route, ...]): valid seeds sorted by cost and cell path.
         """
-        if self._seeds is None:
-            distance_bound = None
-            if self.options.hub_distance:
-                from .lattice_bound import LatticeDistanceBound
-
-                self.prepare(deadline)
-                distance_bound = LatticeDistanceBound.build(self, model, {}, deadline=deadline)
-            paths = []
-            complete = True
-            for oi, start, _steps in self.origins:
-                for di, goal in self.destinations:
-                    path = self._shortest_path(
-                        start, goal, deadline, distance_bound=distance_bound
-                    )
-                    if path is not None:
-                        paths.append((oi, di, path))
-                    if deadline is not None and time.perf_counter() >= deadline:
-                        complete = False
-                        break
-                if not complete:
+        distance_bound = None
+        level_entries: list[tuple[int, int | None, int | None, tuple[Cell, ...]]] = []
+        share_uniform = len(self.active_levels) > 1 and self._walls_span_active_levels()
+        shared_uniform_paths: tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...] | None = None
+        if share_uniform:
+            for lv_cached in self.active_levels:
+                hit = self._level_seeds(lv_cached)
+                if hit is not None:
+                    shared_uniform_paths = hit
                     break
-            if complete:
-                self._seeds = tuple(paths)
-        else:
-            paths = self._seeds
+        for lv in self.active_levels:
+            cached_paths = self._level_seeds(lv)
+            if cached_paths is None:
+                if share_uniform and shared_uniform_paths is not None:
+                    self._set_level_seeds(lv, shared_uniform_paths)
+                    cached_paths = shared_uniform_paths
+                else:
+                    if distance_bound is None and self.options.hub_distance:
+                        from .lattice_bound import LatticeDistanceBound
+
+                        self.prepare(deadline)
+                        distance_bound = LatticeDistanceBound.build(self, model, {}, deadline=deadline)
+                    lv_paths: list[tuple[int | None, int | None, tuple[Cell, ...]]] = []
+                    complete = True
+                    for oi, start, _steps in self.origins:
+                        for di, goal in self.destinations:
+                            path = self._shortest_path(
+                                start, goal, deadline, distance_bound=distance_bound, level=lv,
+                            )
+                            if path is not None:
+                                lv_paths.append((oi, di, path))
+                            if deadline is not None and time.perf_counter() >= deadline:
+                                complete = False
+                                break
+                        if not complete:
+                            break
+                    cached_paths = tuple(lv_paths)
+                    if complete:
+                        self._set_level_seeds(lv, cached_paths)
+                        if share_uniform:
+                            shared_uniform_paths = cached_paths
+            for oi, di, path in cached_paths:
+                level_entries.append((lv, oi, di, path))
         fid = self.fg.request.flight_id
         base_step = self.fg.base_step
         result: list[Route] = []
         candidates: list[
-            tuple[float, int | None, int | None, tuple[Cell, ...], Route | None, OperationalIntent | None]
+            tuple[float, int, int | None, int | None, tuple[Cell, ...], Route | None, OperationalIntent | None]
         ] = []
         all_base_valid = True
-        for oi, di, path in paths:
+        for lv, oi, di, path in level_entries:
             if deadline is not None and time.perf_counter() >= deadline:
                 all_base_valid = False
                 break
-            base_route = Route(fid, base_step, 0, oi, di, path, 0.0)
+            base_route = Route(fid, base_step, lv, oi, di, path, 0.0)
             col = self.canonical_route(base_route, model)
             if col is not None:
                 result.append(col)
-                candidates.append((col.physical_cost, oi, di, path, col, None))
+                candidates.append((col.physical_cost, lv, oi, di, path, col, None))
             else:
                 all_base_valid = False
                 if self.endpoint_validator is not None:
                     intent = self.intent(base_route)
                     if intent.accepted and not any(self._hits_static_wall(v) for v in intent.volumes):
-                        candidates.append((model.intent_cost(intent, self.cfg), oi, di, path, None, intent))
+                        candidates.append((model.intent_cost(intent, self.cfg), lv, oi, di, path, None, intent))
         ladder_limit = min(
             self.options.seed_ladder_steps,
             max(0, self.fg.latest_departure_step - base_step),
@@ -915,7 +1006,7 @@ class ZetaGraph:
                 default=math.inf,
             )
             if not (all_base_valid and best_feasible <= min(c[0] for c in candidates)):
-                ranked = sorted(candidates, key=lambda item: (item[0], item[3]))
+                ranked = sorted(candidates, key=lambda item: (item[0], item[1], item[4]))
                 dt_s = self.cfg.dt_s
                 g_weight = max(0.0, float(model.ground_weight))
                 forb_by_key: dict[tuple[object, ...], set[int]] = defaultdict(set)
@@ -938,12 +1029,12 @@ class ZetaGraph:
                     cached = core_cache[c_idx]
                     if cached is not None:
                         return cached
-                    _base_c, oi, di, path, base_col, base_intent = ranked[c_idx]
+                    _base_c, lv, oi, di, path, base_col, base_intent = ranked[c_idx]
                     if base_col is not None and not any(r[:-1] in forb_by_key for r in base_col.claims):
                         core_cache[c_idx] = ()
                         return ()
                     if base_intent is None:
-                        base_intent = self.intent(Route(fid, base_step, 0, oi, di, path, 0.0))
+                        base_intent = self.intent(Route(fid, base_step, lv, oi, di, path, 0.0))
                     max_t = max((float(v.t_end) for v in base_intent.volumes), default=0.0)
                     shift_all = pow2_dt and abs(max_t) + ladder_limit * dt_s < 2**48
                     if shift_all and snap != 0.0:
@@ -952,7 +1043,11 @@ class ZetaGraph:
                         else:
                             n_edges = len(path) - 1
                             for e_idx in range(n_edges):
-                                parts = self.parts(path[e_idx], path[e_idx + 1], e_idx == 0, e_idx + 1 == n_edges)
+                                parts = (
+                                    self.parts(path[e_idx], path[e_idx + 1], e_idx == 0, e_idx + 1 == n_edges)
+                                    if lv == 0
+                                    else self.parts(path[e_idx], path[e_idx + 1], e_idx == 0, e_idx + 1 == n_edges, lv)
+                                )
                                 if parts is None:
                                     shift_all = False
                                     break
@@ -1001,7 +1096,7 @@ class ZetaGraph:
                     if ranked[0][0] + g_inc >= best_feasible:
                         break
                     dep = base_step + shift
-                    for c_idx, (base_c, oi, di, path, _bcol, _bint) in enumerate(ranked):
+                    for c_idx, (base_c, lv, oi, di, path, _bcol, _bint) in enumerate(ranked):
                         if deadline is not None and time.perf_counter() >= deadline:
                             break
                         if base_c + g_inc >= best_feasible:
@@ -1010,12 +1105,12 @@ class ZetaGraph:
                             checks = _core_checks_for(c_idx)
                             if checks and any((s0 + shift) in f_set for f_set, s0 in checks):
                                 continue
-                        col = self.canonical_route(Route(fid, dep, 0, oi, di, path, 0.0), model)
+                        col = self.canonical_route(Route(fid, dep, lv, oi, di, path, 0.0), model)
                         if col is not None and col.claims.isdisjoint(forbidden_rows):
                             result.append(col)
                             if col.physical_cost < best_feasible:
                                 best_feasible = col.physical_cost
-        return tuple(sorted(set(result), key=lambda c: (c.physical_cost, c.cell_path)))
+        return tuple(sorted(set(result), key=lambda c: (c.physical_cost, c.level, c.cell_path)))
 
     def fold_length(self, oi: int | None, di: int | None) -> float | None:
         """Return additive endpoint length only when exact endpoint folding retains both."""
@@ -1352,7 +1447,7 @@ def _search(
             # Only labels with identical legal continuations may compare: the heading
             # class joins the waypoint, and is 0 (absent) without the turn rule.
             key = ((label.path[-1], heading) if graph.turns is not None else label.path[-1],
-                   label.departure, label.origin_lane, label.dest_lane,
+                   label.level, label.departure, label.origin_lane, label.dest_lane,
                    label.stamp, label.length, label.canonical_length, label.terminal,
                    len(label.path) == 1, label.segment_lengths)
             if graph.options.history_dominance:
@@ -1364,7 +1459,7 @@ def _search(
                 else:
                     accepted = history.accept(key, label.paid, label.retired_charge, generated,
                                               broad_key=key[:-1], margin=margin,
-                                              length_key=key[:5] + key[7:9] if merge_shorter else None,
+                                              length_key=key[:6] + key[8:10] if merge_shorter else None,
                                               lengths=(label.length, label.canonical_length) if merge_shorter else None)
                 for discarded in history.recently_dead:
                     queue.discard(discarded)
@@ -1396,7 +1491,11 @@ def _search(
             return
         for terminal in ((True, False) if target == label.goal else (False,)):
             edge_evaluations += 1
-            parts = graph.parts(node, target, len(label.path) == 1, terminal)
+            parts = (
+                graph.parts(node, target, len(label.path) == 1, terminal)
+                if label.level == 0
+                else graph.parts(node, target, len(label.path) == 1, terminal, label.level)
+            )
             if parts is None:
                 continue
             stamp, length = label.stamp, label.length
@@ -1451,32 +1550,38 @@ def _search(
     for dep in range(fg.base_step, fg.latest_departure_step + 1):
         if deadline is not None and time.perf_counter() >= deadline:
             return finish(False, "deadline", global_floor)
-        ground = model.ground_weight * ((dep - fg.base_step) * cfg.dt_s)
+        ground_s = (dep - fg.base_step) * cfg.dt_s
+        ground_only = model.evaluate(ground_s=ground_s)
         # Even granting every negative row price cannot rescue this or a later departure.
-        if price_floor(ground, 0.0, negative, price_error, tol) >= limit:
+        if price_floor(ground_only, 0.0, negative, price_error, tol) >= limit:
             break
-        endpoint = graph.endpoint(True, dep * cfg.dt_s)
-        origin_rows = graph.rows(endpoint)
-        if not origin_rows.isdisjoint(forbidden_rows):
-            continue
-        paid = frozenset(r for r in origin_rows if r in prices)
-        positive = math.fsum(prices[r] for r in paid if prices[r] > 0.0)
-        for oi, start, lane_steps in graph.origins:
-            for di, goal in graph.destinations:
-                remaining = (math.dist(graph.point(start), graph.point(goal))
-                             if lattice_bound is None else lattice_bound.remaining(start, goal))
-                if remaining > graph.max_length + 1e-7:
-                    continue
-                label = _Label((start,), dep, oi, di, goal,
-                               (dep + fg.takeoff_steps[0] + lane_steps) * cfg.dt_s,
-                               0.0, paid, positive,
-                               ground,
-                               graph.fold_length(oi, di))
-                floor = bound(label)
-                if floor < limit:
-                    enqueue(label, floor)
-                    if graph.options.max_labels is not None and generated >= graph.options.max_labels:
-                        return finish(False, "search_cap", global_floor)
+        for lv in graph.active_levels:
+            base_cost = model.evaluate(ground_s=ground_s, altitude_s=level_altitude_s(cfg, lv))
+            if price_floor(base_cost, 0.0, negative, price_error, tol) >= limit:
+                continue
+            endpoint = graph.endpoint(True, dep * cfg.dt_s, lv)
+            origin_rows = graph.rows(endpoint)
+            if not origin_rows.isdisjoint(forbidden_rows):
+                continue
+            paid = frozenset(r for r in origin_rows if r in prices)
+            positive = math.fsum(prices[r] for r in paid if prices[r] > 0.0)
+            for oi, start, lane_steps in graph.origins:
+                for di, goal in graph.destinations:
+                    remaining = (math.dist(graph.point(start), graph.point(goal))
+                                 if lattice_bound is None else lattice_bound.remaining(start, goal))
+                    if remaining > graph.max_length + 1e-7:
+                        continue
+                    label = _Label((start,), dep, oi, di, goal,
+                                   (dep + fg.takeoff_steps[lv] + lane_steps) * cfg.dt_s,
+                                   0.0, paid, positive,
+                                   base_cost,
+                                   graph.fold_length(oi, di),
+                                   level=lv)
+                    floor = bound(label)
+                    if floor < limit:
+                        enqueue(label, floor)
+                        if graph.options.max_labels is not None and generated >= graph.options.max_labels:
+                            return finish(False, "search_cap", global_floor)
 
     break_floor = math.inf
     while queue:
@@ -1548,11 +1653,11 @@ def _search(
         expanded += 1
         node = label.path[-1]
         if label.terminal:
-            column = Route(fg.request.flight_id, label.departure, 0,
+            column = Route(fg.request.flight_id, label.departure, label.level,
                             label.origin_lane, label.dest_lane, label.path, 0.0)
             canonical = graph.canonical_route(column, model)
             if canonical is not None:
-                sink_rows = graph.rows(graph.endpoint(False, label.stamp))
+                sink_rows = graph.rows(graph.endpoint(False, label.stamp, label.level))
                 paid = label.paid | frozenset(r for r in sink_rows if r in prices)
                 canonical_paid = frozenset(r for r in canonical.claims if r in prices)
                 if history is None:

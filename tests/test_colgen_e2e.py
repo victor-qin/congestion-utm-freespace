@@ -2096,3 +2096,156 @@ def test_zeta_colgen_round_trip_modes_overflight_walls_and_guards():
     )
     if not pr_t0.complete and pr_t0.merge_error_bound == 0.0 and pr_t0.reason != "improving_column":
         assert pr_t0.reason != "merge_uncertainty"
+
+
+def test_multi_level_dp_and_zeta_parity_and_e2e_solves():
+    """Multi-level compiled/reference DP parity and DP/Zeta CG solves (single-leg and round-trip)."""
+    import math
+
+    pytest.importorskip("numba")
+    pytest.importorskip("Cython")
+    from freespace_sim.planner.colgen.network import RowKey, build_flight_graph
+    from freespace_sim.planner.colgen.objective import cost_model
+    from freespace_sim.planner.colgen.pricing import DualView, _best_column, _best_column_compiled, price_flight
+    from freespace_sim.planner.colgen.solver import ColGenSolver
+    from freespace_sim.planner.colgen.translate import column_to_intent
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+
+    hub_a = Terminal("ml_hub_a", capacity=2, radius=180.0)
+    hub_b = Terminal("ml_hub_b", capacity=2, radius=180.0)
+    cfg = SimConfig(
+        planner="colgen",
+        dt_s=4.0,
+        nominal_speed_mps=30.0,
+        flight_levels_m=(30.0, 70.0, 110.0),
+        airspace_ceiling_m=125.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+        turnaround_s=16.0,
+        max_ground_delay_s=32.0,
+        max_detour_factor=2.5,
+        cost_altitude_change_per_s=0.1,
+    )
+    params = ColGenParams(
+        solver="highs",
+        objective="total_cost",
+        max_air_overrun_hops=2,
+        n_pricing_workers=0,
+        max_iterations=40,
+        time_limit_s=60.0,
+    )
+    statics = [((0.0, 0.0, 0.0), hub_a), ((960.0, 0.0, 0.0), hub_b)]
+    cases = [
+        ("cust_cust", FlightRequest(1, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0), ()),
+        ("hub_cust", FlightRequest(2, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, origin_terminal=hub_a), statics[:1]),
+        ("hub_hub", FlightRequest(3, (0.0, 0.0, 0.0), (960.0, 0.0, 0.0), 0.0, origin_terminal=hub_a, dest_terminal=hub_b), statics),
+        ("round_trip", FlightRequest(4, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, origin_terminal=hub_a, return_to_origin=True), statics[:1]),
+    ]
+    for label, req, terms in cases:
+        fg = build_flight_graph(req, cfg, terms, params)
+        # Penalize level 0 heavily on early cruise steps so higher levels participate.
+        duals_map = {
+            (cell[0], cell[1], 0, step): 50.0
+            for cell in fg.corridor_cells
+            if cell not in (fg.origin_cell, fg.dest_cell)
+            for step in range(fg.base_step, fg.base_step + 12)
+        }
+        dv = DualView({RowKey.cell(q, r, lv, s): v for (q, r, lv, s), v in duals_map.items()}, cfg)
+        model = cost_model(cfg, params)
+        if label != "round_trip":
+            for lv in range(cfg.n_levels):
+                ref_rc, ref_col = _best_column(
+                    fg, dv, 0.0, cfg, params.M, frozenset(), seed=False, model=model, level=lv,
+                )
+                cmp_out = _best_column_compiled(
+                    fg, dv, 0.0, cfg, params.M, frozenset(), model=model, level=lv,
+                )
+                assert isinstance(cmp_out, tuple), (label, lv, cmp_out)
+                cmp_rc, cmp_col = cmp_out
+                assert ref_col is not None and cmp_col is not None, (label, lv)
+                assert cmp_rc == pytest.approx(ref_rc, abs=1e-7), (label, lv)
+                assert cmp_col.level == ref_col.level == lv, (label, lv)
+        full_rc, full_col = price_flight(fg, dv, 0.0, cfg, params, require_improving=False)
+        assert full_col is not None and full_col.level > 0 and math.isfinite(full_rc), label
+
+    # End-to-end single-leg DP and Zeta (including n_pricing_workers=2) + round-trip Zeta.
+    sl_reqs = [
+        FlightRequest(1, (-480.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0),
+        FlightRequest(2, (0.0, -480.0, 0.0), (0.0, 480.0, 0.0), 0.0),
+    ]
+    sl_dp = ColGenSolver().solve(sl_reqs, cfg, (), params)
+    assert len(sl_dp.columns) == 2
+    assert len({c.level for c in sl_dp.columns.values()}) == 2
+    assert verify.find_interflight_conflict(
+        [column_to_intent(sl_dp.columns[r.flight_id], r, cfg) for r in sl_reqs], cfg, (),
+    ) is None
+
+    z_opts = ZetaOptions(
+        connection_mode="hex12",
+        forward_cruise=True,
+        backend="compiled",
+        compiled_loop=True,
+        early_return=True,
+        arrival_snap_s=1.0,
+        speed_fraction=0.05,
+    )
+    sl_zeta = solve_zeta(sl_reqs, cfg, (), replace(params, n_pricing_workers=2), options=z_opts)
+    assert sl_zeta.stats["served"] == 2
+    assert len({c.level for c in sl_zeta.columns.values()}) == 2
+    assert verify.find_interflight_conflict(list(sl_zeta.intents.values()), cfg, ()) is None
+
+    rt_reqs = [
+        FlightRequest(1, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, origin_terminal=hub_a, return_to_origin=True),
+        FlightRequest(2, (480.0, -360.0, 0.0), (480.0, 360.0, 0.0), 12.0),
+    ]
+    rt_zeta = solve_zeta(rt_reqs, cfg, statics[:1], params, options=z_opts)
+    assert rt_zeta.stats["served"] == 2
+    assert verify.find_interflight_conflict(list(rt_zeta.intents.values()), cfg, statics[:1]) is None
+
+    # Audit edge cases: zero-dual level-0 certified shortcut must still suppress duplicate
+    # known_column in price_flight, and early_return multi-level round-trip Zeta* must not
+    # stop on a known improving level-0 column before checking level 1 for a new column.
+    from freespace_sim.planner.colgen.network import RowIndex
+    from freespace_sim.planner.colgen.pricing import seed_column
+    from freespace_sim.planner.colgen.zeta import ZetaGraph, price_zeta
+
+    fg_ow = build_flight_graph(cases[0][1], cfg, (), params)
+    lv0_seed = seed_column(fg_ow, cfg, model=cost_model(cfg, params))
+    dup_rc, dup_col = price_flight(
+        fg_ow, {}, 0.0, cfg, params, known_column=lv0_seed, require_improving=True,
+    )
+    assert dup_col is None and math.isfinite(dup_rc)
+
+    fg_rt = build_flight_graph(cases[3][1], cfg, statics[:1], params)
+    ri_rt = RowIndex()
+    ri_rt.register_terminal(hub_a)
+    zg_rt = ZetaGraph(fg_rt, cfg, ri_rt, z_opts)
+    lv0_rt_seed = next(c for c in zg_rt.seed_columns(params) if c.level == 0)
+    lv0_rt_duals = {
+        r: 40.0
+        for r in lv0_rt_seed.claims
+        if r.kind == "cell" and r.level == 0 and r.cell_coord not in (fg_rt.origin_cell, fg_rt.dest_cell)
+    }
+    assert lv0_rt_duals
+    # Loose pi_f keeps lv0_rt_seed improving (rc > epsilon); early_return must still return a
+    # genuinely new column, and exact pricing must pick a higher cruise level.
+    res_rt_new = price_zeta(
+        zg_rt,
+        lv0_rt_duals,
+        0.0,
+        params,
+        known_columns=(lv0_rt_seed,),
+    )
+    assert res_rt_new.column is not None
+    assert res_rt_new.column != lv0_rt_seed
+    zg_rt_exact = ZetaGraph(fg_rt, cfg, ri_rt, replace(z_opts, early_return=False))
+    all_lv0_duals = {
+        RowKey.cell(c[0], c[1], 0, s): 40.0
+        for c in fg_rt.corridor_cells
+        if c not in (fg_rt.origin_cell, fg_rt.dest_cell)
+        for s in range(fg_rt.base_step, fg_rt.max_step + 40)
+    }
+    res_rt_exact = price_zeta(zg_rt_exact, all_lv0_duals, 0.0, params, known_columns=(lv0_rt_seed,))
+    assert res_rt_exact.complete and res_rt_exact.column is not None
+    assert res_rt_exact.column.level > 0

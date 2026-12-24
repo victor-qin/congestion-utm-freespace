@@ -220,20 +220,43 @@ def test_run_batch_rejects_terminal_requests_without_permanent_walls(monkeypatch
         )
 
 
-def test_run_batch_rejects_a_multi_level_run_up_front():
-    """The shipped ladder is multi-level, so this is the first wall a new colgen run hits.
+def test_run_batch_supports_multi_level_and_guards_gpu():
+    """CPU colgen accepts multi-level ladders cleanly; GPU pricing stays single-level."""
+    from freespace_sim import verify
 
-    ``build_flight_graph`` guards it too, but per flight and four frames down; refusing at the
-    entry point is what lets the message name ``flight_levels_m``.
-    """
-
-    cfg = SimConfig(planner="colgen")  # the default ladder
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(70.0, 85.0, 100.0, 115.0),
+        corridor_height_m=14.0,
+        airspace_ceiling_m=125.0,
+    )
     assert cfg.n_levels > 1
-    with pytest.raises(NotImplementedError, match="flight_levels_m"):
+    dss = _RecordingDSS()
+    intents, _stats = run_batch(
+        scenario_from_requests(_requests()),
+        cfg,
+        ReservationLedger(cfg),
+        dss,  # type: ignore[arg-type]
+        (),
+        lambda *_args: None,
+        None,
+        None,
+        params=ColGenParams(solver="highs"),
+    )
+    assert len(intents) == 2 and all(intent.accepted for intent in intents)
+    assert verify.find_interflight_conflict(intents, cfg, ()) is None
+
+    with pytest.raises(NotImplementedError, match="flight_levels_m|GPU"):
         run_batch(
-            scenario_from_requests(_requests()), cfg, ReservationLedger(cfg),
+            scenario_from_requests(_requests()),
+            cfg,
+            ReservationLedger(cfg),
             _RecordingDSS(),  # type: ignore[arg-type]
-            (), lambda *_args: None, None, None,
+            (),
+            lambda *_args: None,
+            None,
+            None,
+            params=ColGenParams(pricing_device="gpu", pricing_gpu_backend="metal"),
         )
 
 

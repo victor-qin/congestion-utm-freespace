@@ -55,6 +55,8 @@ class CompletionBounds:
         started = time.perf_counter()
         components, names = [], []
         for name in graph.options.requested_bounds:
+            if name != "arrival" and len(graph.fg.levels) != 1:
+                continue
             if deadline is not None and time.perf_counter() >= deadline:
                 break
             bound = builders[name].build(graph, prices, model, deadline)

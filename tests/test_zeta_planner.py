@@ -339,16 +339,14 @@ def test_zeta_reads_only_reservations_its_routes_could_touch(monkeypatch) -> Non
 
 
 @pytest.mark.parametrize("setting", [
-    "flight_levels_m", "terminal_airspace_always_active", "fixed_exit_lanes",
+    "terminal_airspace_always_active", "fixed_exit_lanes",
 ])
 def test_zeta_refuses_unsupported_setups_before_any_work(setting: str, monkeypatch) -> None:
-    """Multi-level worlds, and hub legs without permanent walls or fixed lanes, fail fast."""
-    from experiments.run import _execute, parse_args
+    """Hub legs without permanent walls or fixed lanes fail fast."""
     from freespace_sim.planner.zeta import planner as zeta_planner
 
     overrides = {"terminal_airspace_always_active": True, "fixed_exit_lanes": True}
-    overrides.update({"flight_levels_m": (85.0, 100.0)} if setting == "flight_levels_m"
-                     else {setting: False})
+    overrides[setting] = False
     cfg = _config(**overrides)
     hub = Terminal("hub", capacity=2, radius=180.0)
     request = FlightRequest(1, vec(0, 0, 0), vec(720, 0, 0), 0.0, origin_terminal=hub)
@@ -359,9 +357,112 @@ def test_zeta_refuses_unsupported_setups_before_any_work(setting: str, monkeypat
     monkeypatch.setattr(zeta_planner, "build_flight_graph", no_work)
     with pytest.raises(NotImplementedError, match=f"zeta planner.*{setting}"):
         get_planner("zeta", _params()).plan(request, ReservationLedger(cfg), cfg)
-    if setting == "flight_levels_m":
-        with pytest.raises(NotImplementedError, match="zeta planner.*flight_levels_m"):
-            _execute(parse_args(["--scenario", "metro_uniform", "--planner", "zeta"]))
+
+
+def test_zeta_multi_level_separates_crossing_flights_cleanly() -> None:
+    """Standalone Zeta separates crossing/round-trip flights and handles uniform vs level-specific walls."""
+    from freespace_sim import verify
+    from freespace_sim.geometry import BoxSpec
+    from freespace_sim.planner.route_cost import cost_model
+    from freespace_sim.planner.route_domain import build_flight_graph
+    from freespace_sim.planner.zeta.search import ZetaGraph
+
+    cfg = _config(
+        flight_levels_m=(30.0, 70.0, 110.0),
+        airspace_ceiling_m=125.0,
+        cost_altitude_change_per_s=0.05,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    requests = [
+        FlightRequest(1, vec(-480, 0, 0), vec(480, 0, 0), 0.0),
+        FlightRequest(2, vec(0, -480, 0), vec(0, 480, 0), 0.0),
+    ]
+    base_opts = replace(
+        _params().options, merge_equivalent_histories=False, merge_shorter_histories=False,
+    )
+    native_res = run(
+        cfg,
+        requests=requests,
+        progress=False,
+        planner_params=replace(_params(), options=replace(base_opts, backend="compiled", compiled_loop=True)),
+    )
+    ref_res = run(
+        cfg,
+        requests=requests,
+        progress=False,
+        planner_params=replace(_params(), options=replace(base_opts, backend="reference", compiled_loop=False)),
+    )
+    for res in (native_res, ref_res):
+        assert res.verified and len(res.accepted) == 2
+        assert verify.find_interflight_conflict(res.intents, cfg) is None
+        cruise_zs = {
+            round(float(intent.centerline[len(intent.centerline) // 2][0][2]), 3)
+            for intent in res.accepted
+        }
+        assert len(cruise_zs) == 2
+        assert all(intent.ground_delay_s == 0.0 for intent in res.accepted)
+    assert [
+        (round(float(i.centerline[1][0][2]), 1), round(i.cost, 6)) for i in native_res.accepted
+    ] == [
+        (round(float(i.centerline[1][0][2]), 1), round(i.cost, 6)) for i in ref_res.accepted
+    ]
+
+    # Multi-level round-trip hub itinerary under standalone FCFS Zeta*.
+    hub = Terminal("ml_rt_hub", capacity=2, radius=180.0)
+    rt_req = FlightRequest(
+        10, vec(0, 0, 0), vec(720, 0, 0), 0.0, origin_terminal=hub, return_to_origin=True,
+    )
+    rt_res = run(
+        cfg,
+        requests=[rt_req],
+        demand=None,
+        progress=False,
+        planner_params=_params(),
+    )
+    assert rt_res.verified and len(rt_res.accepted) == 1
+    assert verify.find_interflight_conflict(rt_res.intents, cfg, [(vec(0, 0, 0), hub)]) is None
+
+    # Full-height hub cylinders reuse level-0 static shortest paths across active levels.
+    hub_req = FlightRequest(11, vec(0, 0, 0), vec(720, 0, 0), 0.0, origin_terminal=hub)
+    fg_hub = build_flight_graph(hub_req, cfg, [(vec(0, 0, 0), hub)], _params())
+    ri_hub = RowIndex()
+    ri_hub.register_terminal(hub)
+    g_hub = ZetaGraph(fg_hub, cfg, ri_hub, ZetaOptions(connection_mode="hex12"))
+    assert g_hub._walls_span_active_levels() is True
+    g_hub.seed_routes(cost_model(cfg, _params()))
+    assert g_hub._seeds is not None and g_hub._seeds_by_level[1] == g_hub._seeds
+
+    # A partial-height BoxSpec blocking only level 0 forces level 0 to detour while level 1 stays straight.
+    from freespace_sim.planner.route_domain import _WallSpatialIndex
+
+    fg_box = build_flight_graph(
+        FlightRequest(12, vec(-360, 0, 0), vec(360, 0, 0), 0.0),
+        cfg,
+        (),
+        replace(_params(), max_air_overrun_hops=2),
+    )
+    box_wall = Volume4D(
+        BoxSpec(
+            center=(0.0, 0.0, 30.0),
+            extents=(80.0, 80.0, 12.0),
+            rot=(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+        ),
+        0.0,
+        1000.0,
+        terminal_id="low_box",
+    )
+    box_walls = (*fg_box.static_walls, box_wall)
+    fg_box = replace(
+        fg_box,
+        static_walls=box_walls,
+        _wall_index=_WallSpatialIndex(box_walls, max(256.0, 4.0 * cfg.corridor_width_m)),
+    )
+    g_box = ZetaGraph(fg_box, cfg, RowIndex(), ZetaOptions(connection_mode="hex12"))
+    assert g_box._walls_span_active_levels() is False
+    g_box.seed_routes(cost_model(cfg, _params()))
+    assert g_box._seeds is not None and g_box._seeds_by_level[1] != g_box._seeds
+    assert (0, 0) not in g_box._seeds[0][2] and (0, 0) in g_box._seeds_by_level[1][0][2]
 
 
 def test_zeta_first_native_build_does_not_spend_a_short_leg_budget(monkeypatch) -> None:

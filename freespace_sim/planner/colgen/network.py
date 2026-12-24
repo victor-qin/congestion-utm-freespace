@@ -201,7 +201,7 @@ def _relative_windows(
     ret_dep = column.return_departure_step + (dep - column.departure_step)
     ret_col = _return_sub_column(column)
     ret_arr = ret_fg.outbound_arrival_step(
-        ret_dep, ret_col.origin_lane_idx, len(ret_col.cell_path) - 1
+        ret_dep, ret_col.origin_lane_idx, len(ret_col.cell_path) - 1, column.level
     )
     ret_windows = _column_endpoint_steps(ret_col, ret_fg, cfg, ret_arr, departure_step=ret_dep)
     landed_s = fg.outbound_release_s(arrival_step, column.level)
@@ -244,7 +244,7 @@ def shifted_claims_are_exact(column: Column, fg: FlightGraph, cfg: SimConfig, de
         ):
             return False
         ret_arr = ret_fg.outbound_arrival_step(
-            new_ret_dep, column.return_origin_lane_idx, len(column.return_cell_path) - 1
+            new_ret_dep, column.return_origin_lane_idx, len(column.return_cell_path) - 1, column.level
         )
         if not ret_fg.base_step <= new_ret_dep <= ret_fg.latest_departure_step or ret_arr > ret_fg.max_step:
             return False
@@ -363,7 +363,7 @@ def _collect_column_claims(
         assert ret_fg is not None and column.return_departure_step is not None
         ret_col = _return_sub_column(column)
         ret_arr = ret_fg.outbound_arrival_step(
-            ret_col.departure_step, ret_col.origin_lane_idx, len(ret_col.cell_path) - 1
+            ret_col.departure_step, ret_col.origin_lane_idx, len(ret_col.cell_path) - 1, column.level
         )
         ret_start = ret_arr - (len(ret_col.cell_path) - 1)
         ret_windows = _column_endpoint_steps(ret_col, ret_fg, cfg, ret_arr)
@@ -518,6 +518,7 @@ def column_claims(
                 column.return_departure_step,
                 column.return_origin_lane_idx,
                 len(column.return_cell_path) - 1,
+                column.level,
             )
             if (
                 not ret_fg.base_step <= column.return_departure_step <= ret_fg.latest_departure_step
@@ -544,10 +545,11 @@ def column_claims(
         if certificate is None and any(cell not in leg_fg.corridor_cells for cell in leg_path):
             invalid = next(cell for cell in leg_path if cell not in leg_fg.corridor_cells)
             raise ValueError(f"{label} cell {invalid} is outside the flight graph corridor")
+        leg_fg_level = leg_fg.for_level(leg_col.level)
         for a, b in (() if certificate is not None else zip(leg_path, leg_path[1:])):
             if hg.hex_distance(a, b) != 1:
                 raise ValueError(f"{label} contains a non-neighbour lateral hop {a} -> {b}")
-            if (a, b) in leg_fg.forbidden_hops:
+            if (a, b) in leg_fg_level.forbidden_hops:
                 raise ValueError(f"{label} hop {a} -> {b} overlaps permanent static terminal airspace")
         if certificate is None and leg_fg.turn_below_90 and not path_turns_valid(leg_path):
             raise ValueError(f"{label} turns by 90 degrees or more at an interior cruise cell")

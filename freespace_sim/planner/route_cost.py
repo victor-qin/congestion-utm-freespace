@@ -21,10 +21,46 @@ plausible.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["CostModel", "DELAY_MODEL", "cost_model"]
+__all__ = ["CostModel", "DELAY_MODEL", "cost_model", "level_altitude_s"]
+
+
+def level_altitude_s(cfg: Any, level: int, *, legs: int = 1) -> float:
+    """Return excess climb/descent seconds for cruising at ``level`` vs ``flight_levels_m[0]``.
+
+    The mandatory climb and descent to ``cfg.flight_levels_m[0]`` is constant across all
+    feasible columns and excluded from congestion cost, matching ``metrics.total_delay_s``
+    and ``metrics.congestion_cost``.
+
+    Parameters
+    ------------
+    - cfg (Any): simulation config supplying ``flight_levels_m``, ``ground_level_m``, and
+      ``climb_rate_mps``.
+    - level (int): discrete flight-level index in ``[0, len(cfg.flight_levels_m))``.
+    - legs (int): number of legs sharing this cruise level (1 one-way, 2 round-trip).
+
+    Return
+    --------
+    - output (float): excess altitude-change seconds (``0.0`` when ``level == 0``).
+    """
+
+    levels = cfg.flight_levels_m
+    if not 0 <= level < len(levels):
+        raise ValueError(f"level {level} is outside [0, {len(levels)})")
+    if legs < 1:
+        raise ValueError(f"legs must be >= 1, got {legs}")
+    if level == 0:
+        return 0.0
+    ground = float(cfg.ground_level_m)
+    z0 = float(levels[0])
+    z = float(levels[level])
+    base_leg_m = max(0.0, z0 - ground) + max(0.0, z0 - ground)
+    leg_m = max(0.0, z - ground) + max(0.0, z - ground)
+    excess_m = max(0.0, legs * leg_m - legs * base_leg_m)
+    return 0.0 if excess_m <= 0.0 else excess_m / float(cfg.climb_rate_mps)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,16 +76,24 @@ class CostModel:
     - ground_weight (float): cost per second of ground delay.
     - air_weight (float): cost per second of excess horizontal travel.
     - hold_weight (float | None): cost per second of hovering; defaults to air_weight.
+    - altitude_weight (float | None): cost per second of excess climb/descent above
+      ``flight_levels_m[0]``; defaults to air_weight (1.0 on ``DELAY_MODEL``).
     """
 
     ground_weight: float = 1.0
     air_weight: float = 1.0
     hold_weight: float | None = None
+    altitude_weight: float | None = None
 
     @property
     def hover_per_s(self) -> float:
         """Preserve the common air price for callers supplying only two weights."""
         return self.air_weight if self.hold_weight is None else self.hold_weight
+
+    @property
+    def altitude_per_s(self) -> float:
+        """Price excess climb/descent seconds above ``flight_levels_m[0]``."""
+        return self.air_weight if self.altitude_weight is None else self.altitude_weight
 
     def evaluate(
         self,
@@ -57,26 +101,39 @@ class CostModel:
         ground_s: float,
         air_hold_s: float = 0.0,
         air_detour_s: float = 0.0,
+        altitude_s: float = 0.0,
     ) -> float:
         """The objective value of one trajectory, in the master's currency.
 
-        Summed in the order (ground, hold, detour) so that at unit weights the result is
-        bit-identical to the longhand expressions this replaced.
+        Summed in the order (ground, hold, detour[, altitude]) so that at unit weights
+        and ``altitude_s == 0.0`` the result is bit-identical to the prior longhand sum.
         """
 
-        return (
+        base = (
             self.ground_weight * ground_s
             + self.hover_per_s * air_hold_s
             + self.air_weight * air_detour_s
         )
+        if altitude_s == 0.0:
+            return base
+        return base + self.altitude_per_s * altitude_s
 
     def intent_cost(self, intent: Any, cfg: Any) -> float:
         """Price translated trajectory metrics in this solve's objective units."""
 
+        n_legs = 1 + len(getattr(intent, "leg_starts", ()) or ())
+        ground = float(cfg.ground_level_m)
+        z0 = float(cfg.flight_levels_m[0])
+        base_leg_alt_m = max(0.0, z0 - ground) + max(0.0, z0 - ground)
+        excess_alt_m = max(
+            0.0, float(getattr(intent, "altitude_change_m", 0.0)) - n_legs * base_leg_alt_m
+        )
+        altitude_s = 0.0 if excess_alt_m <= 0.0 else excess_alt_m / float(cfg.climb_rate_mps)
         return self.evaluate(
             ground_s=intent.ground_delay_s,
             air_hold_s=intent.air_hold_s,
             air_detour_s=intent.air_detour_m / cfg.nominal_speed_mps,
+            altitude_s=altitude_s,
         )
 
     def reduced_cost(
@@ -127,6 +184,21 @@ def cost_model(cfg: Any, params: Any = None) -> CostModel:
     ground = float(cfg.cost_ground_delay_per_s)
     lateral = float(cfg.cost_air_lateral_per_s)
     hold = float(cfg.cost_air_hold_per_s)
+    altitude = float(cfg.cost_altitude_change_per_s)
+    if not (
+        math.isfinite(ground)
+        and math.isfinite(lateral)
+        and math.isfinite(hold)
+        and math.isfinite(altitude)
+    ):
+        raise ValueError("cost weights must be finite")
     if not (ground > 0.0 and lateral > 0.0 and hold > 0.0):
         raise ValueError("cost weights must be positive")
-    return CostModel(ground_weight=ground, air_weight=lateral, hold_weight=hold)
+    if altitude < 0.0:
+        raise ValueError("total_cost objective needs nonnegative cost_altitude_change_per_s")
+    return CostModel(
+        ground_weight=ground,
+        air_weight=lateral,
+        hold_weight=hold,
+        altitude_weight=altitude,
+    )

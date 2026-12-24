@@ -1963,6 +1963,7 @@ STATUS_SINK = 9        # a sink reached a destination -- host certifies, then re
 def _delay_lower_bound(
     ground_delay_s, origin_fold_s, hops, remaining_hops, destination_fold_s,
     reference_time_s, dt_s, folding_exact, ground_weight, air_weight,
+    altitude_cost=0.0,
 ):
     """``pricing._arc_delay_lower_bound_s`` composed with ``CostModel.evaluate``.
 
@@ -1996,12 +1997,18 @@ def _delay_lower_bound(
     """
 
     if (not folding_exact) or reference_time_s <= 0.0:
-        return ground_weight * ground_delay_s + air_weight * 0.0 + air_weight * 0.0
+        base = ground_weight * ground_delay_s + air_weight * 0.0 + air_weight * 0.0
+        if altitude_cost == 0.0:
+            return base
+        return base + altitude_cost
     flown_time_lb = origin_fold_s + (hops + remaining_hops) * dt_s + destination_fold_s
     detour = flown_time_lb - reference_time_s
     if not (detour > 0.0):
         detour = 0.0
-    return ground_weight * ground_delay_s + air_weight * 0.0 + air_weight * detour
+    base = ground_weight * ground_delay_s + air_weight * 0.0 + air_weight * detour
+    if altitude_cost == 0.0:
+        return base
+    return base + altitude_cost
 
 
 @njit(cache=True, nogil=True)
@@ -2265,7 +2272,7 @@ def _feasible_dag(
     root_cell, root_step, root_departure, root_lane, root_bound, root_remaining,
     # --- delay bound
     lane_fold_s, lane_fold_exact, destination_fold_lb, reference_time_s, dt_s,
-    ground_weight, air_weight, base_step,
+    ground_weight, air_weight, base_step, altitude_cost,
     # --- exclusions
     forbidden_bits, rows_n_steps, rows_step0, offsets_lo, offsets_hi,
     # --- incumbent (value, valid-flag); the early exit is the host's call
@@ -2550,7 +2557,7 @@ def _feasible_dag(
                 continue
             next_bound = _delay_lower_bound(
                 ground_delay_s, fold_s, hops + 1, remaining, destination_fold_lb,
-                reference_time_s, dt_s, exact, ground_weight, air_weight,
+                reference_time_s, dt_s, exact, ground_weight, air_weight, altitude_cost,
             )
             if incumbent[1] != 0.0 and next_bound > incumbent[0] + RECOMPUTE_EPS:
                 continue
@@ -3184,6 +3191,7 @@ def feasible_dag(
     air_weight: float,
     base_step: int,
     offsets,
+    altitude_cost: float = 0.0,
     incumbent_delay: float | None = None,
     certify=None,
     label_capacity: int = 1 << 16,
@@ -3302,7 +3310,7 @@ def feasible_dag(
                 root_cell, root_step, root_departure, root_lane, root_bound, root_remaining,
                 lane_fold_s, lane_fold_exact, float(destination_fold_lb),
                 float(reference_time_s), float(dt_s), float(ground_weight),
-                float(air_weight), int(base_step),
+                float(air_weight), int(base_step), float(altitude_cost),
                 forbidden.bits, rows.n_steps, rows.step0,
                 int(offsets[0]), int(offsets[1]),
                 incumbent,

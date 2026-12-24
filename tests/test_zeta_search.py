@@ -5984,3 +5984,70 @@ def test_multi_column_spatially_distinct_pricing(backend: str, compiled_loop: bo
         assert len(ep_res.extra_columns) >= 1
         ep_returned = (ep_res.column, *ep_res.extra_columns)
         assert len({route_spatial_key(c) for c in ep_returned}) == len(ep_returned)
+
+
+def test_zeta_multi_level_backend_parity_and_distinct_level_pool() -> None:
+    """Multi-level Zeta matches reference/compact/native backends and separates levels in the pool."""
+    pytest.importorskip("numba")
+    pytest.importorskip("Cython")
+    from freespace_sim.planner.zeta.multi_route import route_spatial_key
+
+    cfg = _cfg(
+        flight_levels_m=(30.0, 70.0, 110.0),
+        airspace_ceiling_m=125.0,
+        cost_altitude_change_per_s=0.1,
+        max_ground_delay_s=16.0,
+    )
+    fg, params = _graph(cfg, dest=(3, 0), overrun=1)
+    params = replace(params, objective="total_cost")
+    rows = network_mod.RowIndex()
+    seed_graph = ZetaGraph(fg, cfg, rows, ZetaOptions(connection_mode="hex12", forward_cruise=True))
+    seeds = seed_graph.seed_columns(params)
+    assert {c.level for c in seeds} == {0, 1, 2}
+    lv0_seed = next(c for c in seeds if c.level == 0)
+    # Heavily penalize level-0 cruise interior so a higher cruise plane must win.
+    duals = {
+        row: 80.0
+        for row in lv0_seed.claims
+        if row.kind == "cell"
+        and row.level == 0
+        and row.cell_coord not in (fg.origin_cell, fg.dest_cell)
+    }
+    assert duals
+    results = []
+    for backend, native in (("reference", False), ("compiled", False), ("compiled", True)):
+        opts = ZetaOptions(
+            backend=backend,
+            compiled_loop=native,
+            connection_mode="hex12",
+            forward_cruise=True,
+            early_return=False,
+        )
+        res = price_zeta(ZetaGraph(fg, cfg, rows, opts), duals, 0.0, params)
+        assert res.complete and res.column is not None
+        assert res.column.level > 0
+        results.append(res)
+    ref = results[0]
+    for other in results[1:]:
+        assert other.column is not None and other.column.level == ref.column.level
+        assert other.reduced_cost == pytest.approx(ref.reduced_cost, abs=1e-7)
+        assert other.upper_bound == pytest.approx(ref.upper_bound, abs=1e-6)
+
+    # Multi-route pool keeps the same XY path on distinct cruise levels.
+    pool_opts = ZetaOptions(
+        backend="compiled",
+        compiled_loop=True,
+        connection_mode="hex12",
+        forward_cruise=True,
+        early_return=False,
+    )
+    pool_res = price_zeta(
+        ZetaGraph(fg, cfg, rows, pool_opts),
+        {},
+        0.0,
+        replace(params, columns_per_flight=3, zeta_spatial_overlap_max=0.01, zeta_multi_route_expansions=64),
+    )
+    assert pool_res.column is not None
+    pool_cols = (pool_res.column, *pool_res.extra_columns)
+    assert len({route_spatial_key(c) for c in pool_cols}) == len(pool_cols)
+    assert len({c.level for c in pool_cols}) >= 2

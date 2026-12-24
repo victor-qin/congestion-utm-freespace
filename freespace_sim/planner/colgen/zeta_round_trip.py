@@ -1309,6 +1309,8 @@ def price_round_trip_zeta(
     started = time.perf_counter()
     if not math.isfinite(pi_f):
         raise ValueError("flight dual must be finite")
+    model = cost_model(rt.cfg, params)
+    nz_duals = {r: v for r, v in duals.items() if v != 0.0}
     margin = params.M - pi_f
     early_return = bool(rt.options.early_return)
     agg: dict[str, int | float] = {
@@ -1318,6 +1320,37 @@ def price_round_trip_zeta(
     best_col: Column | None = None
     best_cost = math.inf
     best_rc = -math.inf
+    all_known_set: set[Column] = set()
+    for col in known_columns:
+        if deadline is not None and time.perf_counter() >= deadline:
+            return ZetaPricingResult(
+                column=best_col,
+                reduced_cost=best_rc,
+                upper_bound=math.inf,
+                complete=False,
+                reason="deadline",
+                wall_s=time.perf_counter() - started,
+                merge_error_bound=0.0,
+                **agg,  # type: ignore[arg-type]
+            )
+        if not (0 <= col.level < len(rt.substates)):
+            continue
+        canon = rt.substates[col.level].canonical_column(col, model)
+        if canon is None or not canon.claims.isdisjoint(forbidden_rows):
+            continue
+        all_known_set.add(canon)
+        dual_sum = math.fsum(nz_duals.get(r, 0.0) for r in canon.claims)
+        total_cost = canon.delay_s + dual_sum
+        rc = model.reduced_cost(
+            benefit=params.M, cost=canon.delay_s, dual_cost=dual_sum, pi_f=pi_f,
+        )
+        if total_cost < best_cost - 1e-12 or (
+            abs(total_cost - best_cost) <= 1e-12 and rc > best_rc
+        ):
+            best_col = canon
+            best_cost = total_cost
+            best_rc = rc
+
     global_lb = math.inf
     global_merge_err = 0.0
     all_complete = True
@@ -1327,17 +1360,19 @@ def price_round_trip_zeta(
     for sub in rt.substates:
         assert sub.level is not None
         known_lv = tuple(c for c in known_columns if c.level == sub.level)
+        # In early-return mode, keep prior_best unbounded so a known improving column
+        # on an earlier level cannot close a later level before it checks for a new column.
         sub_res, sub_raw_lb = _price_round_trip_zeta_level(
             graph,
             sub,
-            duals,
+            nz_duals,
             pi_f,
             params,
             known_columns=known_lv,
             forbidden_rows=forbidden_rows,
             deadline=deadline,
-            prior_best_cost=best_cost,
-            prior_best_rc=best_rc,
+            prior_best_cost=math.inf if early_return else best_cost,
+            prior_best_rc=-math.inf if early_return else best_rc,
             max_expansions_override=remaining_exp,
         )
         for name in _SUMMED_SEARCH_COUNTERS:
@@ -1373,13 +1408,18 @@ def price_round_trip_zeta(
                 merge_error_bound=global_merge_err,
                 **agg,  # type: ignore[arg-type]
             )
-        if early_return and sub_res.reason == "improving_column":
-            upper = max(best_rc, margin - min(global_lb, best_cost))
+        if (
+            early_return
+            and sub_res.reason == "improving_column"
+            and sub_res.column is not None
+            and sub_res.column not in all_known_set
+        ):
+            upper = max(sub_res.reduced_cost, margin - min(global_lb, best_cost))
             if global_merge_err > 0.0 and math.isfinite(upper):
                 upper = math.nextafter(upper + global_merge_err, math.inf)
             return ZetaPricingResult(
-                column=best_col,
-                reduced_cost=best_rc,
+                column=sub_res.column,
+                reduced_cost=sub_res.reduced_cost,
                 upper_bound=upper,
                 complete=False,
                 reason="improving_column",

@@ -2202,3 +2202,50 @@ def test_multi_level_dp_and_zeta_parity_and_e2e_solves():
     rt_zeta = solve_zeta(rt_reqs, cfg, statics[:1], params, options=z_opts)
     assert rt_zeta.stats["served"] == 2
     assert verify.find_interflight_conflict(list(rt_zeta.intents.values()), cfg, statics[:1]) is None
+
+    # Audit edge cases: zero-dual level-0 certified shortcut must still suppress duplicate
+    # known_column in price_flight, and early_return multi-level round-trip Zeta* must not
+    # stop on a known improving level-0 column before checking level 1 for a new column.
+    from freespace_sim.planner.colgen.network import RowIndex
+    from freespace_sim.planner.colgen.pricing import seed_column
+    from freespace_sim.planner.colgen.zeta import ZetaGraph, price_zeta
+
+    fg_ow = build_flight_graph(cases[0][1], cfg, (), params)
+    lv0_seed = seed_column(fg_ow, cfg, model=cost_model(cfg, params))
+    dup_rc, dup_col = price_flight(
+        fg_ow, {}, 0.0, cfg, params, known_column=lv0_seed, require_improving=True,
+    )
+    assert dup_col is None and math.isfinite(dup_rc)
+
+    fg_rt = build_flight_graph(cases[3][1], cfg, statics[:1], params)
+    ri_rt = RowIndex()
+    ri_rt.register_terminal(hub_a)
+    zg_rt = ZetaGraph(fg_rt, cfg, ri_rt, z_opts)
+    lv0_rt_seed = next(c for c in zg_rt.seed_columns(params) if c.level == 0)
+    lv0_rt_duals = {
+        r: 40.0
+        for r in lv0_rt_seed.claims
+        if r.kind == "cell" and r.level == 0 and r.cell_coord not in (fg_rt.origin_cell, fg_rt.dest_cell)
+    }
+    assert lv0_rt_duals
+    # Loose pi_f keeps lv0_rt_seed improving (rc > epsilon); early_return must still return a
+    # genuinely new column, and exact pricing must pick a higher cruise level.
+    res_rt_new = price_zeta(
+        zg_rt,
+        lv0_rt_duals,
+        0.0,
+        params,
+        known_columns=(lv0_rt_seed,),
+    )
+    assert res_rt_new.column is not None
+    assert res_rt_new.column != lv0_rt_seed
+    zg_rt_exact = ZetaGraph(fg_rt, cfg, ri_rt, replace(z_opts, early_return=False))
+    all_lv0_duals = {
+        RowKey.cell(c[0], c[1], 0, s): 40.0
+        for c in fg_rt.corridor_cells
+        if c not in (fg_rt.origin_cell, fg_rt.dest_cell)
+        for s in range(fg_rt.base_step, fg_rt.max_step + 40)
+    }
+    res_rt_exact = price_zeta(zg_rt_exact, all_lv0_duals, 0.0, params, known_columns=(lv0_rt_seed,))
+    assert res_rt_exact.complete and res_rt_exact.column is not None
+    assert res_rt_exact.column.level > 0

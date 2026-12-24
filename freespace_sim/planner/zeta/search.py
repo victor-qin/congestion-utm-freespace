@@ -19,7 +19,7 @@ from typing import AbstractSet
 
 from ...config import SimConfig
 from ...conflict import volumes_conflict
-from ...geometry import BoxSpec
+from ...geometry import BoxSpec, CylinderSpec
 from ...types import OperationalIntent
 from ...volumes import (
     Volume4D, column_dwell_s, corridor_segment_volume, enroute_reference_m,
@@ -899,6 +899,20 @@ class ZetaGraph:
                 )
         return None
 
+    def _walls_span_active_levels(self) -> bool:
+        """Return True when every static wall is a cylinder spanning all active cruise bands."""
+        if "_static_shortest" in self.__dict__ or "parts" in self.__dict__:
+            return False
+        half_h = 0.5 * float(self.cfg.corridor_height_m)
+        min_z = min(float(self.fg.levels[lv]) for lv in self.active_levels) - half_h
+        max_z = max(float(self.fg.levels[lv]) for lv in self.active_levels) + half_h
+        return all(
+            isinstance(w.shape, CylinderSpec)
+            and float(w.shape.z_lo) <= min_z
+            and float(w.shape.z_hi) >= max_z
+            for w in self.fg.static_walls
+        )
+
     def seed_routes(
         self,
         model: CostModel,
@@ -919,31 +933,45 @@ class ZetaGraph:
         """
         distance_bound = None
         level_entries: list[tuple[int, int | None, int | None, tuple[Cell, ...]]] = []
+        share_uniform = len(self.active_levels) > 1 and self._walls_span_active_levels()
+        shared_uniform_paths: tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...] | None = None
+        if share_uniform:
+            for lv_cached in self.active_levels:
+                hit = self._level_seeds(lv_cached)
+                if hit is not None:
+                    shared_uniform_paths = hit
+                    break
         for lv in self.active_levels:
             cached_paths = self._level_seeds(lv)
             if cached_paths is None:
-                if distance_bound is None and self.options.hub_distance:
-                    from .lattice_bound import LatticeDistanceBound
+                if share_uniform and shared_uniform_paths is not None:
+                    self._set_level_seeds(lv, shared_uniform_paths)
+                    cached_paths = shared_uniform_paths
+                else:
+                    if distance_bound is None and self.options.hub_distance:
+                        from .lattice_bound import LatticeDistanceBound
 
-                    self.prepare(deadline)
-                    distance_bound = LatticeDistanceBound.build(self, model, {}, deadline=deadline)
-                lv_paths: list[tuple[int | None, int | None, tuple[Cell, ...]]] = []
-                complete = True
-                for oi, start, _steps in self.origins:
-                    for di, goal in self.destinations:
-                        path = self._shortest_path(
-                            start, goal, deadline, distance_bound=distance_bound, level=lv,
-                        )
-                        if path is not None:
-                            lv_paths.append((oi, di, path))
-                        if deadline is not None and time.perf_counter() >= deadline:
-                            complete = False
+                        self.prepare(deadline)
+                        distance_bound = LatticeDistanceBound.build(self, model, {}, deadline=deadline)
+                    lv_paths: list[tuple[int | None, int | None, tuple[Cell, ...]]] = []
+                    complete = True
+                    for oi, start, _steps in self.origins:
+                        for di, goal in self.destinations:
+                            path = self._shortest_path(
+                                start, goal, deadline, distance_bound=distance_bound, level=lv,
+                            )
+                            if path is not None:
+                                lv_paths.append((oi, di, path))
+                            if deadline is not None and time.perf_counter() >= deadline:
+                                complete = False
+                                break
+                        if not complete:
                             break
-                    if not complete:
-                        break
-                if complete:
-                    self._set_level_seeds(lv, tuple(lv_paths))
-                cached_paths = tuple(lv_paths)
+                    cached_paths = tuple(lv_paths)
+                    if complete:
+                        self._set_level_seeds(lv, cached_paths)
+                        if share_uniform:
+                            shared_uniform_paths = cached_paths
             for oi, di, path in cached_paths:
                 level_entries.append((lv, oi, di, path))
         fid = self.fg.request.flight_id
@@ -1015,7 +1043,11 @@ class ZetaGraph:
                         else:
                             n_edges = len(path) - 1
                             for e_idx in range(n_edges):
-                                parts = self.parts(path[e_idx], path[e_idx + 1], e_idx == 0, e_idx + 1 == n_edges, lv)
+                                parts = (
+                                    self.parts(path[e_idx], path[e_idx + 1], e_idx == 0, e_idx + 1 == n_edges)
+                                    if lv == 0
+                                    else self.parts(path[e_idx], path[e_idx + 1], e_idx == 0, e_idx + 1 == n_edges, lv)
+                                )
                                 if parts is None:
                                     shift_all = False
                                     break

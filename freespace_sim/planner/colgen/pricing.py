@@ -6100,6 +6100,8 @@ def _price_round_trip(
                         certified = fg._search_cache.seed_delay_certified
                     if zero_seed and zero_seed[0] == seed_col and certified:
                         _record_rt_early_exit(fg, seed_rc, seed_rc)
+                        if additional_columns is not None:
+                            additional_columns.clear()
                         if known_column is not None and seed_col == certify_column(
                             known_column, fg, cfg, model
                         ):
@@ -7114,11 +7116,18 @@ def price_flight(
                     and model.altitude_per_s >= 0.0
                     and seed_dual_cost == 0.0
                     and view.max_negative_credit == 0.0
+                    and not heuristic_only
                 ):
                     zero_seeds = _shortest_seed_columns(fg, cfg, deadline=deadline, model=model)
                     with fg._search_cache.lock:
                         seed_delay_certified = fg._search_cache.seed_delay_certified
                     if zero_seeds and zero_seeds[0] == seed and seed_delay_certified:
+                        if additional_columns is not None:
+                            additional_columns.clear()
+                        if known_column is not None and seed == certify_column(
+                            known_column, fg, cfg, model
+                        ):
+                            return seed_rc, None
                         if require_improving and seed_rc <= _IMPROVING_RC_TOL:
                             return seed_rc, None
                         return seed_rc, seed

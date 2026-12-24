@@ -11,6 +11,7 @@ semantics as the LP/IP loop.
 from __future__ import annotations
 
 import gc
+import heapq
 import logging
 
 import collections
@@ -47,6 +48,7 @@ from .pricing import (
     find_feasible_column,
     price_flight,
     seed_column,
+    _seed_columns_per_level,
     _shortest_seed,
 )
 from .pricing_pool import PricingPool, certified_sweep_columns, make_pricing_platform, price_sweep
@@ -521,6 +523,7 @@ def _initial_feasible_selection(
     *,
     deadline: float | None = None,
     model: CostModel = DELAY_MODEL,
+    level_seeds: Mapping[int, Sequence[Column]] | None = None,
 ) -> dict[int, Column]:
     """Greedily ground-shift seed paths into a globally feasible RMP incumbent.
 
@@ -538,6 +541,9 @@ def _initial_feasible_selection(
     - cfg (SimConfig): supplies ``dt_s`` and geometry.
     - deadline (float | None): ``time.monotonic`` cutoff; ``None`` disables the timeout.
     - model (CostModel): cost weights for each shift's ``delay_s``; defaults to ``DELAY_MODEL``.
+    - level_seeds (Mapping[int, Sequence[Column]] | None): optional per-flight nominal seeds
+      across multiple cruise levels; when a flight has more than one seed, shifts are tried in
+      ascending ``delay_s`` order across levels before falling back to longer ground holds.
 
     Return
     --------
@@ -554,13 +560,69 @@ def _initial_feasible_selection(
     for graph in order:
         if deadline is not None and time.monotonic() >= deadline:
             break
-        seed = seeds[graph.request.flight_id]
-        latest_departure = _column_latest_departure(seed, graph)
+        flight_id = graph.request.flight_id
+        seed = seeds[flight_id]
+        base_seeds = tuple(level_seeds.get(flight_id, ())) if level_seeds is not None else ()
         max_ground_steps = graph.max_ground_steps
-        for departure_step in range(seed.departure_step, latest_departure + 1):
+        if len(base_seeds) <= 1:
+            latest_departure = _column_latest_departure(seed, graph)
+            for departure_step in range(seed.departure_step, latest_departure + 1):
+                if deadline is not None and time.monotonic() >= deadline:
+                    return dict(sorted(selected.items()))
+                candidate = _shift_column(seed, departure_step, cfg, model)
+                if candidate.is_round_trip:
+                    assert candidate.return_departure_step is not None
+                    arr_1 = graph.outbound_arrival_step(
+                        departure_step, candidate.origin_lane_idx, len(candidate.cell_path) - 1,
+                        candidate.level,
+                    )
+                    ret_base = graph.return_base_step(arr_1, candidate.level)
+                    if not ret_base <= candidate.return_departure_step <= ret_base + max_ground_steps:
+                        continue
+                if any(loads[row] + 1 > row_index.cap(row) for row in candidate.claims):
+                    continue
+                # Time translation is exact for this fixed path.  Re-run the
+                # authoritative gate once for the chosen shift as a defensive
+                # assertion against future claim-window changes.
+                if candidate.is_round_trip:
+                    try:
+                        candidate = _canonical_column(candidate, graph, cfg, model=model)
+                    except ValueError:
+                        continue
+                else:
+                    candidate = _canonical_column(candidate, graph, cfg)
+                if any(loads[row] + 1 > row_index.cap(row) for row in candidate.claims):
+                    continue
+                selected[flight_id] = candidate
+                loads.update(candidate.claims)
+                break
+            continue
+
+        latest_by_idx = [_column_latest_departure(bs, graph) for bs in base_seeds]
+        heap: list[tuple[float, int, int, int]] = [
+            (bs.delay_s, bs.departure_step, bs.level, idx)
+            for idx, bs in enumerate(base_seeds)
+            if bs.departure_step <= latest_by_idx[idx]
+        ]
+        heapq.heapify(heap)
+        while heap:
             if deadline is not None and time.monotonic() >= deadline:
                 return dict(sorted(selected.items()))
-            candidate = _shift_column(seed, departure_step, cfg, model)
+            _cost, departure_step, _lv, idx = heapq.heappop(heap)
+            base_seed = base_seeds[idx]
+            next_step = departure_step + 1
+            if next_step <= latest_by_idx[idx]:
+                heapq.heappush(
+                    heap,
+                    (
+                        base_seed.delay_s
+                        + model.ground_weight * ((next_step - base_seed.departure_step) * cfg.dt_s),
+                        next_step,
+                        base_seed.level,
+                        idx,
+                    ),
+                )
+            candidate = _shift_column(base_seed, departure_step, cfg, model)
             if candidate.is_round_trip:
                 assert candidate.return_departure_step is not None
                 arr_1 = graph.outbound_arrival_step(
@@ -572,9 +634,6 @@ def _initial_feasible_selection(
                     continue
             if any(loads[row] + 1 > row_index.cap(row) for row in candidate.claims):
                 continue
-            # Time translation is exact for this fixed path.  Re-run the
-            # authoritative gate once for the chosen shift as a defensive
-            # assertion against future claim-window changes.
             if candidate.is_round_trip:
                 try:
                     candidate = _canonical_column(candidate, graph, cfg, model=model)
@@ -584,7 +643,7 @@ def _initial_feasible_selection(
                 candidate = _canonical_column(candidate, graph, cfg)
             if any(loads[row] + 1 > row_index.cap(row) for row in candidate.claims):
                 continue
-            selected[graph.request.flight_id] = candidate
+            selected[flight_id] = candidate
             loads.update(candidate.claims)
             break
     return dict(sorted(selected.items()))
@@ -1612,7 +1671,14 @@ class ColGenSolver:
             raise RuntimeError("pricing worker lost during initial-route generation")
         seed_results = ({} if worker_seeds is None
                         else dict(zip(worker_seeds.flight_ids, worker_seeds.columns)))
+        worker_extra_seeds: dict[int, list[Column]] = collections.defaultdict(list)
+        if worker_seeds is not None and cfg.n_levels > 1:
+            for extra_col in worker_seeds.extra_columns:
+                if extra_col.flight_id in seed_results:
+                    worker_extra_seeds[extra_col.flight_id].append(extra_col)
+        level_seeds: dict[int, tuple[Column, ...]] = {}
         for flight_id in (graphs if params.seed_nominal_routes else ()):
+            raw_extra_seeds: Sequence[Column] = ()
             try:
                 if params.initial_routes == "astar" and time.monotonic() >= pricing_deadline:
                     raise PricingTimeout
@@ -1641,6 +1707,17 @@ class ColGenSolver:
                         )
                         if seed is not None and params.initial_routes == "astar":
                             astar_fallbacks += 1
+                    if seed is not None and cfg.n_levels > 1 and params.pricing_device != "gpu":
+                        if worker_seeds is not None:
+                            raw_extra_seeds = worker_extra_seeds.get(flight_id, ())
+                        else:
+                            try:
+                                raw_extra_seeds = _seed_columns_per_level(
+                                    graphs[flight_id], cfg, forbidden_rows=forbidden_rows,
+                                    deadline=pricing_deadline, model=model,
+                                )
+                            except ValueError:
+                                raw_extra_seeds = ()
                 if seed is None:
                     seedless_flights.add(flight_id)
                     continue
@@ -1682,6 +1759,21 @@ class ColGenSolver:
                 params.seed_ladder_steps, params.seed_ladder_stride,
                 forbidden_rows=forbidden_rows,
             )
+            if raw_extra_seeds:
+                flight_level_cols: list[Column] = [seed]
+                for extra in raw_extra_seeds:
+                    try:
+                        canonical_extra = _canonical_column(extra, graphs[flight_id], cfg)
+                    except ValueError:
+                        continue
+                    if canonical_extra == seed:
+                        continue
+                    if forbidden_rows and not canonical_extra.claims.isdisjoint(forbidden_rows):
+                        continue
+                    master.add_column(canonical_extra)
+                    flight_level_cols.append(canonical_extra)
+                if len(flight_level_cols) > 1:
+                    level_seeds[flight_id] = tuple(flight_level_cols)
         seed_elapsed_s = time.monotonic() - seed_started
 
         shifted_seed_heuristic = _initial_feasible_selection(
@@ -1692,6 +1784,7 @@ class ColGenSolver:
             cfg,
             deadline=pricing_deadline,
             model=model,
+            level_seeds=level_seeds or None,
         ) if params.seed_nominal_routes else {}
         # Keep initialization deliberately small: one certified shortest seed
         # per flight plus at most one time-shifted seed selected by the cheap

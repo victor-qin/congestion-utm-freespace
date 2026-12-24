@@ -483,14 +483,17 @@ def test_departure_ladder_reuses_validation_with_cold_claim_and_cost_parity(monk
         )
 
 
+@pytest.mark.parametrize("levels", [(100.0,), (70.0, 100.0)])
 @pytest.mark.parametrize("workers", [0, 2])
 @pytest.mark.parametrize("objective", ["total_delay", "total_cost"])
-def test_worker_initial_routes_preserve_ladders_and_first_pricing(monkeypatch, workers, objective):
+def test_worker_initial_routes_preserve_ladders_and_first_pricing(
+    monkeypatch, levels, workers, objective
+):
     """The opt-in preserves initial insertion order, claims, costs and completed solver decisions."""
     from freespace_sim.planner.colgen.pricing_pool import PricingPool
     from tests.test_colgen_pricing_pool import _fingerprint
 
-    cfg = _cfg()
+    cfg = _cfg(flight_levels_m=levels, airspace_ceiling_m=125.0)
     requests = [_request(3, (-3, 0), (3, 0), cfg), _request(1, (0, -3), (0, 3), cfg)]
     params = _params(n_pricing_workers=workers, seed_ladder_steps=3, seed_ladder_stride=2,
                      max_iterations=3, time_limit_s=120, objective=objective)
@@ -504,6 +507,8 @@ def test_worker_initial_routes_preserve_ladders_and_first_pricing(monkeypatch, w
         def forbidden(*args, **kwargs):
             pytest.fail("parallel seeding called the parent seed builder")
         monkeypatch.setattr(solver_module, "seed_column", forbidden)
+        if len(levels) > 1:
+            monkeypatch.setattr(solver_module, "_seed_columns_per_level", forbidden)
     candidate = ColGenSolver().solve(
         requests, cfg, (), replace(params, worker_seed_routes=True), on_iteration=after.append)
     assert _fingerprint(candidate) == _fingerprint(baseline)

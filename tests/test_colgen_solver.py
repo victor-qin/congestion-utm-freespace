@@ -2554,6 +2554,39 @@ def test_multi_level_separates_crossing_flights_and_enforces_pad_contention(
         pad_delays.append(intent.ground_delay_s)
     assert max(pad_delays) > 0.0
 
+    # Simultaneous 8-flight crossing star separates across all configured levels with zero conflicts.
+    star_cfg = replace(cfg, hover_radius_m=10.0)
+    star_params = _params(objective="total_cost", lp_gap=1e-3, max_air_overrun_hops=3)
+    star_model = cost_model(star_cfg, star_params)
+    radius_m = 720.0
+    star_requests = [
+        FlightRequest(
+            k + 1,
+            vec(-radius_m * math.cos(k * math.pi / 8.0), -radius_m * math.sin(k * math.pi / 8.0), 0.0),
+            vec(radius_m * math.cos(k * math.pi / 8.0), radius_m * math.sin(k * math.pi / 8.0), 0.0),
+            0.0,
+            0.0,
+        )
+        for k in range(8)
+    ]
+    star_res = ColGenSolver().solve(star_requests, star_cfg, (), star_params)
+    assert len(star_res.columns) == 8
+    assert star_res.stats["initial_seed_columns"] == 8
+    assert len({col.level for col in star_res.columns.values()}) >= min(3, len(levels))
+    star_ledger = ReservationLedger(star_cfg)
+    star_ground_delays = []
+    for req in star_requests:
+        col = star_res.columns[req.flight_id]
+        intent = column_to_intent(col, req, star_cfg)
+        assert intent.accepted
+        assert col.delay_s == pytest.approx(star_model.intent_cost(intent, star_cfg), abs=1e-7)
+        assert not star_ledger.any_conflict(intent.volumes)
+        star_ledger.commit(req.flight_id, intent.volumes)
+        star_ground_delays.append(intent.ground_delay_s)
+    if len(levels) >= 4:
+        assert sum(star_ground_delays) == 0.0
+    _assert_claim_feasible(star_res.columns)
+
     with pytest.raises(NotImplementedError, match="flight_levels_m|GPU"):
         ColGenSolver().solve(
             crossing[:1], cfg, (), _params(pricing_device="gpu", pricing_gpu_backend="metal"),

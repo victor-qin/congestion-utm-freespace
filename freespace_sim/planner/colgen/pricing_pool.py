@@ -124,6 +124,7 @@ from .pricing import (
     is_certified_column,
     price_flight,
     seed_column,
+    _seed_columns_per_level,
 )
 from .translate import Column
 from .pricing_platform import PricingOptions, PricingPlatform, PricingProblem
@@ -1027,22 +1028,47 @@ def _seed_one(epoch: tuple, flight_id: int) -> tuple:
     --------
     - output (tuple): the ordered-merge result shape, with a placeholder zero score;
       infeasible seeds complete with None, while a timeout terminates the accepted prefix.
+      Multi-level configs with additional nominal level seeds append them as an eighth
+      tuple field so single-level callers retain the 7-tuple shape.
     """
 
     graph, state = _worker_state(epoch, flight_id)
+    cfg = _WORKER["cfg"]
+    forbidden = _WORKER.get("forbidden_rows", frozenset())
+    deadline = state[4]
+    model = cost_model(cfg, _WORKER["params"])
     started = time.perf_counter()
     try:
         column = seed_column(
             graph,
-            _WORKER["cfg"],
-            forbidden_rows=_WORKER.get("forbidden_rows", frozenset()),
-            deadline=state[4],
-            model=cost_model(_WORKER["cfg"], _WORKER["params"]),
+            cfg,
+            forbidden_rows=forbidden,
+            deadline=deadline,
+            model=model,
         )
     except PricingTimeout:
         return flight_id, False, 0.0, None, time.perf_counter() - started, {}, {}
     except ValueError:
         column = None
+    if column is not None and cfg.n_levels > 1:
+        try:
+            extras = tuple(
+                extra
+                for extra in _seed_columns_per_level(
+                    graph,
+                    cfg,
+                    forbidden_rows=forbidden,
+                    deadline=deadline,
+                    model=model,
+                )
+                if extra != column
+            )
+        except PricingTimeout:
+            return flight_id, False, 0.0, None, time.perf_counter() - started, {}, {}
+        except ValueError:
+            extras = ()
+        if extras:
+            return flight_id, True, 0.0, column, time.perf_counter() - started, {}, {}, extras
     return flight_id, True, 0.0, column, time.perf_counter() - started, {}, {}
 
 

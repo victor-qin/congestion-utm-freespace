@@ -8,7 +8,7 @@ import math
 from typing import TYPE_CHECKING
 
 from ...volumes import exit_radius
-from ..route_cost import CostModel
+from ..route_cost import CostModel, level_altitude_s
 
 if TYPE_CHECKING:
     from .search import ZetaGraph
@@ -85,10 +85,14 @@ class HistoryGuard:
             if terminal is not None:
                 values.append(exit_radius(terminal, cfg))
         values = [float(value) for value in values]
-        weights = (float(model.air_weight), float(model.ground_weight))
+        weights = (float(model.air_weight), float(model.ground_weight), float(model.altitude_per_s))
+        max_alt_s = level_altitude_s(cfg, max(graph.active_levels))
         speed = float(cfg.nominal_speed_mps)
         if (not all(math.isfinite(value) and abs(value) <= _SCALE_LIMIT
-                    for value in (*values, *weights, speed, cfg.dt_s))
+                    for value in (*values, *weights))
+                or (max_alt_s > 0.0 and weights[2] < 0.0)
+                or not math.isfinite(speed) or abs(speed) > _SCALE_LIMIT
+                or not math.isfinite(cfg.dt_s) or abs(cfg.dt_s) > _SCALE_LIMIT
                 or speed < 1.0 / _SCALE_LIMIT or cfg.dt_s <= 0.0
                 or graph.max_length < 0.0 or graph.reference < 0.0):
             return
@@ -119,8 +123,11 @@ class HistoryGuard:
         self._speed = Fraction.from_float(speed)
         self._air_weight = Fraction.from_float(abs(weights[0]))
         departures = max(0, fg.latest_departure_step - fg.base_step)
-        self._ground_scale = (Fraction.from_float(abs(weights[1])) * departures
-                              * Fraction.from_float(float(cfg.dt_s)))
+        self._ground_scale = (
+            Fraction.from_float(abs(weights[1])) * departures
+            * Fraction.from_float(float(cfg.dt_s))
+            + Fraction.from_float(abs(weights[2])) * Fraction.from_float(max_alt_s)
+        )
         self._enabled = True
 
     def margin(self, oi: int | None, di: int | None) -> float | None:

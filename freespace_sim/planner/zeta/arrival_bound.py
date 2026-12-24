@@ -268,8 +268,9 @@ def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeome
     slow = 1.0 - fraction
     minimum_ratio = _fraction_down(min(ratios) / Fraction(1.0 + fraction))
     maximum_ratio = _fraction_up(max(ratios) / Fraction(slow))
-    roots = [(dep + fg.takeoff_steps[0] + steps) * cfg.dt_s
+    roots = [(dep + fg.takeoff_steps[lv] + steps) * cfg.dt_s
              for dep in (fg.base_step, fg.latest_departure_step)
+             for lv in graph.active_levels
              for _, _, steps in graph.origins]
     earliest = min(roots)
     travel = _up(_up(budget + length_error) * maximum_ratio)
@@ -291,17 +292,19 @@ def _arrival_geometry(graph: ZetaGraph, deadline: float | None) -> _ArrivalGeome
         return None
     starts = np.asarray([(first_bin + index) * delta for index in range(bins)])
     firsts, stops = np.empty(bins, dtype=np.int64), np.empty(bins, dtype=np.int64)
+    min_level = min(graph.active_levels)
     for index, lower in enumerate(starts):
         if deadline is not None and time.perf_counter() >= deadline:
             return None
         upper = (first_bin + index + 1) * delta
-        low_volume, high_volume = graph.endpoint(False, float(lower)), graph.endpoint(False, upper)
+        low_volume = graph.endpoint(False, float(lower), min_level)
+        high_volume = graph.endpoint(False, upper, min_level)
         low_rows = terminal_claim_steps(low_volume.t_start, low_volume.t_end, cfg)
         high_rows = terminal_claim_steps(high_volume.t_start, high_volume.t_end, cfg)
         firsts[index], stops[index] = max(low_rows.start, high_rows.start), min(
             low_rows.stop, high_rows.stop,
         )
-    footprints = frozenset(row[:-1] for row in graph.rows(graph.endpoint(False, earliest)))
+    footprints = frozenset(row[:-1] for row in graph.rows(graph.endpoint(False, earliest, min_level)))
     if not footprints:
         return None
     remaining = {
@@ -370,7 +373,7 @@ class ArrivalBound:
                 or not math.isfinite(model.air_weight) or model.air_weight < 0.0
                 or any(not math.isfinite(price) for price in prices.values())):
             return None
-        endpoint = graph.endpoint(False, graph.fg.base_step * graph.cfg.dt_s)
+        endpoint = graph.endpoint(False, graph.fg.base_step * graph.cfg.dt_s, min(graph.active_levels))
         footprints = frozenset(row[:-1] for row in graph.rows(endpoint))
         endpoint_prices = {row: price for row, price in prices.items()
                            if row[:-1] in footprints and price > 0.0}
@@ -531,7 +534,7 @@ class ArrivalBound:
         live = frozenset(paid)
         remaining = 0.0 if terminal else static.remaining[cell, goal]
         if terminal:
-            rows = graph.rows(graph.endpoint(False, stamp))
+            rows = graph.rows(graph.endpoint(False, stamp, min(graph.active_levels)))
             units = sum(self.row_units.get(row, 0) for row in rows - live)
             charges = np.asarray([units * self._quantum])
             future = np.asarray([0.0])

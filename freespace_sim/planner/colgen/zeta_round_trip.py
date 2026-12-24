@@ -129,6 +129,7 @@ def _share_static_geometry(target: RouteGraph, source: RouteGraph) -> None:
     """Share departure-step-independent spatial caches between sibling single-leg graphs."""
     target._cells = source._cells
     target._points = source._points
+    target._points_by_level = source._points_by_level
     target._goal_distances = source._goal_distances
     target._edges = source._edges
     target._edge_lengths = source._edge_lengths
@@ -136,6 +137,7 @@ def _share_static_geometry(target: RouteGraph, source: RouteGraph) -> None:
     target._turn_neighbors = source._turn_neighbors
     target._hub_distance_tables = source._hub_distance_tables
     target._seeds = source._seeds
+    target._seeds_by_level = source._seeds_by_level
     for attr in (
         "_compact_geometry",
         "_forward_topology",
@@ -237,8 +239,9 @@ class _OutboundTurnaroundGraph(RouteGraph):
         dwell_shape: object,
         min_rb: int,
         max_rb: int,
+        active_levels: tuple[int, ...] | None = None,
     ) -> None:
-        super().__init__(fg, cfg, row_index, options)
+        super().__init__(fg, cfg, row_index, options, active_levels=active_levels)
         self._turnaround_s = float(turnaround_s)
         self._dt_s = float(cfg.dt_s)
         self._dwell_shape = dwell_shape
@@ -254,9 +257,9 @@ class _OutboundTurnaroundGraph(RouteGraph):
         rb = int(math.ceil((landed_s + self._turnaround_s) / self._dt_s))
         return landed_s, rb
 
-    def endpoint(self, origin: bool, stamp: float) -> Volume4D:
+    def endpoint(self, origin: bool, stamp: float, level: int = 0) -> Volume4D:
         """Tag the destination hover cylinder so ``rows()`` appends turnaround and ``rb`` rows."""
-        vol = super().endpoint(origin, stamp)
+        vol = super().endpoint(origin, stamp, level)
         if origin:
             return vol
         return _LandingHoverVolume(vol.shape, vol.t_start, vol.t_end, vol.terminal_id)
@@ -339,8 +342,9 @@ class _ReturnHoldGraph(RouteGraph):
         rb: int,
         dwell_shape: object,
         dwell_cells: frozenset[tuple[int, int, int]],
+        active_levels: tuple[int, ...] | None = None,
     ) -> None:
-        super().__init__(fg, cfg, row_index, options)
+        super().__init__(fg, cfg, row_index, options, active_levels=active_levels)
         self._rb = int(rb)
         self._dt_s = float(cfg.dt_s)
         self._dwell_shape = dwell_shape
@@ -367,9 +371,9 @@ class _ReturnHoldGraph(RouteGraph):
             for step in periods
         )
 
-    def endpoint(self, origin: bool, stamp: float) -> Volume4D:
+    def endpoint(self, origin: bool, stamp: float, level: int = 0) -> Volume4D:
         """Tag the origin hover cylinder so ``rows()`` prepends extra hold ``[rb, d_2)``."""
-        vol = super().endpoint(origin, stamp)
+        vol = super().endpoint(origin, stamp, level)
         if not origin:
             return vol
         return _TakeoffHoldVolume(vol.shape, vol.t_start, vol.t_end, vol.terminal_id)
@@ -439,6 +443,8 @@ class RoundTripZetaState:
         row_index: RowIndex,
         options: ZetaOptions,
         endpoint_validator: Callable[[OperationalIntent], bool] | None = None,
+        *,
+        level: int | None = None,
     ) -> None:
         """Construct outbound and widened return single-leg ``RouteGraph`` authorities.
 
@@ -449,6 +455,8 @@ class RoundTripZetaState:
         - row_index (RowIndex): master terminal capacity authority.
         - options (ZetaOptions): Zeta search domain and optimization flags.
         - endpoint_validator (Callable | None): optional whole-intent validator.
+        - level (int | None): fixed cruise level index for a single-level substate;
+          ``None`` builds per-level substates when ``len(fg.levels) > 1``.
 
         Return
         --------
@@ -461,6 +469,18 @@ class RoundTripZetaState:
                 "non-terminal customer destination (dest_terminal is None)"
             )
         assert fg.return_graph is not None
+        if level is None and len(fg.levels) > 1:
+            substates = tuple(
+                RoundTripZetaState(fg, cfg, row_index, options, endpoint_validator, level=lv)
+                for lv in range(len(fg.levels))
+            )
+            self.__dict__.update(substates[0].__dict__)
+            self.level: int | None = None
+            self.substates: tuple[RoundTripZetaState, ...] | None = substates
+            return
+        lv = 0 if level is None else int(level)
+        self.level = lv
+        self.substates = None
         self.fg = fg
         self.cfg = cfg
         self.row_index = row_index
@@ -471,12 +491,12 @@ class RoundTripZetaState:
             cfg.turnaround_s if req.turnaround_s is None else req.turnaround_s
         )
         out_fg = replace(fg, request=_outbound_request(req), return_graph=None)
-        self.out_graph = RouteGraph(out_fg, cfg, row_index, options)
+        self.out_graph = RouteGraph(out_fg, cfg, row_index, options, active_levels=(lv,))
         self.out_graph._compact_geometry = {}  # type: ignore[attr-defined]
 
         sf = float(options.speed_fraction) if float(options.arrival_snap_s) > 0.0 else 0.0
         speed = float(cfg.nominal_speed_mps)
-        ret_orig_climb_s = float(column_dwell_s(req.dest, None, cfg, fg.levels[0]))
+        ret_orig_climb_s = float(column_dwell_s(req.dest, None, cfg, fg.levels[lv]))
         out_dest_dwell_s = float(cfg.hover_time_s) + ret_orig_climb_s
         dag_longest = _forward_dag_longest_lengths(self.out_graph)
         min_landed_candidates: list[float] = []
@@ -486,7 +506,7 @@ class RoundTripZetaState:
                 if dag_longest and (orig_cell, dest_cell) not in dag_longest:
                     continue
                 euclid_m = math.dist(
-                    self.out_graph.point(orig_cell), self.out_graph.point(dest_cell),
+                    self.out_graph.point(orig_cell, lv), self.out_graph.point(dest_cell, lv),
                 )
                 max_len_m = self.out_graph.max_length
                 if (orig_cell, dest_cell) in dag_longest:
@@ -514,7 +534,7 @@ class RoundTripZetaState:
                     continue
                 min_c_s = euclid_m / ((1.0 + max(0.0, sf)) * speed)
                 min_landed_candidates.append(
-                    (fg.base_step + min(fg.takeoff_steps) + orig_steps) * self.dt_s
+                    (fg.base_step + fg.takeoff_steps[lv] + orig_steps) * self.dt_s
                     + min_c_s
                     + out_dest_dwell_s
                 )
@@ -524,17 +544,17 @@ class RoundTripZetaState:
                 )
                 max_c_s = (max_len_m / speed + max_parts * 1e-3) / max(1e-6, 1.0 - sf)
                 max_landed_candidates.append(
-                    (fg.base_step + max(fg.takeoff_steps) + orig_steps) * self.dt_s
+                    (fg.base_step + fg.takeoff_steps[lv] + orig_steps) * self.dt_s
                     + max_c_s
                     + max(out_dest_dwell_s, float(cfg.time_buffer_s))
                 )
         min_landed_s = min(
             min_landed_candidates,
-            default=(fg.base_step + min(fg.takeoff_steps)) * self.dt_s + out_dest_dwell_s,
+            default=(fg.base_step + fg.takeoff_steps[lv]) * self.dt_s + out_dest_dwell_s,
         )
         max_landed_at_base_s = max(
             max_landed_candidates,
-            default=(fg.base_step + max(fg.takeoff_steps)) * self.dt_s
+            default=(fg.base_step + fg.takeoff_steps[lv]) * self.dt_s
             + self.out_graph.max_length / speed
             + max(out_dest_dwell_s, float(cfg.time_buffer_s)),
         )
@@ -555,11 +575,11 @@ class RoundTripZetaState:
             + (2 * base_ret.max_air_hops + 4) * 1e-3
         ) / max(1e-6, 1.0 - sf)
         ret_dest_dwell_s = float(cfg.hover_time_s) + float(
-            column_dwell_s(req.origin, fg.origin_terminal, cfg, fg.levels[0])
+            column_dwell_s(req.origin, fg.origin_terminal, cfg, fg.levels[lv])
         )
         self.ret_span_steps = max(
             base_ret.max_step - base_ret.latest_departure_step,
-            max(base_ret.takeoff_steps)
+            base_ret.takeoff_steps[lv]
             + int(
                 math.ceil(
                     (max_ret_cruise_s + max(ret_dest_dwell_s, float(cfg.time_buffer_s)))
@@ -569,7 +589,9 @@ class RoundTripZetaState:
             + 4,
         )
         ret_wide_fg = self._return_window(base_ret, self.min_rb, self.max_d2)
-        self.ret_master_graph = RouteGraph(ret_wide_fg, ret_wide_fg._cfg, row_index, options)
+        self.ret_master_graph = RouteGraph(
+            ret_wide_fg, ret_wide_fg._cfg, row_index, options, active_levels=(lv,),
+        )
         self.ret_master_graph._compact_geometry = {}  # type: ignore[attr-defined]
 
         sample_dwell = ground_dwell_reservation(req.dest, 0.0, self.dt_s, cfg)
@@ -593,10 +615,9 @@ class RoundTripZetaState:
                 if level == -1
             }
             origin_pad_disjoint = self.pad_cells_m1.isdisjoint(orig_cells)
-        self.pad_level_isolated = bool(fg.ground_pad_rows) and origin_pad_disjoint and all(
-            float(h) - float(cfg.corridor_height_m) / 2.0
+        self.pad_level_isolated = bool(fg.ground_pad_rows) and origin_pad_disjoint and (
+            float(cfg.flight_levels_m[lv]) - float(cfg.corridor_height_m) / 2.0
             > float(cfg.ground_level_m) + float(cfg.ground_box_height_m) + 1e-8
-            for h in cfg.flight_levels_m
         )
         self.ret_pre_rb_steps = max(
             0,
@@ -656,11 +677,14 @@ class RoundTripZetaState:
             dwell_shape=self.dwell_shape,
             min_rb=self.min_rb,
             max_rb=self.max_rb,
+            active_levels=(lv,),
         )
         _share_static_geometry(self.out_turn_graph, self.out_graph)
 
     def prepare(self, deadline: float | None = None) -> bool:
         """Prepare reverse-Dijkstra and corridor caches on both single-leg graphs."""
+        if self.substates is not None:
+            return all(sub.prepare(deadline) for sub in self.substates)
         ok_out = self.out_graph.prepare(deadline)
         _share_static_geometry(self.out_turn_graph, self.out_graph)
         ok_ret = self.ret_master_graph.prepare(deadline)
@@ -684,7 +708,11 @@ class RoundTripZetaState:
 
     def cache_certified_column(self, column: Column, model: CostModel) -> None:
         """Pre-warm ``_rt_canonical`` from a worker-certified round-trip ``Column``."""
-        if column.is_round_trip and column.claims:
+        if self.substates is not None:
+            if 0 <= column.level < len(self.substates):
+                self.substates[column.level].cache_certified_column(column, model)
+            return
+        if column.is_round_trip and column.claims and column.level == self.level:
             self._rt_canonical[self._canonical_key(column, model)] = column
 
     def outbound_timing(
@@ -744,7 +772,11 @@ class RoundTripZetaState:
 
     def intent(self, column: Column) -> OperationalIntent:
         """Compose both any-angle legs and the customer-pad ground dwell into one intent."""
-        if column.return_departure_step is None:
+        if self.substates is not None:
+            if not (0 <= column.level < len(self.substates)):
+                return _rejected(self.fg.request, DenialReason.NO_PATH)
+            return self.substates[column.level].intent(column)
+        if column.return_departure_step is None or column.level != self.level:
             return _rejected(self.fg.request, DenialReason.NO_PATH)
         out_intent = self.out_graph.intent(_out_route_from_column(column))
         if not out_intent.accepted or not out_intent.volumes:
@@ -766,10 +798,14 @@ class RoundTripZetaState:
         --------
         - output (Column | None): validated canonical ``Column``, or ``None`` if infeasible.
         """
+        if self.substates is not None:
+            if not (0 <= column.level < len(self.substates)):
+                return None
+            return self.substates[column.level].canonical_column(column, model)
         if (
             column.return_departure_step is None
             or column.flight_id != self.fg.request.flight_id
-            or column.level != 0
+            or column.level != self.level
         ):
             return None
         key = self._canonical_key(column, model)
@@ -836,11 +872,21 @@ class RoundTripZetaState:
         --------
         - output (tuple[Column, ...]): canonical nominal round-trip columns sorted by cost.
         """
+        if self.substates is not None:
+            all_cols: list[Column] = []
+            for sub in self.substates:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    break
+                all_cols.extend(sub.seed_columns(params, deadline=deadline))
+            all_cols.sort(key=lambda c: (c.delay_s, c.level, c.cell_path, c.return_cell_path))
+            return tuple(all_cols)
+        assert self.level is not None
+        lv = self.level
         model = cost_model(self.cfg, params)
         out_seeds = self.out_graph.seed_routes(model, deadline)
         _share_static_geometry(self.out_turn_graph, self.out_graph)
         self.ret_master_graph.seed_routes(model, deadline)
-        ret_paths = self.ret_master_graph._seeds or ()
+        ret_paths = self.ret_master_graph._level_seeds(lv) or ()
         if not out_seeds or not ret_paths:
             return ()
         fid = self.fg.request.flight_id
@@ -873,7 +919,7 @@ class RoundTripZetaState:
             raw = Column(
                 flight_id=fid,
                 departure_step=out_route.departure_step,
-                level=0,
+                level=lv,
                 origin_lane_idx=out_route.origin_lane_idx,
                 dest_lane_idx=out_route.dest_lane_idx,
                 cell_path=out_route.cell_path,
@@ -886,13 +932,17 @@ class RoundTripZetaState:
             canon = self.canonical_column(raw, model)
             if canon is not None:
                 cols.append(canon)
-        cols.sort(key=lambda c: (c.delay_s, c.cell_path, c.return_cell_path))
+        cols.sort(key=lambda c: (c.delay_s, c.level, c.cell_path, c.return_cell_path))
         return tuple(cols)
 
     def shift_seed_column(
         self, base_col: Column, delta_steps: int, model: CostModel,
     ) -> Column | None:
         """Shift a round-trip seed forward by ``delta_steps`` preserving return pad slack."""
+        if self.substates is not None:
+            if not (0 <= base_col.level < len(self.substates)):
+                return None
+            return self.substates[base_col.level].shift_seed_column(base_col, delta_steps, model)
         if base_col.return_departure_step is None:
             return None
         out_route = _out_route_from_column(base_col)
@@ -917,27 +967,32 @@ class RoundTripZetaState:
 
     def out_takeoff_rows(self, dep1: int) -> frozenset[RowKey]:
         """Return cached reservation rows claimed by the outbound takeoff at ``dep1``."""
+        assert self.level is not None
         rows = self._out_takeoff_rows_cache.get(dep1)
         if rows is None:
-            rows = self.out_graph.rows(self.out_graph.endpoint(True, dep1 * self.dt_s))
+            rows = self.out_graph.rows(self.out_graph.endpoint(True, dep1 * self.dt_s, self.level))
             self._out_takeoff_rows_cache[dep1] = rows
         return rows
 
     def ret_takeoff_rows(self, d2: int) -> frozenset[RowKey]:
         """Return cached reservation rows claimed by the return customer-pad takeoff at ``d2``."""
+        assert self.level is not None
         rows = self._ret_takeoff_rows_cache.get(d2)
         if rows is None:
             rows = self.ret_master_graph.rows(
-                self.ret_master_graph.endpoint(True, d2 * self.dt_s)
+                self.ret_master_graph.endpoint(True, d2 * self.dt_s, self.level)
             )
             self._ret_takeoff_rows_cache[d2] = rows
         return rows
 
     def ret_land_rows(self, arr_s: float) -> frozenset[RowKey]:
         """Return cached reservation rows claimed by the return landing cylinder at ``arr_s``."""
+        assert self.level is not None
         rows = self._ret_land_rows_cache.get(arr_s)
         if rows is None:
-            rows = self.ret_master_graph.rows(self.ret_master_graph.endpoint(False, arr_s))
+            rows = self.ret_master_graph.rows(
+                self.ret_master_graph.endpoint(False, arr_s, self.level)
+            )
             self._ret_land_rows_cache[arr_s] = rows
         return rows
 
@@ -966,6 +1021,7 @@ class RoundTripZetaState:
             return cached
         hi_d2 = min(self.max_d2, rb + self.fg.max_ground_steps)
         sub_fg = self._return_window(self.ret_master_graph.fg, rb, hi_d2)
+        assert self.level is not None
         sub = _ReturnHoldGraph(
             sub_fg,
             sub_fg._cfg,
@@ -974,6 +1030,7 @@ class RoundTripZetaState:
             rb=rb,
             dwell_shape=self.dwell_shape,
             dwell_cells=self.dwell_spatial_cells,
+            active_levels=(self.level,),
         )
         _share_static_geometry(sub, self.ret_master_graph)
         self._ret_hold_subgraphs[rb] = sub
@@ -1001,12 +1058,20 @@ class _LegSearches:
     """
 
     def __init__(
-        self, rt: RoundTripZetaState, params: ColGenParams, deadline: float | None,
+        self,
+        rt: RoundTripZetaState,
+        params: ColGenParams,
+        deadline: float | None,
+        *,
+        max_expansions_override: int | None = None,
     ) -> None:
         """Start a fresh budget without clearing any graph caches."""
         self.rt = rt
         self.params = params
         self.deadline = deadline
+        self.max_expansions = (
+            rt.options.max_expansions if max_expansions_override is None else max_expansions_override
+        )
         self.values: dict[str, int | float] = {
             name: 0.0 if name.endswith(("_s", "_mass")) else 0
             for name in (*_SUMMED_SEARCH_COUNTERS, *_MAX_SEARCH_COUNTERS)
@@ -1015,7 +1080,7 @@ class _LegSearches:
     @property
     def remaining(self) -> int | None:
         """Count only priced expansions against the per-flight limit."""
-        limit = self.rt.options.max_expansions
+        limit = self.max_expansions
         return None if limit is None else int(limit) - int(self.values["expanded"])
 
     def run(
@@ -1089,9 +1154,16 @@ class _LegSearches:
             )
         finally:
             leg_graph.options, leg_graph.fg = saved_opt, saved_fg
-        if leg_graph is rt.out_turn_graph and rt.out_graph._seeds is None:
+        assert rt.level is not None
+        if (
+            leg_graph is rt.out_turn_graph
+            and rt.out_graph._level_seeds(rt.level) is None
+            and rt.out_turn_graph._level_seeds(rt.level) is not None
+        ):
             # A worker can receive a stolen flight before its nominal seeds.
-            rt.out_graph._seeds = rt.out_turn_graph._seeds
+            rt.out_graph._set_level_seeds(
+                rt.level, rt.out_turn_graph._level_seeds(rt.level) or (),
+            )
         elif isinstance(leg_graph, _ReturnHoldGraph):
             _propagate_static_geometry(leg_graph, rt.ret_master_graph)
             rt.enforce_hold_row_budget()
@@ -1221,6 +1293,147 @@ def price_round_trip_zeta(
     """
     from .zeta import ZetaPricingResult
 
+    if rt.substates is None:
+        res, _raw_lb = _price_round_trip_zeta_level(
+            graph,
+            rt,
+            duals,
+            pi_f,
+            params,
+            known_columns=known_columns,
+            forbidden_rows=forbidden_rows,
+            deadline=deadline,
+        )
+        return res
+
+    started = time.perf_counter()
+    if not math.isfinite(pi_f):
+        raise ValueError("flight dual must be finite")
+    margin = params.M - pi_f
+    early_return = bool(rt.options.early_return)
+    agg: dict[str, int | float] = {
+        name: 0.0 if name.endswith(("_s", "_mass")) else 0
+        for name in (*_SUMMED_SEARCH_COUNTERS, *_MAX_SEARCH_COUNTERS)
+    }
+    best_col: Column | None = None
+    best_cost = math.inf
+    best_rc = -math.inf
+    global_lb = math.inf
+    global_merge_err = 0.0
+    all_complete = True
+    exit_reason = ""
+    remaining_exp = rt.options.max_expansions
+
+    for sub in rt.substates:
+        assert sub.level is not None
+        known_lv = tuple(c for c in known_columns if c.level == sub.level)
+        sub_res, sub_raw_lb = _price_round_trip_zeta_level(
+            graph,
+            sub,
+            duals,
+            pi_f,
+            params,
+            known_columns=known_lv,
+            forbidden_rows=forbidden_rows,
+            deadline=deadline,
+            prior_best_cost=best_cost,
+            prior_best_rc=best_rc,
+            max_expansions_override=remaining_exp,
+        )
+        for name in _SUMMED_SEARCH_COUNTERS:
+            agg[name] += getattr(sub_res, name)
+        for name in _MAX_SEARCH_COUNTERS:
+            agg[name] = max(agg[name], getattr(sub_res, name))
+        if remaining_exp is not None:
+            remaining_exp = max(0, remaining_exp - sub_res.expanded)
+        if sub_res.merge_error_bound > global_merge_err:
+            global_merge_err = sub_res.merge_error_bound
+        if sub_raw_lb < global_lb:
+            global_lb = sub_raw_lb
+        if sub_res.column is not None:
+            sub_total = margin - sub_res.reduced_cost
+            if sub_total < best_cost - 1e-12 or (
+                abs(sub_total - best_cost) <= 1e-12 and sub_res.reduced_cost > best_rc
+            ):
+                best_col = sub_res.column
+                best_cost = sub_total
+                best_rc = sub_res.reduced_cost
+        if not sub_res.complete:
+            all_complete = False
+            if not exit_reason:
+                exit_reason = sub_res.reason
+        if sub_res.reason == "deadline":
+            return ZetaPricingResult(
+                column=best_col,
+                reduced_cost=best_rc,
+                upper_bound=math.inf,
+                complete=False,
+                reason="deadline",
+                wall_s=time.perf_counter() - started,
+                merge_error_bound=global_merge_err,
+                **agg,  # type: ignore[arg-type]
+            )
+        if early_return and sub_res.reason == "improving_column":
+            upper = max(best_rc, margin - min(global_lb, best_cost))
+            if global_merge_err > 0.0 and math.isfinite(upper):
+                upper = math.nextafter(upper + global_merge_err, math.inf)
+            return ZetaPricingResult(
+                column=best_col,
+                reduced_cost=best_rc,
+                upper_bound=upper,
+                complete=False,
+                reason="improving_column",
+                wall_s=time.perf_counter() - started,
+                merge_error_bound=global_merge_err,
+                **agg,  # type: ignore[arg-type]
+            )
+        if remaining_exp is not None and remaining_exp <= 0 and sub is not rt.substates[-1]:
+            all_complete = False
+            exit_reason = exit_reason or "search_cap"
+            global_lb = -math.inf
+            break
+
+    upper = max(best_rc, margin - min(global_lb, best_cost))
+    if global_merge_err > 0.0 and math.isfinite(upper):
+        upper = math.nextafter(upper + global_merge_err, math.inf)
+    if all_complete:
+        if best_col is not None:
+            reason = "no_improvement" if (early_return and upper <= params.epsilon + 1e-9) else "optimal"
+        else:
+            reason = "no_improvement" if early_return else "infeasible"
+    else:
+        reason = exit_reason or "decomposition_gap"
+    return ZetaPricingResult(
+        column=best_col,
+        reduced_cost=best_rc,
+        upper_bound=upper,
+        complete=all_complete,
+        reason=reason,
+        wall_s=time.perf_counter() - started,
+        merge_error_bound=global_merge_err,
+        **agg,  # type: ignore[arg-type]
+    )
+
+
+def _price_round_trip_zeta_level(
+    graph: RouteGraph,
+    rt: RoundTripZetaState,
+    duals: Mapping[RowKey, float],
+    pi_f: float,
+    params: ColGenParams,
+    *,
+    known_columns: Sequence[Column] = (),
+    forbidden_rows: AbstractSet[RowKey] = frozenset(),
+    deadline: float | None = None,
+    prior_best_cost: float = math.inf,
+    prior_best_rc: float = -math.inf,
+    max_expansions_override: int | None = None,
+) -> tuple[ZetaPricingResult, float]:
+    """Price one fixed cruise level of a round-trip flight with 2-leg Zeta* searches."""
+    from .zeta import ZetaPricingResult
+
+    assert rt.level is not None
+    lv = rt.level
     started = time.perf_counter()
     if not math.isfinite(pi_f):
         raise ValueError("flight dual must be finite")
@@ -1229,7 +1442,7 @@ def price_round_trip_zeta(
     model = cost_model(rt.cfg, params)
     margin = params.M - pi_f
     early_return = bool(rt.options.early_return)
-    legs = _LegSearches(rt, params, deadline)
+    legs = _LegSearches(rt, params, deadline, max_expansions_override=max_expansions_override)
 
     best_col: Column | None = None
     best_cost = math.inf
@@ -1296,15 +1509,18 @@ def price_round_trip_zeta(
     inc_started = time.perf_counter()
     for col in known_columns:
         if deadline is not None and time.perf_counter() >= deadline:
-            return ZetaPricingResult(
-                best_col,
-                best_rc,
-                math.inf,
-                False,
-                "deadline",
-                0,
-                0,
-                time.perf_counter() - started,
+            return (
+                ZetaPricingResult(
+                    best_col,
+                    best_rc,
+                    math.inf,
+                    False,
+                    "deadline",
+                    0,
+                    0,
+                    time.perf_counter() - started,
+                ),
+                -math.inf,
             )
         _consider_column(col, is_known=True)
     if best_col is None:
@@ -1330,7 +1546,7 @@ def price_round_trip_zeta(
     def _build_result(
         reason: str, lower_bound: float = -math.inf, merge_err: float = 0.0,
         *, complete: bool = False,
-    ) -> ZetaPricingResult:
+    ) -> tuple[ZetaPricingResult, float]:
         """Report the best column, its pricing certificate, and work across both legs."""
         if (
             hasattr(rt.out_turn_graph, "_forward_topology")
@@ -1338,15 +1554,18 @@ def price_round_trip_zeta(
             or hasattr(rt.ret_master_graph, "_forward_topology")
         ):
             graph._rt_topology_built = True  # type: ignore[attr-defined]
-        return ZetaPricingResult(
-            column=best_col,
-            reduced_cost=best_rc,
-            upper_bound=_upper_bound(lower_bound, merge_err),
-            complete=complete,
-            reason=reason,
-            wall_s=time.perf_counter() - started,
-            merge_error_bound=merge_err,
-            **legs.values,  # type: ignore[arg-type]
+        return (
+            ZetaPricingResult(
+                column=best_col,
+                reduced_cost=best_rc,
+                upper_bound=_upper_bound(lower_bound, merge_err),
+                complete=complete,
+                reason=reason,
+                wall_s=time.perf_counter() - started,
+                merge_error_bound=merge_err,
+                **legs.values,  # type: ignore[arg-type]
+            ),
+            min(lower_bound, best_cost),
         )
 
     if deadline is not None and time.perf_counter() >= deadline:
@@ -1402,25 +1621,27 @@ def price_round_trip_zeta(
         """Check whether ``raw_lb`` (with ``m_err``) closes the search certificate."""
         # Closing a certificate tests the remaining search space before taking
         # the maximum with the incumbent. Merging may leave that test undecided.
-        rem_no_merge = margin - min(raw_lb, best_cost)
+        eff_best_cost = min(best_cost, prior_best_cost)
+        eff_best_rc = max(best_rc, prior_best_rc)
+        rem_no_merge = margin - min(raw_lb, eff_best_cost)
         rem_with_merge = (
             math.nextafter(rem_no_merge + m_err, math.inf) if m_err > 0.0 else rem_no_merge
         )
         if early_return and not _has_new_improver():
-            if max(best_rc, rem_with_merge) <= params.epsilon + 1e-9:
+            if max(eff_best_rc, rem_with_merge) <= params.epsilon + 1e-9:
                 return True, "no_improvement"
-            if m_err > 0.0 and max(best_rc, rem_no_merge) <= params.epsilon + 1e-9:
+            if m_err > 0.0 and max(eff_best_rc, rem_no_merge) <= params.epsilon + 1e-9:
                 return False, "merge_uncertainty"
-        if best_col is not None:
-            if rem_with_merge <= best_rc + 1e-7 + 1e-9:
+        if best_col is not None or math.isfinite(prior_best_cost):
+            if rem_with_merge <= eff_best_rc + 1e-7 + 1e-9:
                 return True, "optimal"
-            if m_err > 0.0 and rem_no_merge <= best_rc + 1e-7 + 1e-9:
+            if m_err > 0.0 and rem_no_merge <= eff_best_rc + 1e-7 + 1e-9:
                 return False, "merge_uncertainty"
         elif raw_lb == math.inf:
             return True, "no_improvement" if early_return else "infeasible"
         return False, ""
 
-    if rt.out_turn_graph._seeds is None and rt.out_graph._seeds is not None:
+    if rt.out_turn_graph._level_seeds(lv) is None and rt.out_graph._level_seeds(lv) is not None:
         _share_static_geometry(rt.out_turn_graph, rt.out_graph)
 
     out_neg_floor = math.fsum(v for v in duals_out_base.values() if v < 0.0)
@@ -1435,8 +1656,8 @@ def price_round_trip_zeta(
     free_entry = rt._free_ret_cache.get(model) if rt.static_walls_permanent else None
     if free_entry is None and rt.static_walls_permanent:
         seed_ret_one = [
-            Route(rt.fg.request.flight_id, rt.min_rb, 0, roi, rdi, rpath, 0.0)
-            for roi, rdi, rpath in (rt.ret_master_graph._seeds or ())[:4]
+            Route(rt.fg.request.flight_id, rt.min_rb, lv, roi, rdi, rpath, 0.0)
+            for roi, rdi, rpath in (rt.ret_master_graph._level_seeds(lv) or ())[:4]
         ]
         res_free = legs.run(
             rt.ret_master_graph,
@@ -1483,7 +1704,7 @@ def price_round_trip_zeta(
     else:
         search_a_hi = min(rt.max_d2, d2_free) if rt.static_walls_permanent else rt.max_d2
         tiny_wg = 1e-12
-        ret_zero_model = CostModel(ground_weight=tiny_wg, air_weight=model.air_weight)
+        ret_zero_model = replace(model, ground_weight=tiny_wg)
         ret0_wg_slack = tiny_wg * max(0, search_a_hi - rt.min_rb) * rt.dt_s
         all_known_ret = [
             r
@@ -1523,13 +1744,14 @@ def price_round_trip_zeta(
 
     def _ensure_out_seeds() -> tuple[tuple[int | None, int | None, tuple[Cell, ...]], ...]:
         """Materialize outbound nominal seeds once and share them across outbound graphs."""
-        if rt.out_graph._seeds is None:
-            if rt.out_turn_graph._seeds is not None:
-                rt.out_graph._seeds = rt.out_turn_graph._seeds
+        if rt.out_graph._level_seeds(lv) is None:
+            turn_seeds = rt.out_turn_graph._level_seeds(lv)
+            if turn_seeds is not None:
+                rt.out_graph._set_level_seeds(lv, turn_seeds)
             else:
                 rt.out_graph.seed_routes(model, deadline)
                 _share_static_geometry(rt.out_turn_graph, rt.out_graph)
-        return rt.out_graph._seeds or ()
+        return rt.out_graph._level_seeds(lv) or ()
 
     # Probe free-sky shifted seed if all known incumbents are heavily dual-penalized,
     # keeping Search B's root horizon tight without pre-empting cheaper spatial detours.
@@ -1542,7 +1764,7 @@ def price_round_trip_zeta(
         out_seeds_now = _ensure_out_seeds()
         if out_seeds_now:
             oi0, di0, path0 = out_seeds_now[0]
-            probe_out = Route(rt.fg.request.flight_id, d1_free, 0, oi0, di0, path0, 0.0)
+            probe_out = Route(rt.fg.request.flight_id, d1_free, lv, oi0, di0, path0, 0.0)
             t_probe = rt.outbound_timing(probe_out)
             if t_probe is not None and t_probe[2] <= rt.max_d2:
                 _try_compose(probe_out, replace(free_entry[2], departure_step=t_probe[2]))
@@ -1552,7 +1774,7 @@ def price_round_trip_zeta(
             _try_compose(out_r, ret0_route)
         d2_target = ret0_route.departure_step
         for oi, di, o_path in _ensure_out_seeds()[:2]:
-            base_r = Route(rt.fg.request.flight_id, rt.fg.base_step, 0, oi, di, o_path, 0.0)
+            base_r = Route(rt.fg.request.flight_id, rt.fg.base_step, lv, oi, di, o_path, 0.0)
             t0 = rt.outbound_timing(base_r)
             if t0 is None:
                 continue
@@ -1561,7 +1783,7 @@ def price_round_trip_zeta(
                 max(rt.fg.base_step, rt.fg.base_step + d2_target - t0[2]),
             )
             _try_compose(
-                Route(rt.fg.request.flight_id, dep1_cand, 0, oi, di, o_path, 0.0),
+                Route(rt.fg.request.flight_id, dep1_cand, lv, oi, di, o_path, 0.0),
                 ret0_route,
             )
 
@@ -1622,11 +1844,12 @@ def price_round_trip_zeta(
 
     def _active_eff_margin() -> float:
         """Return the active composite margin above which routes cannot improve."""
+        eff_best_cost = min(best_cost, prior_best_cost)
         if early_return:
-            return min(margin, best_cost) if _has_new_improver() else margin
-        return best_cost + params.epsilon if math.isfinite(best_cost) else math.inf
+            return min(margin, eff_best_cost) if _has_new_improver() else margin
+        return eff_best_cost + params.epsilon if math.isfinite(eff_best_cost) else math.inf
 
-    def _finalize_benders_exit(final_lb: float, final_err: float) -> ZetaPricingResult:
+    def _finalize_benders_exit(final_lb: float, final_err: float) -> tuple[ZetaPricingResult, float]:
         """Select the exact completion flag and reason for the achieved global bound."""
         closed, reason = _bound_closes(final_lb, final_err)
         if not reason:
@@ -1882,7 +2105,7 @@ def price_round_trip_zeta(
         max_hold = min(rt.fg.max_ground_steps, max(0, s1_budget))
         land_pad_span = max(1, int(math.ceil((float(rt.cfg.hover_time_s) + 20.0) / rt.dt_s)))
         for oi0, di0, path0 in out_seeds_probe[:2]:
-            base_out0 = Route(rt.fg.request.flight_id, rt.fg.base_step, 0, oi0, di0, path0, 0.0)
+            base_out0 = Route(rt.fg.request.flight_id, rt.fg.base_step, lv, oi0, di0, path0, 0.0)
             t_base0 = rt.outbound_timing(base_out0)
             if t_base0 is None:
                 continue
@@ -1964,7 +2187,7 @@ def price_round_trip_zeta(
             cand_pairs.sort()
             for _est, dep1_s, d2_s in cand_pairs[:4]:
                 _try_compose(
-                    Route(rt.fg.request.flight_id, dep1_s, 0, oi0, di0, path0, 0.0),
+                    Route(rt.fg.request.flight_id, dep1_s, lv, oi0, di0, path0, 0.0),
                     replace(ret_tmpl, departure_step=d2_s),
                 )
                 if early_return and _has_new_improver():

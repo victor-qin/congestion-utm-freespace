@@ -26,7 +26,7 @@ import numpy as np
 
 from ...config import SimConfig
 from ...types import FlightRequest, as_terminal
-from .objective import DELAY_MODEL, CostModel, cost_model
+from .objective import DELAY_MODEL, CostModel, cost_model, level_altitude_s
 from .network import (
     FlightGraph,
     FlightGraphInfeasible,
@@ -389,6 +389,7 @@ def _retime_column(
             ground_s=(departure_step - graph.base_step) * cfg.dt_s,
             air_hold_s=air_hold_s,
             air_detour_s=air_detour_s,
+            altitude_s=level_altitude_s(cfg, column.level),
         )
     )
     shifted = replace(
@@ -479,7 +480,7 @@ def _add_departure_ladder(
             assert seed.return_departure_step is not None
             new_ret_dep = seed.return_departure_step + delta
             new_arr_1 = graph.outbound_arrival_step(
-                step, seed.origin_lane_idx, len(seed.cell_path) - 1
+                step, seed.origin_lane_idx, len(seed.cell_path) - 1, seed.level
             )
             new_ret_base = graph.return_base_step(new_arr_1, seed.level)
             if not new_ret_base <= new_ret_dep <= new_ret_base + max_ground_steps:
@@ -563,7 +564,8 @@ def _initial_feasible_selection(
             if candidate.is_round_trip:
                 assert candidate.return_departure_step is not None
                 arr_1 = graph.outbound_arrival_step(
-                    departure_step, candidate.origin_lane_idx, len(candidate.cell_path) - 1
+                    departure_step, candidate.origin_lane_idx, len(candidate.cell_path) - 1,
+                    candidate.level,
                 )
                 ret_base = graph.return_base_step(arr_1, candidate.level)
                 if not ret_base <= candidate.return_departure_step <= ret_base + max_ground_steps:
@@ -1466,6 +1468,11 @@ class ColGenSolver:
         # graph must see the identical wall catalogue, so snapshot it once.
         if not params.seed_nominal_routes and not any((seed_columns or {}).values()):
             raise ValueError("seed_nominal_routes=False requires non-empty seed_columns")
+        if params.pricing_device == "gpu" and cfg.n_levels != 1:
+            raise NotImplementedError(
+                "GPU colgen pricing currently supports a single flight level; "
+                "use pricing_device='cpu'"
+            )
         if params.pricing_device == "gpu" and any(
             request.return_to_origin for request in ordered_requests
         ):

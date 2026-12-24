@@ -277,8 +277,8 @@ def _spatial_key(column: Column) -> tuple[Any, ...]:
     """Ignore departure shifts and redundant forward-collinear waypoint knots on each leg."""
     out_corners = corners_spatial_key(column.cell_path)
     if not column.is_round_trip:
-        return column.flight_id, out_corners
-    return column.flight_id, out_corners, corners_spatial_key(column.return_cell_path)
+        return column.flight_id, column.level, out_corners
+    return column.flight_id, column.level, out_corners, corners_spatial_key(column.return_cell_path)
 
 
 def tighten_zeta_options(

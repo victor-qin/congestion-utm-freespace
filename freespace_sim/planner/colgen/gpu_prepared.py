@@ -119,6 +119,8 @@ def prepare_flight(
         check()
         if p.cfg != p.graph._cfg or not math.isfinite(p.pi_f):
             raise ValueError("Pricing needs the graph's configuration and a finite flight dual")
+        if len(p.graph.levels) != 1:
+            raise PreparationStopped("unsupported")
         if not all(math.isfinite(w) and w >= 0 for w in (model.ground_weight, model.air_weight)):
             raise ValueError("Certified bounds require finite nonnegative objective weights")
         result.negative = summary_for(view, check).negative

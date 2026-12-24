@@ -339,16 +339,14 @@ def test_zeta_reads_only_reservations_its_routes_could_touch(monkeypatch) -> Non
 
 
 @pytest.mark.parametrize("setting", [
-    "flight_levels_m", "terminal_airspace_always_active", "fixed_exit_lanes",
+    "terminal_airspace_always_active", "fixed_exit_lanes",
 ])
 def test_zeta_refuses_unsupported_setups_before_any_work(setting: str, monkeypatch) -> None:
-    """Multi-level worlds, and hub legs without permanent walls or fixed lanes, fail fast."""
-    from experiments.run import _execute, parse_args
+    """Hub legs without permanent walls or fixed lanes fail fast."""
     from freespace_sim.planner.zeta import planner as zeta_planner
 
     overrides = {"terminal_airspace_always_active": True, "fixed_exit_lanes": True}
-    overrides.update({"flight_levels_m": (85.0, 100.0)} if setting == "flight_levels_m"
-                     else {setting: False})
+    overrides[setting] = False
     cfg = _config(**overrides)
     hub = Terminal("hub", capacity=2, radius=180.0)
     request = FlightRequest(1, vec(0, 0, 0), vec(720, 0, 0), 0.0, origin_terminal=hub)
@@ -359,9 +357,30 @@ def test_zeta_refuses_unsupported_setups_before_any_work(setting: str, monkeypat
     monkeypatch.setattr(zeta_planner, "build_flight_graph", no_work)
     with pytest.raises(NotImplementedError, match=f"zeta planner.*{setting}"):
         get_planner("zeta", _params()).plan(request, ReservationLedger(cfg), cfg)
-    if setting == "flight_levels_m":
-        with pytest.raises(NotImplementedError, match="zeta planner.*flight_levels_m"):
-            _execute(parse_args(["--scenario", "metro_uniform", "--planner", "zeta"]))
+
+
+def test_zeta_multi_level_separates_crossing_flights_cleanly() -> None:
+    """Standalone Zeta climbs one crossing flight to another cruise level with zero conflicts."""
+    from freespace_sim import verify
+
+    cfg = _config(
+        flight_levels_m=(30.0, 70.0, 110.0),
+        airspace_ceiling_m=125.0,
+        cost_altitude_change_per_s=0.05,
+    )
+    requests = [
+        FlightRequest(1, vec(-480, 0, 0), vec(480, 0, 0), 0.0),
+        FlightRequest(2, vec(0, -480, 0), vec(0, 480, 0), 0.0),
+    ]
+    res = run(cfg, requests=requests, progress=False, planner_params=_params())
+    assert res.verified and len(res.accepted) == 2
+    assert verify.find_interflight_conflict(res.intents, cfg) is None
+    cruise_zs = {
+        round(float(intent.centerline[len(intent.centerline) // 2][0][2]), 3)
+        for intent in res.accepted
+    }
+    assert len(cruise_zs) == 2
+    assert all(intent.ground_delay_s == 0.0 for intent in res.accepted)
 
 
 def test_zeta_first_native_build_does_not_spend_a_short_leg_budget(monkeypatch) -> None:

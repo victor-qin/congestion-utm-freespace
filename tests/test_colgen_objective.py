@@ -396,3 +396,92 @@ def test_endpoint_claims_cache_is_bounded():
     assert pricing._endpoint_claims(
         graph, cfg, origin=True, step=0, timing_steps=0
     ) == pricing._endpoint_claims_uncached(graph, cfg, origin=True, step=0, timing_steps=0)
+
+
+def test_level_altitude_cost_matches_intent_cost_and_preserves_level_zero():
+    """Excess altitude seconds match ``intent_cost`` for single-leg and round-trip columns."""
+    from freespace_sim.planner.colgen.objective import level_altitude_s
+    from freespace_sim.planner.colgen.translate import Column, column_to_intent
+
+    cfg = _cfg(
+        flight_levels_m=(30.0, 70.0, 110.0),
+        airspace_ceiling_m=125.0,
+        cost_altitude_change_per_s=0.25,
+    )
+    params_cost = ColGenParams(solver="highs", objective="total_cost", max_air_overrun_hops=2)
+    params_delay = ColGenParams(solver="highs", objective="total_delay", max_air_overrun_hops=2)
+    m_cost = cost_model(cfg, params_cost)
+    m_delay = cost_model(cfg, params_delay)
+
+    assert level_altitude_s(cfg, 0) == 0.0
+    assert level_altitude_s(cfg, 2, legs=2) == pytest.approx(2.0 * level_altitude_s(cfg, 2))
+    assert level_altitude_s(cfg, 2) > level_altitude_s(cfg, 1) > 0.0
+    # Level 0 must keep exact bit-identity without adding a spurious float term.
+    assert m_cost.evaluate(ground_s=8.0, air_hold_s=4.0, air_detour_s=2.0, altitude_s=0.0) == (
+        m_cost.evaluate(ground_s=8.0, air_hold_s=4.0, air_detour_s=2.0)
+    )
+    assert m_cost.altitude_per_s == pytest.approx(0.25)
+    assert m_delay.altitude_per_s == pytest.approx(m_delay.air_weight)
+
+    origin, dest = _point((0, 0), cfg), _point((2, 0), cfg)
+    req_ow = FlightRequest(1, origin, dest, 0.0, 0.0)
+    fg_ow = build_flight_graph(req_ow, cfg, (), params_cost)
+    base_seed = seed_column(fg_ow, cfg)
+    for lv in range(cfg.n_levels):
+        col = Column(
+            base_seed.flight_id,
+            base_seed.departure_step + 1,
+            lv,
+            base_seed.origin_lane_idx,
+            base_seed.dest_lane_idx,
+            base_seed.cell_path,
+            0.0,
+        )
+        intent = column_to_intent(col, req_ow, cfg)
+        assert intent.accepted
+        alt_s = level_altitude_s(cfg, lv, legs=1)
+        for model in (m_cost, m_delay):
+            assert model.evaluate(ground_s=cfg.dt_s, altitude_s=alt_s) == pytest.approx(
+                model.intent_cost(intent, cfg), abs=1e-9,
+            )
+
+    req_rt = FlightRequest(2, origin, dest, 0.0, 0.0, return_to_origin=True, turnaround_s=8.0)
+    fg_rt = build_flight_graph(req_rt, cfg, (), params_cost)
+    rt_seed = seed_column(fg_rt, cfg)
+    for lv in range(cfg.n_levels):
+        out_col = Column(
+            rt_seed.flight_id,
+            rt_seed.departure_step,
+            lv,
+            rt_seed.origin_lane_idx,
+            rt_seed.dest_lane_idx,
+            rt_seed.cell_path,
+            0.0,
+        )
+        out_intent = column_to_intent(
+            out_col,
+            FlightRequest(2, origin, dest, 0.0, 0.0),
+            cfg,
+        )
+        landed_s = float(max(v.t_end for v in out_intent.volumes))
+        ret_dep = math.ceil((landed_s + 8.0) / cfg.dt_s)
+        col_rt = Column(
+            rt_seed.flight_id,
+            rt_seed.departure_step,
+            lv,
+            rt_seed.origin_lane_idx,
+            rt_seed.dest_lane_idx,
+            rt_seed.cell_path,
+            0.0,
+            return_departure_step=ret_dep,
+            return_origin_lane_idx=rt_seed.return_origin_lane_idx,
+            return_dest_lane_idx=rt_seed.return_dest_lane_idx,
+            return_cell_path=rt_seed.return_cell_path,
+        )
+        intent_rt = column_to_intent(col_rt, req_rt, cfg)
+        assert intent_rt.accepted
+        alt_rt_s = level_altitude_s(cfg, lv, legs=2)
+        for model in (m_cost, m_delay):
+            assert model.evaluate(ground_s=0.0, altitude_s=alt_rt_s) == pytest.approx(
+                model.intent_cost(intent_rt, cfg), abs=1e-9,
+            )

@@ -232,9 +232,11 @@ def goal_directed_bootstrap(
                  else dp_prepare.prepare_forbidden(forbidden_rows, fg, rows, topology))
     if forbidden.n_unmapped:
         return decline("unmapped forbidden rows")
-    destinations = pricing._destination_options(fg)
+    fg_level = fg.for_level(topology.level)
+    destinations = pricing._destination_options(fg_level)
     certify = pricing._sink_certifier(
         fg, duals, pi_f, cfg, benefit, forbidden_rows, model, deadline=deadline,
+        level=topology.level,
     )
     offsets = duals.offsets
     recent_depth = max(2, offsets[1] - offsets[0])

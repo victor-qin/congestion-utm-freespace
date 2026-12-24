@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 
+from ..route_cost import level_altitude_s
 from ..route_domain import RowKey
 from .model import SearchSettings
 from .model import Route
@@ -375,9 +376,11 @@ def search_compact(
     max_ctx: cython.Py_ssize_t = max(
         1,
         max(0, fg.latest_departure_step - fg.base_step + 1)
+        * max(1, len(graph.active_levels))
         * max(1, len(graph.origins))
         * max(1, len(graph.destinations)),
     )
+    ctx_level: cython.longlong[::1] = memoryview(np.zeros(max_ctx, dtype=np.int64))
     ctx_goal_idx: cython.longlong[::1] = memoryview(np.empty(max_ctx, dtype=np.int64))
     ctx_goal_node: cython.longlong[::1] = memoryview(np.empty(max_ctx, dtype=np.int64))
     ctx_ground: cython.double[::1] = memoryview(np.empty(max_ctx, dtype=np.float64))
@@ -599,10 +602,13 @@ def search_compact(
     def check_destination(label: int, *, queued: bool = False) -> None:
         """Rebuild and validate the sink with the same canonical claims at insertion and pop."""
         context = labels.int_view[2, label]
+        c_idx: cython.Py_ssize_t = context
+        lv = int(ctx_level[c_idx])
         stamp: float = labels.float_view[0, label]
-        sink_entry = sink_cache.get(stamp)
+        sink_key = (stamp, lv)
+        sink_entry = sink_cache.get(sink_key)
         if sink_entry is None:
-            sink_rows = graph.rows(graph.endpoint(False, stamp))
+            sink_rows = graph.rows(graph.endpoint(False, stamp, lv))
             sink_blocked = not sink_rows.isdisjoint(forbidden_rows)
             cutoff = stamp - max(0.0, cfg.time_buffer_s)
             sink_priced = tuple(table.ids[row] for row in sink_rows if row in prices)
@@ -612,7 +618,7 @@ def search_compact(
                 and (not graph.options.expire_history or row_ends[rid] > cutoff)
             )
             sink_entry = (sink_blocked, sink_priced, sink_live_pos)
-            sink_cache[stamp] = sink_entry
+            sink_cache[sink_key] = sink_entry
         sink_blocked, sink_priced, sink_live_pos = sink_entry
         if sink_blocked:
             if queued:
@@ -645,7 +651,7 @@ def search_compact(
                 return
         dep, oi, di, _goal, _ground, _fold = contexts[context]
         path = labels.path(label, cells)
-        column = Route(fg.request.flight_id, dep, 0, oi, di, path, 0.0)
+        column = Route(fg.request.flight_id, dep, lv, oi, di, path, 0.0)
         canonical = graph.canonical_route(column, model)
         if canonical is None:
             if queued:
@@ -929,15 +935,19 @@ def search_compact(
             scans[label] = tuple(sorted(candidates, key=lambda candidate: candidate[0]))
         push_scan(label, start)
 
-    def prepared_edge(node: int, target: int, first: bool, terminal: bool) -> tuple | None:
+    def prepared_edge(node: int, target: int, first: bool, terminal: bool, lv: int) -> tuple | None:
         """Prepare only requested static edges and only spatial groups relevant to this call."""
         nonlocal edge_evaluations
         edge_evaluations += 1
-        key = node, target, first, terminal
+        key = (node, target, first, terminal, lv)
         if key in edge_cache:
             return edge_cache[key]
         if key not in geometry:
-            parts = graph.parts(cells[node], cells[target], first, terminal)
+            parts = (
+                graph.parts(cells[node], cells[target], first, terminal)
+                if lv == 0
+                else graph.parts(cells[node], cells[target], first, terminal, lv)
+            )
             geometry[key] = None if parts is None else (
                 np.array([part.duration for part in parts]),
                 np.array([part.length for part in parts]),
@@ -990,15 +1000,17 @@ def search_compact(
         roles = (False,)
         if target == ctx_goal_node[context]:
             roles = (True, False)
+        c_idx_e: cython.Py_ssize_t = context
+        lv = int(ctx_level[c_idx_e])
         for terminal in roles:
-            data = prepared_edge(node, target, first, terminal)
+            data = prepared_edge(node, target, first, terminal, lv)
             if data is None:
                 continue
             durations, lengths, offsets, spaces, canonical_increment, duration_key = data
             absolute_times = graph.options.arrival_snap_s > 0.0
             cached = None
             if cache_budget:
-                timed_key = node, target, first, terminal, stamp
+                timed_key = (node, target, first, terminal, stamp, lv)
                 cached = timed_cache.get(timed_key)
             if cached is not None:
                 cache_hits += 1
@@ -1216,45 +1228,55 @@ def search_compact(
         for dep in range(fg.base_step, fg.latest_departure_step + 1):
             if deadline is not None and time.perf_counter() >= deadline:
                 return finish(False, "deadline", global_floor)
-            ground = model.ground_weight * ((dep - fg.base_step) * cfg.dt_s)
+            ground_s = (dep - fg.base_step) * cfg.dt_s
+            ground_only = model.evaluate(ground_s=ground_s)
             # Even granting every negative row price cannot rescue this or a later departure.
             if (
-                _zeta_price_floor(ground, 0.0, negative, price_error, tol)  # noqa: F821
+                _zeta_price_floor(ground_only, 0.0, negative, price_error, tol)  # noqa: F821
                 if _native_loop
-                else price_floor(ground, 0.0, negative, price_error, tol)
+                else price_floor(ground_only, 0.0, negative, price_error, tol)
             ) >= limit:
                 break
-            origin_rows = graph.rows(graph.endpoint(True, dep * cfg.dt_s))
-            if not origin_rows.isdisjoint(forbidden_rows):
-                continue
-            paid = np.asarray(sorted(table.ids[row] for row in origin_rows if row in prices), dtype=np.int64)
-            positive = math.fsum(prices[row] for row in origin_rows if prices.get(row, 0.0) > 0.0)
-            for oi, start, lane_steps in graph.origins:
-                for di, goal in graph.destinations:
-                    if topology is not None and not topology.reaches(cell_ids[goal])[cell_ids[start]]:
-                        continue
-                    remaining = (math.dist(graph.point(start), graph.point(goal))
-                                 if lattice_bound is None else lattice_bound.remaining(start, goal))
-                    if remaining > graph.max_length + 1e-7:
-                        continue
-                    context = len(contexts)
-                    fold_len = graph.fold_length(oi, di)
-                    contexts.append((dep, oi, di, goal, ground, fold_len))
-                    ctx_goal_idx[context] = goal_to_gidx[goal]
-                    ctx_goal_node[context] = cell_ids[goal]
-                    ctx_ground[context] = ground
-                    ctx_has_fold[context] = 0 if fold_len is None else 1
-                    ctx_fold[context] = 0.0 if fold_len is None else float(fold_len)
-                    margin_val = None if history_guard is None else history_guard.margin(oi, di)
-                    ctx_has_margin[context] = 0 if margin_val is None else 1
-                    ctx_margin[context] = 0.0 if margin_val is None else float(margin_val)
-                    stamp = (dep + fg.takeoff_steps[0] + lane_steps) * cfg.dt_s
-                    floor = bound(context, 0.0, remaining, positive)
-                    if floor < limit:
-                        enqueue(cell_ids[start], -1, context, paid, 0, False, True,
-                                stamp, 0.0, positive, floor)
-                        if graph.options.max_labels is not None and generated >= graph.options.max_labels:
-                            return finish(False, "search_cap", global_floor)
+            for lv in graph.active_levels:
+                base_cost = model.evaluate(ground_s=ground_s, altitude_s=level_altitude_s(cfg, lv))
+                if (
+                    _zeta_price_floor(base_cost, 0.0, negative, price_error, tol)  # noqa: F821
+                    if _native_loop
+                    else price_floor(base_cost, 0.0, negative, price_error, tol)
+                ) >= limit:
+                    continue
+                origin_rows = graph.rows(graph.endpoint(True, dep * cfg.dt_s, lv))
+                if not origin_rows.isdisjoint(forbidden_rows):
+                    continue
+                paid = np.asarray(sorted(table.ids[row] for row in origin_rows if row in prices), dtype=np.int64)
+                positive = math.fsum(prices[row] for row in origin_rows if prices.get(row, 0.0) > 0.0)
+                for oi, start, lane_steps in graph.origins:
+                    for di, goal in graph.destinations:
+                        if topology is not None and not topology.reaches(cell_ids[goal])[cell_ids[start]]:
+                            continue
+                        remaining = (math.dist(graph.point(start), graph.point(goal))
+                                     if lattice_bound is None else lattice_bound.remaining(start, goal))
+                        if remaining > graph.max_length + 1e-7:
+                            continue
+                        context = len(contexts)
+                        fold_len = graph.fold_length(oi, di)
+                        contexts.append((dep, oi, di, goal, base_cost, fold_len))
+                        ctx_level[context] = lv
+                        ctx_goal_idx[context] = goal_to_gidx[goal]
+                        ctx_goal_node[context] = cell_ids[goal]
+                        ctx_ground[context] = base_cost
+                        ctx_has_fold[context] = 0 if fold_len is None else 1
+                        ctx_fold[context] = 0.0 if fold_len is None else float(fold_len)
+                        margin_val = None if history_guard is None else history_guard.margin(oi, di)
+                        ctx_has_margin[context] = 0 if margin_val is None else 1
+                        ctx_margin[context] = 0.0 if margin_val is None else float(margin_val)
+                        stamp = (dep + fg.takeoff_steps[lv] + lane_steps) * cfg.dt_s
+                        floor = bound(context, 0.0, remaining, positive)
+                        if floor < limit:
+                            enqueue(cell_ids[start], -1, context, paid, 0, False, True,
+                                    stamp, 0.0, positive, floor)
+                            if graph.options.max_labels is not None and generated >= graph.options.max_labels:
+                                return finish(False, "search_cap", global_floor)
 
         break_floor: cython.double = math.inf
         while ((nqueue if queue_is_native else queue)

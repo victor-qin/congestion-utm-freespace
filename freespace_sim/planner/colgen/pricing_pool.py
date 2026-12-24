@@ -1284,6 +1284,11 @@ def price_sweep(
     ):
         raise ValueError("pricing pool does not match the current request/config/catalog snapshot")
     if params.pricing_device == "gpu":
+        if cfg.n_levels != 1:
+            raise NotImplementedError(
+                "GPU colgen pricing currently supports a single flight level; "
+                "use pricing_device='cpu'"
+            )
         if any(getattr(graph, "return_graph", None) is not None for graph in graphs.values()):
             raise NotImplementedError(
                 "GPU colgen pricing does not yet support round-trip itineraries; use pricing_device='cpu'"

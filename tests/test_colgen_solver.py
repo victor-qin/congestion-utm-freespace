@@ -2494,11 +2494,70 @@ def test_dual_selection_refuses_a_highs_master_and_a_second_rule():
         _params(min_price_duals=True, min_norm_duals=True)
 
 
-def test_single_level_guard():
-    cfg = replace(_cfg(), flight_levels_m=(30.0, 70.0, 110.0))
-    request = _request(1, (-2, 0), (2, 0), cfg)
-    with pytest.raises(NotImplementedError, match="single flight level"):
-        ColGenSolver().solve([request], cfg, (), _params())
+@pytest.mark.parametrize(
+    "levels,corridor_height_m",
+    [
+        ((30.0, 70.0, 110.0), 10.0),
+        ((70.0, 85.0, 100.0, 115.0), 14.0),
+    ],
+)
+def test_multi_level_separates_crossing_flights_and_enforces_pad_contention(
+    levels: tuple[float, ...],
+    corridor_height_m: float,
+):
+    """Crossing flows separate vertically with zero ledger conflicts; customer pads still serialize."""
+    cfg = replace(
+        _cfg(),
+        flight_levels_m=levels,
+        corridor_height_m=corridor_height_m,
+        airspace_ceiling_m=125.0,
+        cost_altitude_change_per_s=0.05,
+        max_ground_delay_s=96.0,
+    )
+    params = _params(objective="total_cost")
+    model = cost_model(cfg, params)
+    crossing = [
+        _request(1, (-4, 0), (4, 0), cfg),
+        _request(2, (0, -4), (0, 4), cfg),
+    ]
+    res = ColGenSolver().solve(crossing, cfg, (), params)
+    assert len(res.columns) == 2
+    assert len({col.level for col in res.columns.values()}) == 2
+    crossing_ledger = ReservationLedger(cfg)
+    for req in crossing:
+        col = res.columns[req.flight_id]
+        intent = column_to_intent(col, req, cfg)
+        assert intent.accepted
+        assert intent.ground_delay_s == 0.0
+        assert col.delay_s == pytest.approx(model.intent_cost(intent, cfg), abs=1e-7)
+        assert not crossing_ledger.any_conflict(intent.volumes)
+        crossing_ledger.commit(req.flight_id, intent.volumes)
+    _assert_claim_feasible(res.columns)
+
+    # Customer hover cylinders span [ground, ceiling] and block across distinct cruise levels.
+    same_pad = [
+        _request(1, (-3, 0), (2, 0), cfg),
+        _request(2, (2, -5), (2, 0), cfg),
+    ]
+    pad_res = ColGenSolver().solve(same_pad, cfg, (), params)
+    assert len(pad_res.columns) == 2
+    _assert_claim_feasible(pad_res.columns)
+    pad_ledger = ReservationLedger(cfg)
+    pad_delays = []
+    for req in same_pad:
+        col = pad_res.columns[req.flight_id]
+        intent = column_to_intent(col, req, cfg)
+        assert intent.accepted
+        assert col.delay_s == pytest.approx(model.intent_cost(intent, cfg), abs=1e-7)
+        assert not pad_ledger.any_conflict(intent.volumes)
+        pad_ledger.commit(req.flight_id, intent.volumes)
+        pad_delays.append(intent.ground_delay_s)
+    assert max(pad_delays) > 0.0
+
+    with pytest.raises(NotImplementedError, match="flight_levels_m|GPU"):
+        ColGenSolver().solve(
+            crossing[:1], cfg, (), _params(pricing_device="gpu", pricing_gpu_backend="metal"),
+        )
 
 
 def test_backend_parity():

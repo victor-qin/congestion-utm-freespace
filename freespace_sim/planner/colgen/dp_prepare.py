@@ -48,6 +48,7 @@ import numpy as np
 from ...volumes import column_dwell_s
 from .. import hexgrid as hg
 from .network import RowKey
+from .objective import level_altitude_s
 from .windows import (
     derive_cell_window,
     endpoint_claim_cells,
@@ -138,6 +139,7 @@ class PreparedTopology:
     track_first_hop: bool = False
     # Opt-in turn rule copied from the graph: interior cruise turns strictly below 90 degrees.
     turn_below_90: bool = False
+    level: int = 0
 
     unsupported_reason: str | None = None
 
@@ -289,11 +291,14 @@ def _role_mask(fg: FlightGraph, source: Cell, target: Cell) -> int:
     return mask
 
 
-def prepare_topology(fg: FlightGraph, cfg: SimConfig) -> PreparedTopology:
-    """Drain the lazy arc oracle for one flight into dense arrays, once.
+def prepare_topology(
+    fg: FlightGraph, cfg: SimConfig, *, level: int = 0
+) -> PreparedTopology:
+    """Drain the lazy arc oracle for one flight and cruise level into dense arrays, once.
 
     Answer-neutral: every arc and role recorded here is exactly what
-    ``fg.outgoing_neighbors`` / ``fg.hop_allowed_for_role`` would return on demand.
+    ``fg.for_level(level).outgoing_neighbors`` / ``hop_allowed_for_role`` would return on
+    demand.
 
     Draining is also what makes the graph **read-only for the rest of the solve**, which
     is the precondition for pricing flights on threads: after this call the search touches
@@ -303,25 +308,30 @@ def prepare_topology(fg: FlightGraph, cfg: SimConfig) -> PreparedTopology:
     ------------
     - fg (FlightGraph): the flight's lazy graph; its arc oracle and endpoints are drained.
     - cfg (SimConfig): supplies the hover radius for endpoint claim-only cells.
+    - level (int): discrete flight-level index in ``[0, len(fg.levels))``.
 
     Return
     --------
     - output (PreparedTopology): the dense mirror, or one carrying ``unsupported_reason``
-      when the flight is multi-level or has no reachable destination.
+      when ``level`` is invalid or the flight has no reachable destination.
     """
 
     # Imported here, not at module scope: pricing imports this module.
     from .pricing import _destination_options, _origin_options
 
-    if len(fg.levels) != 1:
-        return PreparedTopology(unsupported_reason="colgen v1 pricing is single-level")
+    level = int(level)
+    if not 0 <= level < len(fg.levels):
+        return PreparedTopology(
+            unsupported_reason=f"level {level} outside [0, {len(fg.levels)})"
+        )
+    fg_level = fg.for_level(level)
 
-    origin_options = _origin_options(fg)
-    destination_options = _destination_options(fg)
+    origin_options = _origin_options(fg_level)
+    destination_options = _destination_options(fg_level)
     if not origin_options or not destination_options:
         return PreparedTopology(unsupported_reason="no origin or destination option")
 
-    reachable = _reachable_cells(fg, [cell for _lane, cell, _steps in origin_options])
+    reachable = _reachable_cells(fg_level, [cell for _lane, cell, _steps in origin_options])
     if not reachable:
         return PreparedTopology(unsupported_reason="no reachable corridor cell")
 
@@ -350,14 +360,14 @@ def prepare_topology(fg: FlightGraph, cfg: SimConfig) -> PreparedTopology:
         # incoming arc from a reachable one -- the BFS follows the same arcs, so it would
         # have been reached -- and therefore cannot shorten any reachable cell's
         # `rev_remaining` either.
-        for target in (fg.outgoing_neighbors(cell) if cell in reachable_set else ()):
+        for target in (fg_level.outgoing_neighbors(cell) if cell in reachable_set else ()):
             target_index = index.get(target)
             if target_index is None:
                 # Unreachable-from-origin targets cannot appear: the BFS above followed
                 # the same arcs.  Guard anyway rather than emit a dangling index.
                 continue
             arc_target_list.append(target_index)
-            arc_roles_list.append(_role_mask(fg, cell, target))
+            arc_roles_list.append(_role_mask(fg_level, cell, target))
         arc_start[i + 1] = len(arc_target_list)
     arc_target = np.asarray(arc_target_list, dtype=np.int32)
     arc_roles = np.asarray(arc_roles_list, dtype=np.uint8)
@@ -403,13 +413,14 @@ def prepare_topology(fg: FlightGraph, cfg: SimConfig) -> PreparedTopology:
         latest_departure_step=int(fg.latest_departure_step),
         min_step=int(fg.min_step),
         max_step=int(fg.max_step),
-        takeoff_steps0=int(fg.takeoff_steps[0]),
+        takeoff_steps0=int(fg.takeoff_steps[level]),
         shortest_hops=int(fg.shortest_hops),
         air_hop_limit=int(fg.max_air_hops),
         revisit_depth=revisit_depth,
         state_history_depth=max(2, revisit_depth),
         track_first_hop=bool(fg.static_walls and fg.origin_terminal is not None),
         turn_below_90=bool(getattr(fg, "turn_below_90", False)),
+        level=level,
     )
     # Read-only after construction: these are shared across threads without a lock, and
     # the guarantee that nobody mutates them is the entire basis for doing so.
@@ -455,6 +466,7 @@ class PreparedRows:
     # endpoint, so the span is a pure translation of a fixed pattern by ``step``.
     origin_dwell_s: float = 0.0
     dest_dwell_s: float = 0.0
+    level: int = 0
 
     unsupported_reason: str | None = None
 
@@ -505,7 +517,9 @@ class PreparedRows:
         return (self.n_cells + term_slot) * self.n_steps + offset
 
 
-def prepare_rows(fg: FlightGraph, cfg: SimConfig, topology: PreparedTopology) -> PreparedRows:
+def prepare_rows(
+    fg: FlightGraph, cfg: SimConfig, topology: PreparedTopology, *, level: int | None = None
+) -> PreparedRows:
     """Number this flight's row universe and resolve its two endpoint discs.
 
     The two endpoint shapes are kept **separate on purpose**, and unifying them is the
@@ -525,6 +539,7 @@ def prepare_rows(fg: FlightGraph, cfg: SimConfig, topology: PreparedTopology) ->
     - fg (FlightGraph): the flight's graph, for its endpoints and level.
     - cfg (SimConfig): supplies the hover radius, dt, and cell-window offsets.
     - topology (PreparedTopology): the drained topology whose cell set the discs index into.
+    - level (int | None): flight-level index; defaults to ``topology.level``.
 
     Return
     --------
@@ -534,14 +549,19 @@ def prepare_rows(fg: FlightGraph, cfg: SimConfig, topology: PreparedTopology) ->
 
     if not topology.ok:
         return PreparedRows(unsupported_reason=topology.unsupported_reason)
-    if len(fg.levels) != 1:
-        return PreparedRows(unsupported_reason="colgen v1 pricing is single-level")
+    lv = topology.level if level is None else int(level)
+    if not 0 <= lv < len(fg.levels):
+        return PreparedRows(unsupported_reason=f"level {lv} outside [0, {len(fg.levels)})")
+    if lv != topology.level:
+        return PreparedRows(
+            unsupported_reason=f"prepare_rows level {lv} != topology level {topology.level}"
+        )
 
     cell_index = {
         (int(q), int(r)): i
         for i, (q, r) in enumerate(zip(topology.cell_q.tolist(), topology.cell_r.tolist()))
     }
-    z = fg.levels[0]
+    z = fg.levels[lv]
 
     discs: dict[bool, np.ndarray] = {}
     dwell: dict[bool, float] = {}
@@ -606,17 +626,21 @@ def prepare_rows(fg: FlightGraph, cfg: SimConfig, topology: PreparedTopology) ->
         dest_term_slot=term_slot[False],
         origin_dwell_s=dwell[True],
         dest_dwell_s=dwell[False],
+        level=lv,
     )
 
 
-def prepared_for(fg: FlightGraph, cfg: SimConfig) -> tuple[PreparedTopology, PreparedRows]:
-    """The graph's dual-independent packing, built once and kept on the graph.
+def prepared_for(
+    fg: FlightGraph, cfg: SimConfig, *, level: int = 0
+) -> tuple[PreparedTopology, PreparedRows]:
+    """The graph's dual-independent packing for ``level``, built once and kept on the graph.
 
-    ``prepare_topology`` and ``prepare_rows`` depend only on the graph and its config, both
-    fixed for the solve, so this is a memo and not state. It is not an optional one: the
-    same flight is priced on **every** colgen iteration, and rebuilding was measured at up
-    to 80% of the compiled search's own time on a cheap density flight -- enough to make
-    the compiled path a *regression* on the majority of a real sweep's flights.
+    ``prepare_topology`` and ``prepare_rows`` depend only on the graph, its config, and the
+    cruise level, all fixed for the solve, so this is a memo and not state. It is not an
+    optional one: the same flight is priced on **every** colgen iteration, and rebuilding
+    was measured at up to 80% of the compiled search's own time on a cheap density flight --
+    enough to make the compiled path a *regression* on the majority of a real sweep's
+    flights.
 
     Built outside the lock and stored under it, the same shape as
     ``pricing._endpoint_claims``: it is a pure function, so two threads racing to fill it
@@ -630,6 +654,7 @@ def prepared_for(fg: FlightGraph, cfg: SimConfig) -> tuple[PreparedTopology, Pre
     ------------
     - fg (FlightGraph): the flight's graph; carries the ``_search_cache`` this memoizes on.
     - cfg (SimConfig): forwarded to the two builders.
+    - level (int): discrete cruise level index.
 
     Return
     --------
@@ -637,16 +662,17 @@ def prepared_for(fg: FlightGraph, cfg: SimConfig) -> tuple[PreparedTopology, Pre
       ``unsupported_reason``).
     """
 
+    lv = int(level)
     cache = fg._search_cache
     with cache.lock:
-        hit = cache.prepared
+        hit = cache.prepared.get(lv)
     if hit is not None:
         return hit
-    topology = prepare_topology(fg, cfg)
-    rows = prepare_rows(fg, cfg, topology)
+    topology = prepare_topology(fg, cfg, level=lv)
+    rows = prepare_rows(fg, cfg, topology, level=lv)
     value = (topology, rows)
     with cache.lock:
-        cache.prepared = value
+        cache.prepared[lv] = value
     return value
 
 
@@ -764,9 +790,9 @@ def prepare_forbidden(
     for row in forbidden_rows:
         key = row if isinstance(row, RowKey) else RowKey(row)
         if key.kind == "cell":
-            # A different level cannot be claimed by a single-level flight, so it is out
-            # of universe rather than unmapped.
-            if key.level != 0:
+            # Cruise arcs on `rows.level` only claim `rows.level`; endpoint cylinders spanning
+            # all levels are validated against the full `forbidden_rows` set in Python.
+            if key.level != rows.level:
                 continue
             index = cell_index.get(key.cell_coord)
             if index is None:
@@ -967,7 +993,7 @@ def prepare_duals(
     # independently inside `_prefix_series`, so no float is added to a different float. The
     # parity gate is what proves it.
     for cell, index in cell_index.items():
-        prefix_series = view._cell.get((cell, 0))
+        prefix_series = view._cell.get((cell, rows.level))
         if prefix_series is not None:
             cell_series[index] = add_series(prefix_series)
     for terminal_id, slot in term_slot.items():
@@ -995,7 +1021,7 @@ def prepare_duals(
     pairs: list[tuple[int, float]] = []
     n_out_of_range = 0
     for cell_coord, index in cell_index.items():
-        for step, value in view._cell_steps.get((cell_coord, 0), ()):
+        for step, value in view._cell_steps.get((cell_coord, rows.level), ()):
             row = rows.row_of_cell(index, step)
             if row < 0:
                 n_out_of_range += 1
@@ -1091,8 +1117,9 @@ class PricingPreparation:
         self, fg: FlightGraph, cfg: SimConfig, view: DualView, *, benefit: float,
         pi_f: float, model: CostModel, forbidden_rows: AbstractSet[RowKey],
         retain_root_claims: bool = False,
+        level: int = 0,
     ) -> None:
-        """Create lazy caches scoped to one pricing subproblem.
+        """Create lazy caches scoped to one pricing subproblem and cruise level.
 
         Parameters
         ------------
@@ -1105,6 +1132,7 @@ class PricingPreparation:
         - forbidden_rows (AbstractSet[RowKey]): excluded rows, copied for scope validation.
         - retain_root_claims (bool): share full origin unions with GPU verification for
           this call; disabled for CPU pricing, which needs only their active prices.
+        - level (int): discrete flight-level index.
 
         Return
         --------
@@ -1113,6 +1141,7 @@ class PricingPreparation:
         self.fg, self.cfg, self.view = fg, cfg, view
         self.benefit, self.pi_f, self.model = benefit, pi_f, model
         self.forbidden_rows = frozenset(forbidden_rows)
+        self.level = int(level)
         self._topology_rows = None
         self._duals = None
         self._forbidden = None
@@ -1124,11 +1153,12 @@ class PricingPreparation:
             {} if retain_root_claims else None
         )
 
-    def check(self, fg, cfg, view, benefit, pi_f, model, forbidden_rows):
+    def check(self, fg, cfg, view, benefit, pi_f, model, forbidden_rows, level: int | None = None):
         """Reject accidental reuse across different pricing subproblems."""
         if not (
             fg is self.fg and cfg is self.cfg and view is self.view
             and benefit == self.benefit and pi_f == self.pi_f and model == self.model
+            and (level is None or int(level) == self.level)
             and (forbidden_rows is self.forbidden_rows or forbidden_rows == self.forbidden_rows)
         ):
             raise ValueError("pricing preparation belongs to another subproblem")
@@ -1137,7 +1167,7 @@ class PricingPreparation:
     def topology_rows(self):
         """Use the existing immutable per-graph topology and row packing."""
         if self._topology_rows is None:
-            self._topology_rows = prepared_for(self.fg, self.cfg)
+            self._topology_rows = prepared_for(self.fg, self.cfg, level=self.level)
         return self._topology_rows
 
     @property
@@ -1166,6 +1196,7 @@ class PricingPreparation:
             deadline=deadline, _shared=self._completion,
             # Exact class only: a subclass (the GPU preparation) keeps per-call bounds.
             _persistent=type(self) is PricingPreparation,
+            level=self.level,
         )
         if self._completion is None:
             self._completion = result
@@ -1185,7 +1216,7 @@ class PricingPreparation:
         """Reuse each departure's unchanged endpoint reservation across search stages."""
         if departure not in self._origin_claims:
             self._origin_claims[departure] = pricing_endpoint_claims(
-                self.fg, self.cfg, origin=True, step=departure
+                self.fg, self.cfg, origin=True, step=departure, level=self.level
             )
         return self._origin_claims[departure]
 
@@ -1226,7 +1257,7 @@ class PricingPreparation:
         key = departure, lane
         claims = None if self._root_claims is None else self._root_claims.get(key)
         if claims is None:
-            claims = origin_claims | _visit_claims(cell, 0, start_step, self.view.offsets)
+            claims = origin_claims | _visit_claims(cell, self.level, start_step, self.view.offsets)
             if self._root_claims is not None:
                 self._root_claims[key] = claims
         return claims
@@ -1283,6 +1314,7 @@ class CompletionEnvelopes:
         "_fg",
         "_forbidden",
         "_incumbent",
+        "_level",
         "_model",
         "_offsets",
         "_origin_fold_lb_by_lane",
@@ -1308,6 +1340,7 @@ class CompletionEnvelopes:
         _shared: CompletionEnvelopes | None = None,
         _persistent: bool = False,
         arrival_cost_offset: Mapping[int, float] | None = None,
+        level: int = 0,
     ) -> None:
         """Capture the per-flight state ``completion_envelope``/``can_compete`` close over.
 
@@ -1325,6 +1358,7 @@ class CompletionEnvelopes:
         - deadline (float | None): optional wall-clock deadline checked while building.
         - _shared (CompletionEnvelopes | None): this invocation's incumbent-independent memos.
         - _persistent (bool): reuse fixed geometry/unweighted air seconds across calls.
+        - level (int): discrete flight-level index.
 
         Return
         --------
@@ -1343,6 +1377,7 @@ class CompletionEnvelopes:
         self._fg = fg
         self._cfg = cfg
         self._view = view
+        self._level = int(level)
         self.benefit = float(benefit)
         self._pi_f = float(pi_f)
         self._model = DELAY_MODEL if model is None else model
@@ -1385,9 +1420,10 @@ class CompletionEnvelopes:
             return
 
         if _persistent:
+            cache_key = (self._level, cfg, self._model)
             with fg._search_cache.lock:
-                fixed = fg._search_cache.cpu_completion
-                if fixed is not None and fixed.cfg == cfg and fixed.model == self._model:
+                fixed = fg._search_cache.cpu_completion.get(cache_key)
+                if fixed is not None:
                     self._fixed = fixed
             if self._fixed is not None:
                 (
@@ -1452,7 +1488,7 @@ class CompletionEnvelopes:
                  self._reference_time_s, self._detour_defined, self.destination_lane_tie),
             )
             with fg._search_cache.lock:
-                fg._search_cache.cpu_completion = self._fixed
+                fg._search_cache.cpu_completion[(self._level, cfg, self._model)] = self._fixed
 
     # -- incumbent ---------------------------------------------------------------------
 
@@ -1526,6 +1562,7 @@ class CompletionEnvelopes:
                 self._detour_defined and origin_fold_exact and self._destination_fold_exact
             ),
             model=self._model,
+            altitude_s=level_altitude_s(cfg, self._level),
         )
 
     def _destination_cost(self, arrival_step: int, total_hops: int) -> float:
@@ -1554,11 +1591,12 @@ class CompletionEnvelopes:
         if cached is not None:
             return cached
         endpoint_claims = _endpoint_claims(
-            self._fg, self._cfg, origin=False, step=arrival_step, timing_steps=total_hops
+            self._fg, self._cfg, origin=False, step=arrival_step, timing_steps=total_hops,
+            level=self._level,
         )
         destination_cost = math.inf
         for destination in self._destination_options:
-            final_visit_claims = _visit_claims(destination, 0, arrival_step, self._offsets)
+            final_visit_claims = _visit_claims(destination, self._level, arrival_step, self._offsets)
             unavoidable_claims = endpoint_claims | final_visit_claims
             if not unavoidable_claims.isdisjoint(self._forbidden):
                 continue
@@ -1611,8 +1649,9 @@ class CompletionEnvelopes:
 
         fg = self._fg
         lane_steps = 0 if lane_idx is None else fg.origin_lanes[lane_idx].steps
-        corridor_start = departure_step + fg.takeoff_steps[0] + lane_steps
+        corridor_start = departure_step + fg.takeoff_steps[self._level] + lane_steps
         max_total_hops = min(fg.max_step - corridor_start, fg.max_air_hops)
+        alt_s = level_altitude_s(self._cfg, self._level)
         delay_lbs = [math.inf]
         # Scalar costs are fixed; only this stage's cutoff decides the prefix length.
         # Retain costs even beyond an earlier cutoff, and reapply the gate every time.
@@ -1648,7 +1687,11 @@ class CompletionEnvelopes:
                 if self._fixed is None:
                     values.append(self.delay_lower_bound(departure_step, lane_idx, total_hops, 0))
                 elif not folding_exact:
-                    values.append(evaluate(ground_s=ground_s))
+                    values.append(
+                        evaluate(ground_s=ground_s)
+                        if alt_s == 0.0
+                        else evaluate(ground_s=ground_s, altitude_s=alt_s)
+                    )
                 else:
                     if total_hops > len(air_values):
                         if not isinstance(air_values, list):
@@ -1657,8 +1700,15 @@ class CompletionEnvelopes:
                         air_values.append(_air_detour_lb_s(
                             origin_fold_s, total_hops, self._cfg.dt_s,
                             self._destination_fold_lb, self._reference_time_s))
-                    values.append(evaluate(ground_s=ground_s,
-                                           air_detour_s=air_values[total_hops - 1]))
+                    values.append(
+                        evaluate(ground_s=ground_s, air_detour_s=air_values[total_hops - 1])
+                        if alt_s == 0.0
+                        else evaluate(
+                            ground_s=ground_s,
+                            air_detour_s=air_values[total_hops - 1],
+                            altitude_s=alt_s,
+                        )
+                    )
             delay_lb = values[total_hops - 1]
             bound_delay = delay_lb + min_arr_offset if has_arr_offsets else delay_lb
             if cutoff is not None and benefit_minus_pi - bound_delay + negative_credit < cutoff:
@@ -2004,6 +2054,7 @@ def prepare_variants(
     preparation: PricingPreparation | None = None,
     screen_departure: Callable[[int], bool] | None = None,
     departure_steps: Iterable[int] | None = None,
+    level: int | None = None,
 ) -> PreparedVariants:
     """Price every root option once, exactly as ``_best_column``'s initialization does.
 
@@ -2066,11 +2117,18 @@ def prepare_variants(
         return PreparedVariants(
             unsupported_reason=topology.unsupported_reason or rows.unsupported_reason
         )
+    lv = topology.level if level is None else int(level)
+    if lv != topology.level or lv != rows.level:
+        return PreparedVariants(
+            unsupported_reason=f"prepare_variants level {lv} mismatches topology/rows"
+        )
     if model is None:
         model = DELAY_MODEL
     if preparation is not None:
-        preparation.check(fg, cfg, view, benefit, pi_f, model, forbidden_rows)
+        preparation.check(fg, cfg, view, benefit, pi_f, model, forbidden_rows, level=lv)
     w_ground, w_air = model.ground_weight, model.air_weight
+    alt_s = level_altitude_s(cfg, lv)
+    alt_cost = 0.0 if alt_s == 0.0 else model.altitude_per_s * alt_s
     offsets = view.offsets
 
     cell_index, origin_options, origin_leg_by_lane, destination_cells, distance_cache = (
@@ -2112,12 +2170,15 @@ def prepare_variants(
         ground_delay_s = (departure_step - fg.base_step) * cfg.dt_s
         ground_score = -w_ground * ground_delay_s
         if cost_cutoff is not None:
-            start_upper_bound = benefit + ground_score - pi_f + view.max_negative_credit
+            start_score = ground_score if alt_cost == 0.0 else ground_score - alt_cost
+            start_upper_bound = benefit + start_score - pi_f + view.max_negative_credit
             if start_upper_bound < cost_cutoff - _RECOMPUTE_EPS:
                 prefiltered += 1
                 continue
-        origin_claims = (pricing_endpoint_claims(fg, cfg, origin=True, step=departure_step)
-                         if preparation is None else preparation.origin_claims(departure_step))
+        origin_claims = (
+            pricing_endpoint_claims(fg, cfg, origin=True, step=departure_step, level=lv)
+            if preparation is None else preparation.origin_claims(departure_step)
+        )
         if not origin_claims.isdisjoint(forbidden_rows):
             continue
         def legal_starts():
@@ -2127,7 +2188,7 @@ def prepare_variants(
                 if index is None:
                     continue
                 distance_to_go = remaining_distance(cell)
-                start_step = departure_step + fg.takeoff_steps[0] + lane_steps
+                start_step = departure_step + fg.takeoff_steps[lv] + lane_steps
                 if (start_step >= fg.max_step or start_step + distance_to_go > fg.max_step
                         or distance_to_go > topology.air_hop_limit):
                     continue
@@ -2141,7 +2202,7 @@ def prepare_variants(
             ) not in keep_roots:
                 continue
             if preparation is None:
-                start_claims = origin_claims | _visit_claims(cell, 0, start_step, offsets)
+                start_claims = origin_claims | _visit_claims(cell, lv, start_step, offsets)
                 if not start_claims.isdisjoint(forbidden_rows):
                     continue
                 start_dual_cost = view.claim_cost(start_claims)
@@ -2186,7 +2247,7 @@ def prepare_variants(
     paid_value: list[float] = []
     for paid in paid_rows_by_class:
         for row in sorted(paid):
-            if row.kind != "cell" or row.level != 0:
+            if row.kind != "cell" or row.level != lv:
                 continue
             index = cell_index.get(row.cell_coord)
             if index is None:
@@ -2215,7 +2276,7 @@ def prepare_variants(
     )
 
 
-def pricing_endpoint_claims(fg, cfg, *, origin: bool, step: int):
+def pricing_endpoint_claims(fg, cfg, *, origin: bool, step: int, level: int = 0):
     """``pricing._endpoint_claims`` with ``timing_steps=0``, imported lazily.
 
     Wrapped rather than imported at module scope because ``pricing`` imports this module;
@@ -2227,6 +2288,7 @@ def pricing_endpoint_claims(fg, cfg, *, origin: bool, step: int):
     - cfg (SimConfig): the sim config, forwarded to the reference.
     - origin (bool): claim the origin endpoint (True) or the destination endpoint (False).
     - step (int): the endpoint's start clock step.
+    - level (int): discrete flight-level index.
 
     Return
     --------
@@ -2235,7 +2297,7 @@ def pricing_endpoint_claims(fg, cfg, *, origin: bool, step: int):
 
     from .pricing import _endpoint_claims
 
-    return _endpoint_claims(fg, cfg, origin=origin, step=step, timing_steps=0)
+    return _endpoint_claims(fg, cfg, origin=origin, step=step, timing_steps=0, level=level)
 
 
 class PricingWorkspace:

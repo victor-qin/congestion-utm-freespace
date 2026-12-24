@@ -98,7 +98,7 @@ def validate_zeta_setup(cfg: SimConfig, *, terminal_endpoints: bool) -> None:
 
     Parameters
     ------------
-    - cfg (SimConfig): run configuration; zeta searches exactly one flight level.
+    - cfg (SimConfig): run configuration.
     - terminal_endpoints (bool): whether a planned leg starts or ends at a hub terminal, which
       needs permanent terminal walls and fixed exit lanes.
 
@@ -106,11 +106,6 @@ def validate_zeta_setup(cfg: SimConfig, *, terminal_endpoints: bool) -> None:
     --------
     - output (None): raises NotImplementedError for an unsupported setting.
     """
-    if cfg.n_levels != 1:
-        raise NotImplementedError(
-            f"the zeta planner searches a single flight level, but flight_levels_m has "
-            f"{cfg.n_levels}; pin the scenario to one level, e.g. flight_levels_m=(100.0,)"
-        )
     if terminal_endpoints:
         missing = [name for name in ("terminal_airspace_always_active", "fixed_exit_lanes")
                    if not getattr(cfg, name)]
@@ -177,8 +172,9 @@ def _claim_scope(graph: ZetaGraph) -> _ClaimScope:
     for cell in waypoints:
         x, y, _z = graph.point(cell)
         boxes.append((x - reach, y - reach, x + reach, y + reach))
-    takeoff = graph.endpoint(True, 0.0)
-    landing = graph.endpoint(False, 0.0)
+    top_level = max(graph.active_levels)
+    takeoff = graph.endpoint(True, 0.0, top_level)
+    landing = graph.endpoint(False, 0.0, top_level)
     guard = hex_diameter + _SCOPE_GUARD_M
     for volume in (takeoff, landing):
         xmin, ymin, _zmin, xmax, ymax, _zmax = volume.flat_aabb()

@@ -117,6 +117,7 @@ def astar_initial_routes(
         cost_ground_delay_per_s=model.ground_weight,
         cost_air_lateral_per_s=model.air_weight,
         cost_air_hold_per_s=model.hover_per_s,
+        cost_altitude_change_per_s=model.altitude_per_s,
     )
     result = sim.run(seed_cfg, requests=list(requests), planner_name="astar",
                      static_terminals=list(static_terms), progress=progress)
@@ -186,9 +187,20 @@ def intent_to_column(intent, graph, cfg: "SimConfig", model=None):
                 return index
         return None
 
-    def _rasterize_leg(leg_points, leg_graph):
+    def _rasterize_leg(leg_points, leg_graph, expected_level=None):
+        if len(leg_points) < 2:
+            return None, "degenerate path"
+        first_z = float(leg_points[0][0][2])
+        level = cfg.nearest_level(first_z)
+        target_z = float(cfg.flight_levels_m[level])
+        if abs(first_z - target_z) > 1e-6:
+            return None, "mid-route altitude change is not representable"
+        if expected_level is not None and level != expected_level:
+            return None, "mid-route altitude change is not representable"
         cells: list[tuple[int, int]] = []
         for point, _t in leg_points:
+            if abs(float(point[2]) - target_z) > 1e-6:
+                return None, "mid-route altitude change is not representable"
             cell = hg.enu_to_axial(float(point[0]), float(point[1]), radius)
             if not cells or cells[-1] != cell:
                 cells.append(cell)
@@ -212,7 +224,7 @@ def intent_to_column(intent, graph, cfg: "SimConfig", model=None):
                 return None, "path contains a non-neighbour hop"
         if leg_graph.turn_below_90 and not path_turns_valid(cells):
             return None, "path turns by 90 degrees or more"
-        return (origin_idx, dest_idx, tuple(cells)), None
+        return (level, origin_idx, dest_idx, tuple(cells)), None
 
     ret_graph = getattr(graph, "return_graph", None)
     if ret_graph is not None:
@@ -223,11 +235,13 @@ def intent_to_column(intent, graph, cfg: "SimConfig", model=None):
         out_parsed, out_why = _rasterize_leg(intent.centerline[:split], graph)
         if out_parsed is None:
             return None, out_why
-        ret_parsed, ret_why = _rasterize_leg(intent.centerline[split:], ret_graph)
+        level, out_orig_idx, out_dest_idx, out_cells = out_parsed
+        ret_parsed, ret_why = _rasterize_leg(
+            intent.centerline[split:], ret_graph, expected_level=level
+        )
         if ret_parsed is None:
             return None, ret_why
-        out_orig_idx, out_dest_idx, out_cells = out_parsed
-        ret_orig_idx, ret_dest_idx, ret_cells = ret_parsed
+        _ret_level, ret_orig_idx, ret_dest_idx, ret_cells = ret_parsed
         from ...verify import realized_takeoff_s
 
         takeoff_1 = realized_takeoff_s(intent)
@@ -236,14 +250,16 @@ def intent_to_column(intent, graph, cfg: "SimConfig", model=None):
         departure_step = int(round(takeoff_1 / cfg.dt_s))
         if not graph.base_step <= departure_step <= graph.latest_departure_step:
             return None, "departure outside graph window"
-        arr_1 = graph.outbound_arrival_step(departure_step, out_orig_idx, len(out_cells) - 1)
+        arr_1 = graph.outbound_arrival_step(
+            departure_step, out_orig_idx, len(out_cells) - 1, level
+        )
         ret_first_t = float(intent.centerline[split][1])
         ret_climb_plus_lane = (
-            ret_graph.takeoff_steps[0]
+            ret_graph.takeoff_steps[level]
             + (0 if ret_orig_idx is None else ret_graph.origin_lanes[ret_orig_idx].steps)
         ) * cfg.dt_s
         ret_departure_step = int(round((ret_first_t - ret_climb_plus_lane) / cfg.dt_s))
-        ret_base = graph.return_base_step(arr_1, 0)
+        ret_base = graph.return_base_step(arr_1, level)
         if ret_departure_step < ret_base:
             ret_departure_step = ret_base
         if not ret_base <= ret_departure_step <= ret_base + graph.max_ground_steps:
@@ -253,7 +269,7 @@ def intent_to_column(intent, graph, cfg: "SimConfig", model=None):
         column = Column(
             flight_id=intent.request.flight_id,
             departure_step=departure_step,
-            level=0,
+            level=level,
             origin_lane_idx=out_orig_idx,
             dest_lane_idx=out_dest_idx,
             cell_path=out_cells,
@@ -267,14 +283,14 @@ def intent_to_column(intent, graph, cfg: "SimConfig", model=None):
         parsed, why = _rasterize_leg(intent.centerline, graph)
         if parsed is None:
             return None, why
-        origin_idx, dest_idx, cells = parsed
+        level, origin_idx, dest_idx, cells = parsed
         departure_step = graph.base_step + int(round(intent.ground_delay_s / cfg.dt_s))
         if not graph.base_step <= departure_step <= graph.latest_departure_step:
             return None, "departure outside graph window"
         column = Column(
             flight_id=intent.request.flight_id,
             departure_step=departure_step,
-            level=0,
+            level=level,
             origin_lane_idx=origin_idx,
             dest_lane_idx=dest_idx,
             cell_path=cells,

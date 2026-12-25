@@ -522,6 +522,68 @@ def test_row_index_interns_stably_and_uses_terminal_pad_capacity():
         rows.cap(-1)
 
 
+def test_row_index_and_params_multi_capacity_validation_and_pickle():
+    """Airspace cell, ground-pad, and terminal capacities stay separate, validated, and picklable."""
+    from dataclasses import fields
+
+    rows = RowIndex(
+        terminal_capacities={"hub": 40},
+        cell_capacity=3,
+        ground_pad_capacity=1,
+    )
+    cruise_0 = RowKey.cell(2, -4, 0, 17)
+    cruise_2 = RowKey.cell(2, -4, 2, 17)
+    pad = RowKey.cell(2, -4, -1, 17)
+    term = RowKey.term("hub", 17)
+    ids = [rows.intern(k) for k in (cruise_0, cruise_2, pad, term)]
+    assert rows.cell_capacity == 3 and rows.ground_pad_capacity == 1
+    assert rows.cap(cruise_0) == rows.cap(ids[0]) == 3
+    assert rows.cap(cruise_2) == rows.cap(ids[1]) == 3
+    assert rows.cap(pad) == rows.cap(ids[2]) == 1
+    assert rows.cap(term) == rows.cap(ids[3]) == 40
+
+    restored = pickle.loads(pickle.dumps(rows))
+    assert restored.cell_capacity == 3 and restored.ground_pad_capacity == 1
+    assert restored.cap(cruise_0) == 3 and restored.cap(pad) == 1 and restored.cap(term) == 40
+
+    # Legacy RowIndex pickles without the new capacity fields default both to 1.
+    legacy = RowIndex.__new__(RowIndex)
+    legacy.__setstate__({
+        "_key_to_index": {},
+        "_index_to_key": [],
+        "_terminal_capacities": {"hub": 40},
+    })
+    assert legacy.cap(cruise_0) == 1 and legacy.cap(pad) == 1 and legacy.cap(term) == 40
+
+    for bad_type in (True, 1.5):
+        with pytest.raises(TypeError, match="must be an integer"):
+            RowIndex(cell_capacity=bad_type)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="must be an integer"):
+            RowIndex(ground_pad_capacity=bad_type)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="must be an integer"):
+            ColGenParams(cell_capacity=bad_type)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="must be an integer"):
+            ColGenParams(ground_pad_capacity=bad_type)  # type: ignore[arg-type]
+    for bad_val in (0, -1):
+        with pytest.raises(ValueError, match="must be positive"):
+            RowIndex(cell_capacity=bad_val)
+        with pytest.raises(ValueError, match="must be positive"):
+            RowIndex(ground_pad_capacity=bad_val)
+        with pytest.raises(ValueError, match="must be positive"):
+            ColGenParams(cell_capacity=bad_val)
+        with pytest.raises(ValueError, match="must be positive"):
+            ColGenParams(ground_pad_capacity=bad_val)
+
+    # Legacy truncated ColGenParams slot state defaults appended capacity fields to 1.
+    full = ColGenParams()
+    names = [f.name for f in fields(ColGenParams)]
+    old_state = [getattr(full, name) for name in names[:-2]]
+    restored_params = ColGenParams.__new__(ColGenParams)
+    restored_params.__setstate__(old_state)
+    assert restored_params.cell_capacity == 1
+    assert restored_params.ground_pad_capacity == 1
+
+
 def test_params_validate_integral_nonnegative_overrun():
     assert ColGenParams().max_air_overrun_hops == 6
     # `max_air_overrun_hops` is the first field, so these positional forms reach it.

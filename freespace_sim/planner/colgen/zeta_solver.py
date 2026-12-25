@@ -30,7 +30,9 @@ from .solver import (
     _real_dual_lp,
     _relative_cost_gap,
     _relative_revenue_gap,
+    _sector_capacity_diagnostics,
     _select_pricing_duals,
+    _static_wall_conflict,
 )
 from .translate import Column
 from .worker_hosts import pool_host_counts
@@ -418,7 +420,10 @@ def _solve_zeta(
     options = tighten_zeta_options(options, params.zeta_search_memory_bytes)
     model = cost_model(cfg, params)
     catalog = _terminal_catalog(ordered, static_terms, cfg)
-    row_index = RowIndex()
+    row_index = RowIndex(
+        cell_capacity=params.cell_capacity,
+        ground_pad_capacity=params.ground_pad_capacity,
+    )
     for _point, terminal in catalog.entries:
         row_index.register_terminal(terminal)
     fixed_loads = Counter(row for claims in fixed_claims for row in frozenset(claims))
@@ -897,7 +902,12 @@ def _solve_zeta(
     intents = {flight_id: graphs[flight_id].intent(column) for flight_id, column in incumbent.items()}
     if any(not intent.accepted for intent in intents.values()):
         raise RuntimeError("selected Zeta route failed final translation")
-    conflict = find_interflight_conflict(list(intents.values()), cfg, catalog.entries)
+    use_2d_audit = params.cell_capacity > 1 or params.ground_pad_capacity > 1
+    conflict = (
+        _static_wall_conflict(list(intents.values()), cfg, catalog.entries)
+        if use_2d_audit
+        else find_interflight_conflict(list(intents.values()), cfg, catalog.entries)
+    )
     if conflict is not None:
         raise RuntimeError(f"selected Zeta reservations collide: {conflict}")
     audit_s = time.monotonic() - audit_started
@@ -1035,6 +1045,7 @@ def _solve_zeta(
         "restricted_ip_cost_lower_bound": ip_cost_lower,
         "collision_pair": conflict,
         "violated_rows": 0,
+        **_sector_capacity_diagnostics(incumbent, fixed_loads, params),
         "seed_rule": "all base-step lane-pair shortest variants; primary departure ladder",
         "timing_rule": ("nearest speed-feasible arrival grid; nominal fallback"
                         if options.arrival_snap_s else "nominal-speed horizontal segments"),
@@ -1067,7 +1078,13 @@ def _solve_zeta(
             ("configured connection graph union fixed supplied seed pool"
              if options.seed_validation_radius_m is not None else
              "full configured radius" if options.connection_mode == "full" else
-             "restricted connection graph only")
+             "restricted connection graph only") +
+            (
+                f"; 2D sector row capacity (cell_capacity={params.cell_capacity}, "
+                f"ground_pad_capacity={params.ground_pad_capacity}, height assignment deferred)"
+                if use_2d_audit
+                else ""
+            )
         ),
         "seed_validation_radius_m": options.seed_validation_radius_m,
         "pricing_backend": options.backend,

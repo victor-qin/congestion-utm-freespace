@@ -3581,3 +3581,152 @@ def test_restricted_master_add_columns_matches_sequential_add_column() -> None:
     assert duals_bat == duals_seq
     assert np.allclose(x_bat, x_seq)
     assert m_bat.solve_ip() == m_seq.solve_ip()
+
+
+@pytest.mark.parametrize("solver_name", ["highs", "gurobi"])
+def test_restricted_master_multi_capacity_cell_rows_and_bindability(solver_name: str) -> None:
+    """Multi-capacity cell rows preserve cap=3 through fast-path, bindability, LP, IP, and rounding."""
+    if solver_name == "gurobi":
+        pytest.importorskip("gurobipy")
+    rows = RowIndex({"hub": 4}, cell_capacity=3, ground_pad_capacity=1)
+    shared_cell = RowKey.cell(0, 0, 0, 5)
+    fixed_cell = RowKey.cell(1, 0, 0, 5)
+    pad_row = RowKey.cell(0, 0, -1, 5)
+    master = RestrictedMaster(
+        (1, 2, 3, 4),
+        rows,
+        _params(solver=solver_name, M=1000.0),
+        seed=3,
+        fixed_loads={fixed_cell: 2},
+    )
+
+    # First distinct flight stays in _row_first_flight without allocating a set.
+    c1 = _synthetic_column(1, 0.0, frozenset({shared_cell, pad_row}))
+    master.add_column(c1)
+    assert 3 in master._claim_capacities and 1 in master._claim_capacities
+    assert master._csr_row_caps[master._columns_by_row[shared_cell].rid] == 3
+    assert master._csr_row_caps[master._columns_by_row[pad_row].rid] == 1
+    assert shared_cell not in master.bindable_rows
+    assert pad_row not in master.bindable_rows
+    assert shared_cell in master._row_first_flight
+    assert shared_cell not in master._row_flight_sets
+
+    # Flights 2 and 3 keep headroom=3 cell unbindable while promoting cap=1 ground pad.
+    c2 = _synthetic_column(2, 0.0, frozenset({shared_cell, pad_row}))
+    master.add_column(c2)
+    assert pad_row in master.bindable_rows
+    assert shared_cell not in master.bindable_rows
+    c3 = _synthetic_column(3, 0.0, frozenset({shared_cell, fixed_cell}))
+    master.add_column(c3)
+    assert shared_cell not in master.bindable_rows
+    assert fixed_cell not in master.bindable_rows  # headroom=1, 1 distinct flight so far
+
+    # Flight 4 promotes both shared_cell (4 > 3) and fixed_cell (2 > 1).
+    c4 = _synthetic_column(4, 0.0, frozenset({shared_cell, fixed_cell}))
+    master.add_column(c4)
+    assert shared_cell in master.bindable_rows
+    assert fixed_cell in master.bindable_rows
+    assert shared_cell not in master._row_flight_sets
+
+    # Delayed conflict-free alternatives for all 4 flights.
+    for fid in (1, 2, 3, 4):
+        master.add_column(
+            _synthetic_column(fid, 4.0, frozenset({RowKey.cell(10 + fid, 0, 0, 6)}), departure_step=1)
+        )
+    # Force flight 2 off pad_row? Better: verify LP/IP/rounding allow 3 flights on shared_cell.
+    m_cell = RestrictedMaster((1, 2, 3, 4), rows, _params(solver=solver_name, M=1000.0), seed=3)
+    for fid in (1, 2, 3, 4):
+        m_cell.add_column(_synthetic_column(fid, 0.0, frozenset({shared_cell})))
+        m_cell.add_column(
+            _synthetic_column(fid, 4.0, frozenset({RowKey.cell(20 + fid, 0, 0, 6)}), departure_step=1)
+        )
+    assert m_cell.materialize_bindable_rows() == 1
+    assert m_cell._materialized[shared_cell] == pytest.approx(3.0)
+    lp_obj, _duals, lp_x = m_cell.solve_lp()
+    assert lp_obj == pytest.approx(4 * 1000.0 - 4.0)
+
+    sel_ip = m_cell.solve_ip(eager=True)
+    assert m_cell.last_ip_rounds == 0
+    assert m_cell.is_claim_feasible(sel_ip)
+    assert sum(c.delay_s for c in sel_ip.values()) == pytest.approx(4.0)
+    assert m_cell.claim_loads(sel_ip)[shared_cell] == 3
+
+    rng = np.random.default_rng(3)
+    sel_round = m_cell.round_heuristic(lp_x, rng)
+    assert m_cell.is_claim_feasible(sel_round)
+    assert sum(c.delay_s for c in sel_round.values()) == pytest.approx(4.0)
+    sel_complete = m_cell.complete_selection({1: m_cell.columns[0], 2: m_cell.columns[2]})
+    assert m_cell.is_claim_feasible(sel_complete)
+    assert sum(c.delay_s for c in sel_complete.values()) == pytest.approx(4.0)
+    sel_bc = m_cell.bc_round_heuristic(lp_x, np.random.default_rng(3))
+    assert m_cell.is_claim_feasible(sel_bc)
+    assert sum(c.delay_s for c in sel_bc.values()) == pytest.approx(4.0)
+    bad_incumbent = {
+        1: m_cell.columns[0],
+        2: m_cell.columns[2],
+        3: m_cell.columns[5],  # delayed
+        4: m_cell.columns[7],  # delayed
+    }
+    sel_lns = m_cell.lns_heuristic(lp_x, np.random.default_rng(3), bad_incumbent, destroy=2)
+    assert m_cell.is_claim_feasible(sel_lns)
+    assert sum(c.delay_s for c in sel_lns.values()) == pytest.approx(4.0)
+
+
+def test_colgen_solver_unified_2d_cap3_and_k4_coloring_diagnostic() -> None:
+    """ColGenSolver flies 3 crossing flights at 0 delay under cap=3; K4 core flags uncolorable."""
+    cfg = _cfg(
+        flight_levels_m=(80.0,),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        max_ground_delay_s=32.0,
+    )
+    requests = [
+        _request(1, (-3, 0), (3, 0), cfg),
+        _request(2, (0, -3), (0, 3), cfg),
+        _request(3, (-3, 3), (3, -3), cfg),
+    ]
+    res = ColGenSolver().solve(
+        requests,
+        cfg,
+        (),
+        _params(solver="highs", cell_capacity=3, ground_pad_capacity=1, max_air_overrun_hops=2),
+    )
+    assert res.stats["selected_flights"] == 3
+    assert res.stats["objective"] == pytest.approx(0.0)
+    assert res.stats["collision_audit_mode"] == "row_capacity_2d"
+    assert res.stats["cell_capacity"] == 3
+    assert res.stats["ground_pad_capacity"] == 1
+    assert res.stats["cell_row_peak_occupancy"] == 3
+    assert res.stats["cell_row_occupancy_histogram"][3] >= 1
+    coloring = res.stats["static_level_coloring"]
+    assert coloring["k_levels"] == 3
+    assert coloring["colorable"] is True
+    assert coloring["static_level_flights"] == 3
+    assert coloring["dynamic_level_change_flights"] == 0
+
+    # Pairwise-overlapping K4 where every individual (q, r, step) row has load == 2 <= 3.
+    edges = [
+        (1, 2, RowKey.cell(0, 0, 0, 1)),
+        (1, 3, RowKey.cell(1, 0, 0, 2)),
+        (1, 4, RowKey.cell(2, 0, 0, 3)),
+        (2, 3, RowKey.cell(3, 0, 0, 4)),
+        (2, 4, RowKey.cell(4, 0, 0, 5)),
+        (3, 4, RowKey.cell(5, 0, 0, 6)),
+    ]
+    claims_by_fid: dict[int, set[RowKey]] = {fid: set() for fid in (1, 2, 3, 4)}
+    for u, v, row in edges:
+        claims_by_fid[u].add(row)
+        claims_by_fid[v].add(row)
+    k4_sel = {
+        fid: _synthetic_column(fid, 0.0, frozenset(claims_by_fid[fid]))
+        for fid in (1, 2, 3, 4)
+    }
+    diag = solver_module._sector_capacity_diagnostics(
+        k4_sel, {}, _params(cell_capacity=3, ground_pad_capacity=1)
+    )
+    assert diag["cell_row_peak_occupancy"] == 2
+    k4_col = diag["static_level_coloring"]
+    assert k4_col["colorable"] is False
+    assert k4_col["max_clique_lower_bound"] == 4
+    assert k4_col["static_level_flights"] == 3
+    assert k4_col["dynamic_level_change_flights"] == 1

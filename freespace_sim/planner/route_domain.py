@@ -418,7 +418,9 @@ def _snapshot_request(
 class RowKey(tuple):
     """Tuple-compatible key for one capacity row.
 
-    Cell rows are ``("cell", q, r, level, step)`` and have capacity one.  Terminal
+    Cell rows are ``("cell", q, r, level, step)`` and take ``cell_capacity`` for
+    airspace levels (``level >= 0``) or ``ground_pad_capacity`` for customer ground-pad
+    dwell rows (``level < 0``), both defaulting to one on :class:`RowIndex`.  Terminal
     rows are ``("term", terminal_id, step)`` and take their capacity from a
     :class:`RowIndex` terminal registration.  Subclassing :class:`tuple` deliberately
     preserves equality, hashing, unpacking, and serialization compatibility with the
@@ -518,7 +520,7 @@ class RowKey(tuple):
 
 
 class RowIndex:
-    """Intern row keys to dense integer ids and own terminal row capacities.
+    """Intern row keys to dense integer ids and own cell, ground-pad, and terminal capacities.
 
     Unknown terminal capacity is an error rather than an implicit capacity-one fallback: the
     ledger's pad authority uses ``Terminal.capacity``, and silently substituting one would change
@@ -529,23 +531,58 @@ class RowIndex:
     def __init__(
         self,
         terminal_capacities: Mapping[Hashable, int] | None = None,
+        *,
+        cell_capacity: int = 1,
+        ground_pad_capacity: int = 1,
     ) -> None:
-        """Create an empty row-key intern table, pre-registering any terminal capacities.
+        """Create an empty row-key intern table with configurable cell and terminal capacities.
 
         Parameters
         ------------
         - terminal_capacities (Mapping[Hashable, int] | None): terminal id -> pad count to
           register up front, or ``None`` for none.
+        - cell_capacity (int): capacity of airspace cell rows (``level >= 0``); default ``1``.
+        - ground_pad_capacity (int): capacity of customer ground-pad rows (``level < 0``);
+          default ``1``.
 
         Return
         --------
-        - output (None): initializes the intern maps and the terminal-capacity registry.
+        - output (None): initializes the intern maps and capacity settings.
         """
+        for name, raw_cap in (
+            ("cell_capacity", cell_capacity),
+            ("ground_pad_capacity", ground_pad_capacity),
+        ):
+            if isinstance(raw_cap, bool):
+                raise TypeError(f"{name} must be an integer")
+            try:
+                cap = operator.index(raw_cap)
+            except TypeError as exc:
+                raise TypeError(f"{name} must be an integer") from exc
+            if cap < 1:
+                raise ValueError(f"{name} must be positive, got {cap}")
+            setattr(self, f"_{name}", cap)
         self._key_to_index: dict[RowKey, int] = {}
         self._index_to_key: list[RowKey] = []
         self._terminal_capacities: dict[Hashable, int] = {}
         for terminal_id, capacity in (terminal_capacities or {}).items():
             self.register_terminal(terminal_id, capacity)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore unpickled state, defaulting pre-multi-capacity archives to unit cell capacity."""
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_cell_capacity", 1)
+        self.__dict__.setdefault("_ground_pad_capacity", 1)
+
+    @property
+    def cell_capacity(self) -> int:
+        """Capacity assigned to airspace cell rows (``level >= 0``)."""
+        return self._cell_capacity
+
+    @property
+    def ground_pad_capacity(self) -> int:
+        """Capacity assigned to customer ground-pad rows (``level < 0``)."""
+        return self._ground_pad_capacity
 
     def register_terminal(
         self,
@@ -649,7 +686,7 @@ class RowIndex:
         return self._index_to_key[dense_id]
 
     def cap(self, key_or_index: RowKey | tuple[Any, ...] | int) -> int:
-        """Return the row's capacity: one for a cell row, the registered pad count for a terminal.
+        """Return the row's capacity: configured cell/ground-pad capacity or terminal pad count.
 
         Parameters
         ------------
@@ -657,8 +694,10 @@ class RowIndex:
 
         Return
         --------
-        - output (int): the capacity; raises ``KeyError`` if a terminal row's capacity was never
-          registered.
+        - output (int): ``cell_capacity`` for airspace cell rows (``level >= 0``),
+          ``ground_pad_capacity`` for customer ground-pad rows (``level < 0``), or the
+          registered pad count for terminal rows. Raises ``KeyError`` if a terminal row's
+          capacity was never registered.
         """
         if isinstance(key_or_index, (RowKey, tuple, list)):
             key = key_or_index if isinstance(key_or_index, RowKey) else RowKey(key_or_index)
@@ -669,7 +708,11 @@ class RowIndex:
                 raise TypeError("capacity expects a row key or integral row index") from exc
             key = self.key(dense_id)
         if key.kind == "cell":
-            return 1
+            return (
+                self._ground_pad_capacity
+                if tuple.__getitem__(key, 3) < 0
+                else self._cell_capacity
+            )
         terminal_id = key.terminal_id
         try:
             return self._terminal_capacities[terminal_id]

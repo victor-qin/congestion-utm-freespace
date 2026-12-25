@@ -287,7 +287,12 @@ def resolve_config_overrides(args: argparse.Namespace) -> dict[str, Any]:
     return parse_overrides(pairs, SimConfig, "--config")
 
 
-def _audit_lp_vertex_cdf(master_obj: Any) -> dict[str, Any] | None:
+def _audit_lp_vertex_cdf(
+    master_obj: Any,
+    *,
+    requests: Any = None,
+    cfg: Any = None,
+) -> dict[str, Any] | None:
     """Re-solve the final restricted master LP to a basic vertex and summarize max x per flight.
 
     Forces Gurobi barrier with crossover (``Method=2, Crossover=1``) post-solve without affecting
@@ -297,6 +302,9 @@ def _audit_lp_vertex_cdf(master_obj: Any) -> dict[str, Any] | None:
     Parameters
     ------------
     - master_obj (Any): final ``RestrictedMaster`` instance, or ``None`` if unavailable.
+    - requests (Sequence[FlightRequest] | None): optional requests used to tag tight
+      customer-endpoint cell rows separately from en-route cell rows.
+    - cfg (SimConfig | None): optional simulation config matching ``requests``.
 
     Return
     --------
@@ -346,7 +354,54 @@ def _audit_lp_vertex_cdf(master_obj: Any) -> dict[str, Any] | None:
     np.maximum.at(peak, col_group, x_clean)
     peak_snapped = np.where(peak >= 1.0 - eps, 1.0, np.where(peak <= eps, 0.0, peak))
     split_5pct = np.bincount(col_group[x_clean > 0.05], minlength=n_flights)
-    frac_cols = x_clean[(x_clean > eps) & (x_clean < 1.0 - eps)]
+    frac_mask = (x_clean > eps) & (x_clean < 1.0 - eps)
+    frac_cols = x_clean[frac_mask]
+    frac_binding_rows: dict[str, int] = {
+        "terminal": 0,
+        "ground_pad": 0,
+        "customer_endpoint_cell": 0,
+        "enroute_cell": 0,
+    }
+    frac_flight_kinds: dict[str, set[int]] = {key: set() for key in frac_binding_rows}
+    frac_indices = np.flatnonzero(frac_mask)
+    if frac_indices.size > 0:
+        from freespace_sim.planner.colgen.windows import endpoint_claim_cells
+        from freespace_sim.types import as_terminal
+
+        customer_cells: set[tuple[int, int]] = set()
+        if requests is not None and cfg is not None:
+            radius_m = cfg.effective_hover_radius_m
+            for req in requests:
+                if as_terminal(req.origin_terminal) is None:
+                    customer_cells.update(endpoint_claim_cells(req.origin, radius_m, cfg))
+                if as_terminal(req.dest_terminal) is None:
+                    customer_cells.update(endpoint_claim_cells(req.dest, radius_m, cfg))
+        loads = master_obj.fractional_loads(x_clean)
+        seen_binding: dict[Any, str | None] = {}
+        row_index = master_obj.row_index
+        for ci in frac_indices.tolist():
+            col = master_obj.columns[ci]
+            g_idx = int(col_group[ci])
+            is_frac_flight = bool(peak_snapped[g_idx] < 0.99)
+            for row in col.claims:
+                if row in seen_binding:
+                    kind = seen_binding[row]
+                else:
+                    if loads.get(row, 0.0) >= row_index.cap(row) - 1e-5:
+                        if row[0] == "term":
+                            kind = "terminal"
+                        elif row[3] < 0:
+                            kind = "ground_pad"
+                        elif (row[1], row[2]) in customer_cells:
+                            kind = "customer_endpoint_cell"
+                        else:
+                            kind = "enroute_cell"
+                        frac_binding_rows[kind] += 1
+                    else:
+                        kind = None
+                    seen_binding[row] = kind
+                if kind is not None and is_frac_flight:
+                    frac_flight_kinds[kind].add(g_idx)
     return {
         "backend": master_obj.backend_name,
         "lp_vertex_solve_s": time.monotonic() - lp_started,
@@ -365,7 +420,13 @@ def _audit_lp_vertex_cdf(master_obj: Any) -> dict[str, Any] | None:
         "flights_max_ge_99pct": int(np.sum(peak_snapped >= 0.99)),
         "flights_max_eq_1": int(np.sum(peak_snapped >= 1.0 - eps)),
         "flights_max_near_half": int(np.sum(np.abs(peak_snapped - 0.5) <= 1e-4)),
+        "flights_max_near_third": int(np.sum(np.abs(peak_snapped - (1.0 / 3.0)) <= 1e-3)),
+        "flights_max_near_two_thirds": int(np.sum(np.abs(peak_snapped - (2.0 / 3.0)) <= 1e-3)),
         "flights_split_above_5pct": int(np.sum(split_5pct >= 2)),
+        "fractional_binding_rows": frac_binding_rows,
+        "fractional_flights_by_binding_kind": {
+            key: len(val) for key, val in frac_flight_kinds.items()
+        },
         "sorted_flight_max_x": [round(float(v), 6) for v in np.sort(peak_snapped)],
     }
 
@@ -644,7 +705,16 @@ def prepare_zeta_seeds(
     fcfs_ordered = sorted(reqs, key=lambda request: request.sort_key())
     model = cost_model(config, solve_params)
     catalog = _terminal_catalog(fcfs_ordered, statics, config)
-    row_index = RowIndex()
+    if mode == "zeta_fcfs" and (
+        solve_params.cell_capacity > 1 or solve_params.ground_pad_capacity > 1
+    ):
+        raise ValueError(
+            "--zeta-seed zeta_fcfs uses the 3D single-occupancy ledger and requires cell_capacity=1"
+        )
+    row_index = RowIndex(
+        cell_capacity=solve_params.cell_capacity,
+        ground_pad_capacity=solve_params.ground_pad_capacity,
+    )
     for _point, terminal in catalog.entries:
         row_index.register_terminal(terminal)
     for req in fcfs_ordered:
@@ -852,6 +922,8 @@ def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
             shared += [flag, str(value)]
     if args.count:
         shared += ["--count", str(args.count)]
+    if getattr(args, "cell_capacity", None) is not None:
+        shared += ["--cell-capacity", str(args.cell_capacity)]
     for pair in getattr(args, "config", ()):
         shared += ["--config", pair]
     for pair in args.param:
@@ -901,6 +973,8 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
                         help="master LP/IP threads; default keeps COLGEN_GUROBI_THREADS or the solver default")
     parser.add_argument("--count", type=int, default=None,
                         help="solve only the first N requests in FCFS order")
+    parser.add_argument("--cell-capacity", type=int, default=None,
+                        help="2D airspace cell sector capacity (overrides ColGenParams.cell_capacity)")
     parser.add_argument("--config", action="append", default=[],
                         help="SimConfig override NAME=VALUE (repeatable; applies to both arms)")
     parser.add_argument("--param", action="append", default=[],
@@ -932,6 +1006,16 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         if not (math.isfinite(args.zeta_fcfs_leg_seconds) and args.zeta_fcfs_leg_seconds > 0):
             raise SystemExit("--zeta-fcfs-leg-seconds must be finite and positive")
     param_overrides, zeta_overrides, options_record = resolve_overrides(args)
+    if args.cell_capacity is not None:
+        cell_cap = typed_value("cell_capacity", args.cell_capacity, "int", "--cell-capacity")
+        if cell_cap < 1:
+            raise SystemExit(f"--cell-capacity must be positive, got {cell_cap}")
+        if "cell_capacity" in param_overrides and param_overrides["cell_capacity"] != cell_cap:
+            raise SystemExit(
+                f"conflicting cell_capacity overrides: --cell-capacity={cell_cap} vs "
+                f"--param cell_capacity={param_overrides['cell_capacity']}"
+            )
+        param_overrides["cell_capacity"] = cell_cap
     config_overrides = resolve_config_overrides(args)
     _mark("option_imports_resolved")
     if len(arms) > 1:
@@ -948,6 +1032,10 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
 
     from freespace_sim.planner.colgen.objective import cost_model, level_altitude_s
     from freespace_sim.planner.colgen.params import ColGenParams
+    from freespace_sim.planner.colgen.solver import (
+        _sector_capacity_diagnostics,
+        _static_wall_conflict,
+    )
     from freespace_sim.planner.colgen.translate import column_to_intent
     from freespace_sim.planner.colgen.zeta import ZetaOptions
     from freespace_sim.verify import find_interflight_conflict
@@ -1101,19 +1189,41 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     intents = (dict(result.intents) if args.pricing == "zeta" else
                {fid: column_to_intent(column, by_id[fid], cfg)
                 for fid, column in result.columns.items()})
-    conflict = find_interflight_conflict(list(intents.values()), cfg, terms)
+    selected_cols = getattr(result, "columns", {}) or {}
+    use_2d_audit = effective_params.cell_capacity > 1 or effective_params.ground_pad_capacity > 1
+    conflict = (
+        _static_wall_conflict(list(intents.values()), cfg, terms)
+        if use_2d_audit
+        else find_interflight_conflict(list(intents.values()), cfg, terms)
+    )
     model = cost_model(cfg, params)
     physical = math.fsum(model.intent_cost(intent, cfg) for intent in intents.values())
     ground_s = math.fsum(intent.ground_delay_s for intent in intents.values())
     hold_s = math.fsum(intent.air_hold_s for intent in intents.values())
     detour_s = math.fsum(intent.air_detour_m / cfg.nominal_speed_mps for intent in intents.values())
-    selected_cols = getattr(result, "columns", {}) or {}
     altitude_s = math.fsum(level_altitude_s(cfg, col.level) for col in selected_cols.values())
     level_counts = {
         str(cfg.flight_levels_m[lvl]): int(cnt)
         for lvl, cnt in sorted(Counter(col.level for col in selected_cols.values()).items())
     }
     master_obj = getattr(result, "master", None) if args.pricing == "zeta" else dp_last_master
+    if master_obj is not None:
+        violated_rows = len(master_obj.violated_claim_rows(selected_cols))
+    else:
+        from freespace_sim.planner.colgen.network import RowIndex
+
+        audit_ri = RowIndex(
+            {term.id: term.capacity for _pt, term in terms},
+            cell_capacity=effective_params.cell_capacity,
+            ground_pad_capacity=effective_params.ground_pad_capacity,
+        )
+        loads = Counter(row for col in selected_cols.values() for row in col.claims)
+        violated_rows = sum(1 for row, load in loads.items() if load > audit_ri.cap(row))
+    sector_2d = _sector_capacity_diagnostics(
+        selected_cols,
+        getattr(master_obj, "fixed_loads", {}) if master_obj is not None else {},
+        effective_params,
+    )
     audit = {"served": len(intents), "denied": len(requests) - len(intents),
              "objective_cost_recomputed": physical + (len(requests) - len(intents)) * params.M,
              "cost_components": {
@@ -1127,7 +1237,12 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
              },
              "flight_levels_m": cfg.flight_levels_m,
              "level_counts": level_counts,
-             "lp_vertex_integrality": _audit_lp_vertex_cdf(master_obj),
+             "lp_vertex_integrality": _audit_lp_vertex_cdf(
+                 master_obj, requests=requests, cfg=cfg
+             ),
+             "collision_audit_mode": sector_2d["collision_audit_mode"],
+             "violated_rows": violated_rows,
+             "sector_2d_diagnostics": sector_2d,
              "collision_pair": conflict,
              "all_intents_accepted": all(intent.accepted for intent in intents.values()),
              "audit_s": time.monotonic() - audit_started}
@@ -1169,8 +1284,11 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     print(json.dumps({"event": "done", "solve_s": solve_s, "served": audit["served"],
                       "termination": report["termination_reason"],
                       "collision": conflict is not None}), flush=True)
-    if conflict is not None or not audit["all_intents_accepted"]:
-        raise SystemExit("audit failed: selected schedule collides or a route was not accepted")
+    if conflict is not None or violated_rows > 0 or not audit["all_intents_accepted"]:
+        raise SystemExit(
+            "audit failed: selected schedule collides, violates row capacity, "
+            "or a route was not accepted"
+        )
     _finish_trace(args.out)
 
 

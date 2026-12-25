@@ -325,6 +325,15 @@ class ColGenParams:
     # `columns_per_flight != 1` was explicitly set) while leaving `columns_per_flight = 1`
     # untouched for DP/GPU solvers and direct `price_zeta` unit calls.
     zeta_columns_per_flight: int | None = None
+    # Capacity of each airspace cell-time sector row ("cell", q, r, level >= 0, step).
+    # 1 (default) enforces single-occupancy 3D flight-level tubes; > 1 (e.g. 3) unifies
+    # multiple cruise levels vertically into a 2D multi-capacity sector with 3D height
+    # assignment deferred to post-processing.
+    cell_capacity: int = 1
+    # Capacity of each customer ground-pad row ("cell", q, r, -1, step). Kept separate
+    # from `cell_capacity` so physical customer ground pads remain single-occupancy (1)
+    # even when airspace sectors use `cell_capacity > 1`.
+    ground_pad_capacity: int = 1
 
     def __setstate__(self, state: list[object]) -> None:
         """Restore positional slot state; fields appended after archiving take defaults.
@@ -764,3 +773,14 @@ class ColGenParams:
             if z_cols < 1:
                 raise ValueError("zeta_columns_per_flight must be positive")
             object.__setattr__(self, "zeta_columns_per_flight", z_cols)
+        for name in ("cell_capacity", "ground_pad_capacity"):
+            value = getattr(self, name)
+            if isinstance(value, bool):
+                raise TypeError(f"{name} must be an integer")
+            try:
+                cap_val = operator.index(value)
+            except TypeError as exc:
+                raise TypeError(f"{name} must be an integer") from exc
+            if cap_val < 1:
+                raise ValueError(f"{name} must be positive")
+            object.__setattr__(self, name, cap_val)

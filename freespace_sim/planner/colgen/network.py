@@ -263,7 +263,16 @@ def _collect_single_leg_claims(
     *,
     include_leg_holds: bool = True,
 ) -> set[RowKey]:
-    """Collect cell-visit and endpoint claims for one leg without side effects."""
+    """Collect cell-visit and endpoint claims for one leg without side effects.
+
+    Hub endpoints claim ``RowKey.term(terminal.id, step)`` at ``terminal.capacity``.
+    Customer untagged hover/climb/descent cylinders claim ``RowKey.cell(q, r, level, step)``
+    across ``range(len(fg.levels))`` with unit coefficient per column (deduplicated via
+    ``frozenset``); under unified 2D mode (``flight_levels_m = (80.0,)``, ``cell_capacity = 3``),
+    a customer hover/climb cylinder consumes 1 of the 3 sector slots on ``("cell", q, r, 0, step)``
+    while ``fg.ground_pad_rows`` separately emits ``("cell", q, r, -1, step)`` governed by
+    ``ground_pad_capacity`` (default 1) so physical customer ground pads stay single-occupancy.
+    """
     claims: set[RowKey] = set()
     for visit_step, (q, r) in enumerate(column.cell_path, start=corridor_start_step):
         claims.update(

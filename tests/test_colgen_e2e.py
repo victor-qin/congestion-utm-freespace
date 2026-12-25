@@ -2249,3 +2249,96 @@ def test_multi_level_dp_and_zeta_parity_and_e2e_solves():
     res_rt_exact = price_zeta(zg_rt_exact, all_lv0_duals, 0.0, params, known_columns=(lv0_rt_seed,))
     assert res_rt_exact.complete and res_rt_exact.column is not None
     assert res_rt_exact.column.level > 0
+
+
+def test_solve_zeta_unified_2d_cap3_one_way_and_round_trip_ground_pad():
+    """Unified 2D cap=3 lets 3 crossing flights share 80 m while keeping customer ground pads cap=1."""
+    from freespace_sim.planner.colgen.batch import run_batch
+    from freespace_sim.planner.colgen.solver import _static_wall_conflict
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(80.0,),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        max_ground_delay_s=240.0,
+        max_detour_factor=2.5,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+        region_size_m=(12_000.0, 12_000.0),
+    )
+    opts = ZetaOptions(
+        connection_mode="hex12",
+        forward_cruise=True,
+        compiled_loop=False,
+        compiled_history=False,
+        compiled_route_coverage=False,
+        native_state_index=False,
+    )
+    params = ColGenParams(
+        solver="highs",
+        max_air_overrun_hops=4,
+        seed_ladder_steps=10,
+        time_limit_s=30.0,
+        ip_time_limit_s=5.0,
+        ip_reserve_s=3.0,
+        cell_capacity=3,
+        ground_pad_capacity=1,
+    )
+
+    # 1. Three crossing one-way flights share cell (0, 0, 0, step) at zero delay.
+    ow_reqs = [
+        FlightRequest(1, _point((-3, 0), cfg), _point((3, 0), cfg), 0.0),
+        FlightRequest(2, _point((0, -3), cfg), _point((0, 3), cfg), 0.0),
+        FlightRequest(3, _point((-3, 3), cfg), _point((3, -3), cfg), 0.0),
+    ]
+    ow_res = solve_zeta(ow_reqs, cfg, (), params, options=opts)
+    assert ow_res.stats["served"] == 3 and ow_res.stats["denied"] == 0
+    assert ow_res.stats["objective_cost"] == pytest.approx(0.0)
+    assert ow_res.stats["violated_rows"] == 0
+    assert ow_res.stats["collision_audit_mode"] == "row_capacity_2d"
+    assert ow_res.stats["cell_row_peak_occupancy"] == 3
+    assert ow_res.stats["static_level_coloring"]["colorable"] is True
+    assert ow_res.stats["static_level_coloring"]["static_level_flights"] == 3
+    assert "2D sector row capacity" in ow_res.stats["certificate_scope"]
+    assert ow_res.stats["collision_pair"] is None
+    # Static-wall audit still rejects an intent entering a permanent terminal wall.
+    wall_term = Terminal("wall", 1, 180.0)
+    assert _static_wall_conflict(
+        list(ow_res.intents.values()), cfg, [(_point((0, 0), cfg), wall_term)]
+    ) == (1, -1)
+
+    # sim.run batch filing rejects cell_capacity > 1 explicitly.
+    with pytest.raises(NotImplementedError, match="requires cell_capacity=1"):
+        _run_direct_batch(ow_reqs, cfg, params)
+
+    # 2. Two round-trip flights sharing one customer ground pad must serialize level=-1 dwell.
+    hub = Terminal("hub", 4, 180.0)
+    statics = ((_point((0, 0), cfg), hub),)
+    rt_reqs = [
+        FlightRequest(
+            1, _point((0, 0), cfg), _point((4, 0), cfg), 0.0,
+            origin_terminal=hub, return_to_origin=True, turnaround_s=20.0,
+        ),
+        FlightRequest(
+            2, _point((0, 0), cfg), _point((4, 0), cfg), 0.0,
+            origin_terminal=hub, return_to_origin=True, turnaround_s=20.0,
+        ),
+    ]
+    rt_res = solve_zeta(rt_reqs, cfg, statics, params, options=opts)
+    assert rt_res.stats["served"] == 2 and rt_res.stats["denied"] == 0
+    assert rt_res.stats["violated_rows"] == 0
+    assert rt_res.stats["ground_pad_peak_occupancy"] == 1
+    assert rt_res.master.is_claim_feasible(rt_res.columns)
+    pad_sets = [
+        {r for r in col.claims if r.kind == "cell" and r.level == -1}
+        for col in rt_res.columns.values()
+    ]
+    assert all(pad_sets)
+    assert pad_sets[0].isdisjoint(pad_sets[1])
+    assert rt_res.master.row_index.cap(next(iter(pad_sets[0]))) == 1
+    air_row = next(r for r in rt_res.columns[1].claims if r.kind == "cell" and r.level == 0)
+    assert rt_res.master.row_index.cap(air_row) == 3
+    del run_batch

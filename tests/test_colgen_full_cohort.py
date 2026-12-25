@@ -570,3 +570,127 @@ def test_config_overrides_forward_and_audit_multi_level_lp_vertex(tmp_path, monk
     assert sorted_max == sorted(sorted_max)
     assert "altitude_s" in report["audit"]["cost_components"]
     assert "altitude_cost" in report["audit"]["cost_components"]
+
+
+def test_colgen_full_cohort_cell_capacity_3_audit_and_sequence_forwarding(tmp_path, monkeypatch):
+    """--cell-capacity validates, forwards in run_sequence, and audits unified 2D cap=3 solves."""
+    source = Path(cohort.__file__).with_name("worker_seed_full_input.json")
+    commands = []
+    with monkeypatch.context() as mp:
+        mp.setattr(cohort.subprocess, "run", lambda command, **kw: commands.append(command))
+        cohort.main([
+            "--pricing", "dp,zeta",
+            "--input", str(source),
+            "--out", str(tmp_path / "seq_cap3.json"),
+            "--cell-capacity", "3",
+        ])
+    assert len(commands) == 2
+    for command in commands:
+        assert "--cell-capacity" in command and "3" in command
+
+    with pytest.raises(SystemExit, match="--cell-capacity must be positive"):
+        cohort.main([
+            "--pricing", "zeta",
+            "--input", str(source),
+            "--out", str(tmp_path / "bad_cap.json"),
+            "--cell-capacity", "0",
+        ])
+    with pytest.raises(SystemExit, match="conflicting cell_capacity overrides"):
+        cohort.main([
+            "--pricing", "zeta",
+            "--input", str(source),
+            "--out", str(tmp_path / "conflict_cap.json"),
+            "--cell-capacity", "3",
+            "--param", "cell_capacity=2",
+        ])
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(80.0,),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        max_ground_delay_s=64.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    radius = hg.circumradius(cfg)
+
+    def pt(q: int, r: int) -> list[float]:
+        x, y = hg.hex_center(q, r, radius)
+        return [x, y, 0.0]
+
+    payload = {
+        "config": {
+            "planner": "colgen",
+            "flight_levels_m": [80.0],
+            "airspace_ceiling_m": 125.0,
+            "corridor_height_m": 14.0,
+            "region_center_latlon": [32.9, -97.04],
+            "region_size_m": [12000.0, 12000.0],
+            "max_ground_delay_s": 64.0,
+            "terminal_airspace_always_active": True,
+            "fixed_exit_lanes": True,
+        },
+        "static_terminals": [],
+        "params": {
+            "solver": "highs",
+            "time_limit_s": 20.0,
+            "ip_time_limit_s": 3.0,
+            "ip_reserve_s": 2.0,
+        },
+        "requests": [
+            {"flight_id": 1, "origin": pt(-3, 0), "dest": pt(3, 0), "t_request": 0.0, "t_departure": 0.0, "origin_terminal": None, "dest_terminal": None, "uss_id": "u0"},
+            {"flight_id": 2, "origin": pt(0, -3), "dest": pt(0, 3), "t_request": 0.0, "t_departure": 0.0, "origin_terminal": None, "dest_terminal": None, "uss_id": "u0"},
+            {"flight_id": 3, "origin": pt(-3, 3), "dest": pt(3, -3), "t_request": 0.0, "t_departure": 0.0, "origin_terminal": None, "dest_terminal": None, "uss_id": "u0"},
+        ],
+    }
+    inp = tmp_path / "cross3_cap3.json"
+    inp.write_text(json.dumps(payload))
+    out = tmp_path / "cross3_cap3_out.json"
+    cohort.main([
+        "--input", str(inp),
+        "--out", str(out),
+        "--pricing", "zeta",
+        "--workers", "0",
+        "--memory-limit-gib", "16",
+        "--cell-capacity", "3",
+        "--config", "flight_levels_m=[80.0]",
+        "--param", "solver=highs",
+        "--param", "max_air_overrun_hops=4",
+        "--zeta-option", "compiled_loop=False",
+        "--zeta-option", "compiled_history=False",
+        "--zeta-option", "compiled_route_coverage=False",
+        "--zeta-option", "native_state_index=False",
+    ])
+    report = json.loads(out.read_text())
+    assert report["params"]["cell_capacity"] == 3
+    audit = report["audit"]
+    assert audit["served"] == 3 and audit["denied"] == 0
+    assert audit["objective_cost_recomputed"] == pytest.approx(0.0)
+    assert audit["collision_audit_mode"] == "row_capacity_2d"
+    assert audit["violated_rows"] == 0
+    assert audit["collision_pair"] is None
+    assert audit["all_intents_accepted"] is True
+    sec = audit["sector_2d_diagnostics"]
+    assert sec["cell_row_peak_occupancy"] == 3
+    assert sec["static_level_coloring"]["colorable"] is True
+    lpv = audit["lp_vertex_integrality"]
+    assert "fractional_binding_rows" in lpv
+    assert "flights_max_near_third" in lpv
+    assert "flights_max_near_two_thirds" in lpv
+    assert set(lpv["fractional_binding_rows"]) == {
+        "terminal",
+        "ground_pad",
+        "customer_endpoint_cell",
+        "enroute_cell",
+    }
+
+    with pytest.raises(ValueError, match="zeta_fcfs.*requires cell_capacity=1"):
+        cohort.prepare_zeta_seeds(
+            "zeta_fcfs",
+            cohort.load_input(inp.read_bytes(), None)[1],
+            cfg,
+            (),
+            ColGenParams(solver="highs", cell_capacity=3),
+            ZetaOptions(),
+        )

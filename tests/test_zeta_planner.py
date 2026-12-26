@@ -359,8 +359,12 @@ def test_zeta_refuses_unsupported_setups_before_any_work(setting: str, monkeypat
         get_planner("zeta", _params()).plan(request, ReservationLedger(cfg), cfg)
 
 
-def test_zeta_multi_level_separates_crossing_flights_cleanly() -> None:
+@pytest.mark.parametrize("native", [False, True])
+def test_zeta_multi_level_separates_crossing_flights_cleanly(native: bool) -> None:
     """Standalone Zeta separates crossing/round-trip flights and handles uniform vs level-specific walls."""
+    if native:
+        pytest.importorskip("numba")
+        pytest.importorskip("Cython")
     from freespace_sim import verify
     from freespace_sim.geometry import BoxSpec
     from freespace_sim.planner.route_cost import cost_model
@@ -381,19 +385,23 @@ def test_zeta_multi_level_separates_crossing_flights_cleanly() -> None:
     base_opts = replace(
         _params().options, merge_equivalent_histories=False, merge_shorter_histories=False,
     )
-    native_res = run(
-        cfg,
-        requests=requests,
-        progress=False,
-        planner_params=replace(_params(), options=replace(base_opts, backend="compiled", compiled_loop=True)),
-    )
     ref_res = run(
         cfg,
         requests=requests,
         progress=False,
         planner_params=replace(_params(), options=replace(base_opts, backend="reference", compiled_loop=False)),
     )
-    for res in (native_res, ref_res):
+    if native:
+        native_res = run(
+            cfg,
+            requests=requests,
+            progress=False,
+            planner_params=replace(_params(), options=replace(base_opts, backend="compiled", compiled_loop=True)),
+        )
+        runs = (native_res, ref_res)
+    else:
+        runs = (ref_res,)
+    for res in runs:
         assert res.verified and len(res.accepted) == 2
         assert verify.find_interflight_conflict(res.intents, cfg) is None
         cruise_zs = {
@@ -402,11 +410,13 @@ def test_zeta_multi_level_separates_crossing_flights_cleanly() -> None:
         }
         assert len(cruise_zs) == 2
         assert all(intent.ground_delay_s == 0.0 for intent in res.accepted)
-    assert [
-        (round(float(i.centerline[1][0][2]), 1), round(i.cost, 6)) for i in native_res.accepted
-    ] == [
-        (round(float(i.centerline[1][0][2]), 1), round(i.cost, 6)) for i in ref_res.accepted
-    ]
+    if native:
+        assert [
+            (round(float(i.centerline[1][0][2]), 1), round(i.cost, 6)) for i in native_res.accepted
+        ] == [
+            (round(float(i.centerline[1][0][2]), 1), round(i.cost, 6)) for i in ref_res.accepted
+        ]
+        return
 
     # Multi-level round-trip hub itinerary under standalone FCFS Zeta*.
     hub = Terminal("ml_rt_hub", capacity=2, radius=180.0)

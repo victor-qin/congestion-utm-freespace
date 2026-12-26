@@ -90,6 +90,14 @@ _MAX_SEARCH_COUNTERS: tuple[str, ...] = (
 )
 
 
+def _step_release_s(step: int, dt_s: float) -> float:
+    """Return a synthetic departure timestamp whose ``ceil(t / dt_s)`` equals ``step``."""
+    stamp = step * dt_s
+    while step > 0 and int(math.ceil(stamp / dt_s)) > step:
+        stamp = math.nextafter(stamp, -math.inf)
+    return stamp
+
+
 def _rejected(req: FlightRequest, reason: DenialReason) -> OperationalIntent:
     """Keep the original request and planner label on a rejected itinerary."""
     return OperationalIntent(
@@ -1007,7 +1015,7 @@ class RoundTripZetaState:
         return replace(
             base,
             _cfg=cfg,
-            request=replace(base.request, t_departure=first * self.dt_s),
+            request=replace(base.request, t_departure=_step_release_s(first, self.dt_s)),
             base_step=first,
             latest_departure_step=last,
             max_step=last + self.ret_span_steps,

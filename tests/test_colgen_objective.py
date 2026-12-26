@@ -398,8 +398,12 @@ def test_endpoint_claims_cache_is_bounded():
     ) == pricing._endpoint_claims_uncached(graph, cfg, origin=True, step=0, timing_steps=0)
 
 
-def test_level_altitude_cost_matches_intent_cost_and_preserves_level_zero():
+@pytest.mark.parametrize("compiled_loop", [False, True])
+def test_level_altitude_cost_matches_intent_cost_and_preserves_level_zero(compiled_loop: bool):
     """Excess altitude seconds match ``intent_cost`` for single-leg and round-trip columns."""
+    if compiled_loop:
+        pytest.importorskip("numba")
+        pytest.importorskip("Cython")
     from freespace_sim.planner.colgen.objective import level_altitude_s
     from freespace_sim.planner.colgen.translate import Column, column_to_intent
 
@@ -528,18 +532,17 @@ def test_level_altitude_cost_matches_intent_cost_and_preserves_level_zero():
     cfg_1lvl = _cfg(flight_levels_m=(30.0,))
     fg_1lvl = build_flight_graph(req_ow, cfg_1lvl, (), params_cost)
     assert seed_column(fg_1lvl, cfg_1lvl, model=three_arg).level == 0
-    for compiled_loop in (False, True):
-        z_graph = ZetaGraph(
-            fg_1lvl,
-            cfg_1lvl,
-            RowIndex(),
-            ZetaOptions(
-                backend="compiled" if compiled_loop else "reference",
-                compiled_loop=compiled_loop,
-                compiled_history=False,
-                compiled_route_coverage=False,
-                native_state_index=False,
-            ),
-        )
-        z_res = zeta_search(z_graph, {}, SearchSettings(model=three_arg))
-        assert z_res.complete and z_res.route is not None and z_res.route.level == 0
+    z_graph = ZetaGraph(
+        fg_1lvl,
+        cfg_1lvl,
+        RowIndex(),
+        ZetaOptions(
+            backend="compiled" if compiled_loop else "reference",
+            compiled_loop=compiled_loop,
+            compiled_history=False,
+            compiled_route_coverage=False,
+            native_state_index=False,
+        ),
+    )
+    z_res = zeta_search(z_graph, {}, SearchSettings(model=three_arg))
+    assert z_res.complete and z_res.route is not None and z_res.route.level == 0

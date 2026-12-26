@@ -2490,6 +2490,124 @@ def test_multi_level_dp_and_zeta_parity_and_e2e_solves():
     finally:
         _pricing_mod._dp_kernel = orig_dp_kernel_diag
 
+    # Round-trip A* bootstrap aggregates goal labels across both legs and tracks native A* decline.
+    from freespace_sim.planner.colgen import bootstrap_kernel as _boot_kernel
+
+    _pricing_mod.clear_search_record()
+    rc_ast, col_ast = price_flight(
+        fg_rt,
+        lv0_rt_duals,
+        0.0,
+        cfg,
+        replace(params, bootstrap_roots=1, bootstrap_method="astar"),
+        heuristic_only=True,
+        require_improving=False,
+    )
+    assert col_ast is not None and math.isfinite(rc_ast)
+    rec_ast = _pricing_mod.last_search_record()
+    if _pricing_mod._dp_kernel() is not None:
+        assert rec_ast["bootstrap_goal_labels"] >= 4
+
+    orig_goal_native = _boot_kernel.goal_directed_bootstrap
+    def _decline_goal(*_a, diagnostics, **_kw):
+        diagnostics.update(native_used=False, decline_reason="forced_decline")
+        return None
+    _boot_kernel.goal_directed_bootstrap = _decline_goal
+    try:
+        _pricing_mod.clear_search_record()
+        rc_agd, col_agd = price_flight(
+            fg_rt,
+            lv0_rt_duals,
+            0.0,
+            cfg,
+            replace(params, bootstrap_roots=1, bootstrap_method="astar"),
+            heuristic_only=True,
+            require_improving=False,
+        )
+        assert col_agd is not None and math.isfinite(rc_agd)
+        rec_agd = _pricing_mod.last_search_record()
+        if _pricing_mod._dp_kernel() is not None:
+            assert rec_agd["declined"] is True
+            assert rec_agd["bootstrap_goal_native"] is False
+            assert rec_agd["fallback_s"] > 0.0
+    finally:
+        _boot_kernel.goal_directed_bootstrap = orig_goal_native
+
+    # Round-trip PricingTimeout during fallback must still publish accumulated diagnostics.
+    orig_best_col = _pricing_mod._best_column
+    orig_dp_to = _pricing_mod._dp_kernel
+    calls = {"n": 0}
+    def _timeout_second(*_a, **_kw):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise _pricing_mod.PricingTimeout("injected timeout")
+        return orig_best_col(*_a, **_kw)
+    _pricing_mod._dp_kernel = lambda: None
+    _pricing_mod._best_column = _timeout_second
+    try:
+        _pricing_mod.clear_search_record()
+        with pytest.raises(_pricing_mod.PricingTimeout):
+            price_flight(
+                fg_rt,
+                lv0_rt_duals,
+                0.0,
+                cfg,
+                replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+                heuristic_only=True,
+                require_improving=False,
+            )
+        rec_to = _pricing_mod.last_search_record()
+        assert rec_to["declined"] is True
+        assert rec_to["fallback_s"] > 0.0
+    finally:
+        _pricing_mod._best_column = orig_best_col
+        _pricing_mod._dp_kernel = orig_dp_to
+
+    # Multi-level one-way heuristic_only aggregates all restricted searches and fallback counts.
+    fg_ow_ml = build_flight_graph(cases[0][1], cfg, (), params)
+    ow_ml_duals = {
+        RowKey.cell(c[0], c[1], 0, s): 50.0
+        for c in fg_ow_ml.corridor_cells
+        if c not in (fg_ow_ml.origin_cell, fg_ow_ml.dest_cell)
+        for s in range(fg_ow_ml.base_step, fg_ow_ml.base_step + 12)
+    }
+    _pricing_mod.clear_search_record()
+    rc_owh, col_owh = price_flight(
+        fg_ow_ml,
+        ow_ml_duals,
+        0.0,
+        cfg,
+        replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+        heuristic_only=True,
+        require_improving=False,
+    )
+    assert col_owh is not None and math.isfinite(rc_owh)
+    rec_owh = _pricing_mod.last_search_record()
+    if _pricing_mod._dp_kernel() is not None:
+        assert rec_owh["n_labels"] == rec_owh["bootstrap_labels"]
+        assert rec_owh["attempts"] >= 2
+
+    fb_before = int(_pricing_mod.kernel_stats().get("fell_back", 0))
+    orig_dp_ow = _pricing_mod._dp_kernel
+    _pricing_mod._dp_kernel = lambda: None
+    try:
+        _pricing_mod.clear_search_record()
+        price_flight(
+            fg_ow_ml,
+            ow_ml_duals,
+            0.0,
+            cfg,
+            replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+            heuristic_only=True,
+            require_improving=False,
+        )
+        rec_owf = _pricing_mod.last_search_record()
+        assert int(_pricing_mod.kernel_stats().get("fell_back", 0)) - fb_before >= 2
+        assert rec_owf["declined"] is True
+        assert rec_owf["fallback_s"] > 0.0
+    finally:
+        _pricing_mod._dp_kernel = orig_dp_ow
+
 
 def test_solve_zeta_unified_2d_cap3_one_way_and_round_trip_ground_pad():
     """Unified 2D cap=3 lets 3 crossing flights share 80 m while keeping customer ground pads cap=1."""

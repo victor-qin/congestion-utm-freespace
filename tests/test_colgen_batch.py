@@ -630,11 +630,14 @@ def test_run_batch_plans_round_trip_warm_start_and_rejects_air_hold():
         FlightRequest(1, _pt(-5, 0), _pt(5, 0), 0.0),
         FlightRequest(2, _pt(0, 0), _pt(5, 0), 300.0, origin_terminal=ws_hub),
     ]
+    ws_params = ColGenParams(solver="highs", warm_start_planner="astar")
+    ws_seeds = batch._build_warm_start(ws_reqs, cfg, [], ws_params)
+    assert ws_seeds is not None and set(ws_seeds) == {1, 2}
     ws_res = sim_module.run(
         cfg,
         requests=ws_reqs,
         planner_name="colgen",
-        planner_params=ColGenParams(solver="highs", warm_start_planner="astar"),
+        planner_params=ws_params,
         static_terminals=[],
         progress=False,
     )

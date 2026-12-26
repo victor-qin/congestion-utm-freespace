@@ -633,6 +633,7 @@ def test_run_batch_plans_round_trip_warm_start_and_rejects_air_hold():
     ws_params = ColGenParams(solver="highs", warm_start_planner="astar")
     ws_seeds = batch._build_warm_start(ws_reqs, cfg, [], ws_params)
     assert ws_seeds is not None and set(ws_seeds) == {1, 2}
+    assert ws_seeds[1] and all((0, 0) not in col.cell_path for col in ws_seeds[1])
     ws_res = sim_module.run(
         cfg,
         requests=ws_reqs,

@@ -27,7 +27,7 @@ import numpy as np
 
 from ...config import SimConfig
 from ...types import FlightRequest, as_terminal
-from .objective import DELAY_MODEL, CostModel, cost_model, level_altitude_s
+from .objective import DELAY_MODEL, CostModel, cost_model, evaluate_cost, level_altitude_s
 from .network import (
     FlightGraph,
     FlightGraphInfeasible,
@@ -387,7 +387,8 @@ def _retime_column(
     delay_s = (
         0.0
         if ret_step is not None
-        else model.evaluate(
+        else evaluate_cost(
+            model,
             ground_s=(departure_step - graph.base_step) * cfg.dt_s,
             air_hold_s=air_hold_s,
             air_detour_s=air_detour_s,

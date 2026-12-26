@@ -1414,7 +1414,11 @@ def price_round_trip_zeta(
             and sub_res.column is not None
             and sub_res.column not in all_known_set
         ):
-            upper = max(sub_res.reduced_cost, margin - min(global_lb, best_cost))
+            upper = (
+                math.inf
+                if sub is not rt.substates[-1]
+                else max(best_rc, sub_res.reduced_cost, margin - min(global_lb, best_cost))
+            )
             if global_merge_err > 0.0 and math.isfinite(upper):
                 upper = math.nextafter(upper + global_merge_err, math.inf)
             return ZetaPricingResult(

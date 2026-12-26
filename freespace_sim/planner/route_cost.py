@@ -25,7 +25,14 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["CostModel", "DELAY_MODEL", "cost_model", "level_altitude_s"]
+__all__ = ["CostModel", "DELAY_MODEL", "cost_model", "evaluate_cost", "level_altitude_s"]
+
+_OMIT = object()
+
+
+def _leg_climb_descent_m(z_m: float, ground_m: float) -> float:
+    """Return mandatory climb-plus-descent vertical distance in metres for one leg at ``z_m``."""
+    return 2.0 * max(0.0, z_m - ground_m)
 
 
 def level_altitude_s(cfg: Any, level: int, *, legs: int = 1) -> float:
@@ -55,10 +62,8 @@ def level_altitude_s(cfg: Any, level: int, *, legs: int = 1) -> float:
     if level == 0:
         return 0.0
     ground = float(cfg.ground_level_m)
-    z0 = float(levels[0])
-    z = float(levels[level])
-    base_leg_m = max(0.0, z0 - ground) + max(0.0, z0 - ground)
-    leg_m = max(0.0, z - ground) + max(0.0, z - ground)
+    base_leg_m = _leg_climb_descent_m(float(levels[0]), ground)
+    leg_m = _leg_climb_descent_m(float(levels[level]), ground)
     excess_m = max(0.0, legs * leg_m - legs * base_leg_m)
     return 0.0 if excess_m <= 0.0 else excess_m / float(cfg.climb_rate_mps)
 
@@ -84,6 +89,32 @@ class CostModel:
     air_weight: float = 1.0
     hold_weight: float | None = None
     altitude_weight: float | None = None
+
+    def __setstate__(self, state: Any) -> None:
+        """Restore pickled state, defaulting pre-multi-level archives to ``altitude_weight=None``."""
+        dict_state: dict[str, Any] | None = None
+        slot_state: Any = state
+        if (
+            isinstance(state, tuple)
+            and len(state) == 2
+            and (state[0] is None or isinstance(state[0], dict))
+            and (state[1] is None or isinstance(state[1], dict))
+        ):
+            dict_state, slot_state = state
+        if dict_state:
+            for key, value in dict_state.items():
+                object.__setattr__(self, key, value)
+        if isinstance(slot_state, dict):
+            for key, value in slot_state.items():
+                object.__setattr__(self, key, value)
+        for field_name, default in (
+            ("ground_weight", 1.0),
+            ("air_weight", 1.0),
+            ("hold_weight", None),
+            ("altitude_weight", None),
+        ):
+            if not hasattr(self, field_name):
+                object.__setattr__(self, field_name, default)
 
     @property
     def hover_per_s(self) -> float:
@@ -122,14 +153,15 @@ class CostModel:
         """Price translated trajectory metrics in this solve's objective units."""
 
         n_legs = 1 + len(getattr(intent, "leg_starts", ()) or ())
-        ground = float(cfg.ground_level_m)
-        z0 = float(cfg.flight_levels_m[0])
-        base_leg_alt_m = max(0.0, z0 - ground) + max(0.0, z0 - ground)
+        base_leg_alt_m = _leg_climb_descent_m(
+            float(cfg.flight_levels_m[0]), float(cfg.ground_level_m)
+        )
         excess_alt_m = max(
             0.0, float(getattr(intent, "altitude_change_m", 0.0)) - n_legs * base_leg_alt_m
         )
         altitude_s = 0.0 if excess_alt_m <= 0.0 else excess_alt_m / float(cfg.climb_rate_mps)
-        return self.evaluate(
+        return evaluate_cost(
+            self,
             ground_s=intent.ground_delay_s,
             air_hold_s=intent.air_hold_s,
             air_detour_s=intent.air_detour_m / cfg.nominal_speed_mps,
@@ -142,6 +174,60 @@ class CostModel:
         """Pricing's objective: what one column is worth against the current duals."""
 
         return benefit - cost - dual_cost - pi_f
+
+
+def evaluate_cost(
+    model: CostModel,
+    *,
+    ground_s: float,
+    air_hold_s: Any = _OMIT,
+    air_detour_s: Any = _OMIT,
+    altitude_s: float = 0.0,
+) -> float:
+    """Evaluate ``model.evaluate`` while omitting ``altitude_s`` when zero.
+
+    Preserves omitted versus explicit ``air_hold_s`` and ``air_detour_s`` arguments and
+    keeps single-level runs compatible with three-parameter ``CostModel.evaluate`` subclasses.
+
+    Parameters
+    ------------
+    - model (CostModel): cost objective instance or subclass.
+    - ground_s (float): ground delay seconds.
+    - air_hold_s (float | object): optional airborne hover seconds.
+    - air_detour_s (float | object): optional horizontal detour seconds.
+    - altitude_s (float): excess climb/descent seconds above ``flight_levels_m[0]``.
+
+    Return
+    --------
+    - output (float): objective cost returned by ``model.evaluate``.
+    """
+
+    if altitude_s == 0.0:
+        if air_hold_s is _OMIT and air_detour_s is _OMIT:
+            return model.evaluate(ground_s=ground_s)
+        if air_hold_s is _OMIT:
+            return model.evaluate(ground_s=ground_s, air_detour_s=air_detour_s)
+        if air_detour_s is _OMIT:
+            return model.evaluate(ground_s=ground_s, air_hold_s=air_hold_s)
+        return model.evaluate(
+            ground_s=ground_s, air_hold_s=air_hold_s, air_detour_s=air_detour_s
+        )
+    if air_hold_s is _OMIT and air_detour_s is _OMIT:
+        return model.evaluate(ground_s=ground_s, altitude_s=altitude_s)
+    if air_hold_s is _OMIT:
+        return model.evaluate(
+            ground_s=ground_s, air_detour_s=air_detour_s, altitude_s=altitude_s
+        )
+    if air_detour_s is _OMIT:
+        return model.evaluate(
+            ground_s=ground_s, air_hold_s=air_hold_s, altitude_s=altitude_s
+        )
+    return model.evaluate(
+        ground_s=ground_s,
+        air_hold_s=air_hold_s,
+        air_detour_s=air_detour_s,
+        altitude_s=altitude_s,
+    )
 
 
 #: The equal-weight objective: one second of ground delay costs the same as one second of

@@ -880,6 +880,7 @@ class _FlightSearchCache:
         "seed_delay_certified",
         "seed_by_forbidden",
         "out_leg_seed",
+        "per_level_seeds",
         "seed_model",
         "seed_search_complete",
         "route_geometry",
@@ -934,10 +935,11 @@ class _FlightSearchCache:
             tuple[Any, frozenset[Any]], tuple[tuple[Any, ...], bool]
         ] = OrderedDict()
         self.out_leg_seed: tuple[Any, Any, bool, float] | None = None
-        # `pricing._RouteGeometry`: per-graph constants of canonical certification (reference
-        # distance, endpoint-cylinder wall verdict, whether the hop oracle's verdicts are exact,
-        # whether translation and graph agree on the endpoints), keyed by the config.
-        self.route_geometry: Any | None = None
+        self.per_level_seeds: dict[Any, Any] = {}
+        # `{level: pricing._RouteGeometry}`: per-level constants of canonical certification
+        # (reference distance, endpoint-cylinder wall verdict, whether the hop oracle's
+        # verdicts are exact, whether translation and graph agree on the endpoints).
+        self.route_geometry: dict[int, Any] = {}
 
     def __reduce__(self):
         # A transported graph starts with a cold cache: the lock cannot be pickled and the

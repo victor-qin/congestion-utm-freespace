@@ -464,14 +464,15 @@ def test_config_overrides_forward_and_audit_multi_level_lp_vertex(tmp_path, monk
 
     source = Path(cohort.__file__).with_name("worker_seed_full_input.json")
     commands = []
-    monkeypatch.setattr(cohort.subprocess, "run", lambda command, **kw: commands.append(command))
-    cohort.main([
-        "--pricing", "dp,zeta",
-        "--input", str(source),
-        "--out", str(tmp_path / "seq.json"),
-        "--config", "flight_levels_m=80.0,95.0,110.0",
-        "--config", "corridor_height_m=14.0",
-    ])
+    with monkeypatch.context() as mp:
+        mp.setattr(cohort.subprocess, "run", lambda command, **kw: commands.append(command))
+        cohort.main([
+            "--pricing", "dp,zeta",
+            "--input", str(source),
+            "--out", str(tmp_path / "seq.json"),
+            "--config", "flight_levels_m=80.0,95.0,110.0",
+            "--config", "corridor_height_m=14.0",
+        ])
     assert len(commands) == 2
     for command in commands:
         assert "flight_levels_m=80.0,95.0,110.0" in command
@@ -570,3 +571,122 @@ def test_config_overrides_forward_and_audit_multi_level_lp_vertex(tmp_path, monk
     assert sorted_max == sorted(sorted_max)
     assert "altitude_s" in report["audit"]["cost_components"]
     assert "altitude_cost" in report["audit"]["cost_components"]
+
+    # Round-trip audit must charge legs=2 altitude, and _audit_lp_vertex_cdf must capture timeouts.
+    from freespace_sim.planner.colgen.objective import level_altitude_s
+
+    class _TimeoutMaster:
+        backend_name = "stub"
+        columns = (object(),)
+        backend = SimpleNamespace(time_limit_s=10.0)
+
+        def materialize_bindable_rows(self):
+            return 0
+
+        def solve_lp(self):
+            raise TimeoutError("forced crossover timeout")
+
+    err_payload = cohort._audit_lp_vertex_cdf(_TimeoutMaster(), timeout_s=5.0)
+    assert err_payload is not None and "TimeoutError" in err_payload["error"]
+
+    from experiments import colgen_four_round as four_round
+    from freespace_sim.planner.colgen import pricing_pool as _pp
+
+    orig_one = _pp._price_one
+    orig_load = _pp._load_sweep_state
+    try:
+        stub_graph = SimpleNamespace(_search_cache=SimpleNamespace(cpu_completion={}))
+        _pp._WORKER["graphs"] = {99: stub_graph}
+        _pp._price_one = lambda *a, **kw: (None, None, None, None, None, None, {})
+        four_round.instrument(timing=False)
+        rec_empty = _pp._price_one("e", 99)[6]
+        assert rec_empty["experiment_cache"] == {"keys": 0, "scalars": 0}
+        stub_graph._search_cache.cpu_completion = {
+            (0, "c", "m"): SimpleNamespace(air_values={None: [1.0, 2.0], 0: [3.0]}),
+            (1, "c", "m"): SimpleNamespace(air_values={None: [4.0]}),
+        }
+        rec_pop = _pp._price_one("e", 99)[6]
+        assert rec_pop["experiment_cache"] == {"keys": 3, "scalars": 4}
+    finally:
+        _pp._price_one = orig_one
+        _pp._load_sweep_state = orig_load
+        _pp._WORKER.pop("graphs", None)
+
+    rt_cfg = SimConfig(
+        flight_levels_m=(80.0, 95.0),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        cost_altitude_change_per_s=2.0,
+        max_ground_delay_s=0.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    rt_payload = {
+        "config": {
+            "planner": "colgen",
+            "flight_levels_m": [80.0, 95.0],
+            "airspace_ceiling_m": 125.0,
+            "corridor_height_m": 14.0,
+            "cost_altitude_change_per_s": 2.0,
+            "region_center_latlon": [32.9, -97.04],
+            "region_size_m": [12000.0, 12000.0],
+            "max_ground_delay_s": 0.0,
+            "terminal_airspace_always_active": True,
+            "fixed_exit_lanes": True,
+        },
+        "static_terminals": [[pt(10, 10), term]],
+        "params": {
+            "solver": "highs",
+            "max_air_overrun_hops": 0,
+            "time_limit_s": 20.0,
+            "ip_time_limit_s": 2.0,
+            "ip_reserve_s": 2.0,
+        },
+        "requests": [
+            {
+                "flight_id": 1,
+                "origin": pt(10, 10),
+                "dest": pt(16, 10),
+                "t_request": 0.0,
+                "t_departure": 0.0,
+                "origin_terminal": term,
+                "dest_terminal": None,
+                "uss_id": "u0",
+                "return_to_origin": True,
+                "turnaround_s": 8.0,
+            },
+            {
+                "flight_id": 2,
+                "origin": pt(14, 7),
+                "dest": pt(14, 13),
+                "t_request": 0.0,
+                "t_departure": 0.0,
+                "origin_terminal": None,
+                "dest_terminal": None,
+                "uss_id": "u0",
+                "return_to_origin": True,
+                "turnaround_s": 8.0,
+            },
+        ],
+    }
+    rt_inp = tmp_path / "rt_2lvl.json"
+    rt_inp.write_text(json.dumps(rt_payload))
+    rt_out = tmp_path / "rt_2lvl_out.json"
+    cohort.main([
+        "--input", str(rt_inp),
+        "--out", str(rt_out),
+        "--pricing", "dp",
+        "--workers", "0",
+        "--param", "solver=highs",
+    ])
+    rt_report = json.loads(rt_out.read_text())
+    rt_audit = rt_report["audit"]
+    assert rt_audit["served"] == 2 and rt_audit["denied"] == 0
+    assert rt_audit["level_counts"].get("95.0", 0) == 1
+    assert rt_audit["cost_components"]["altitude_s"] == pytest.approx(
+        level_altitude_s(rt_cfg, 1, legs=2)
+    )
+    assert sum(
+        rt_audit["cost_components"][k]
+        for k in ("ground_cost", "hold_cost", "detour_cost", "altitude_cost", "denial_cost")
+    ) == pytest.approx(rt_audit["objective_cost_recomputed"])

@@ -486,7 +486,17 @@ def test_level_altitude_cost_matches_intent_cost_and_preserves_level_zero():
                 model.intent_cost(intent_rt, cfg), abs=1e-9,
             )
 
-    # Legacy 3-slot CostModel pickles restore cleanly with altitude_weight=None.
+    # Legacy 3-slot and current 4-slot CostModel pickles restore cleanly (both dict and positional).
+    import pickle
+
+    from freespace_sim.planner.colgen.network import RowIndex
+    from freespace_sim.planner.zeta.model import SearchSettings
+    from freespace_sim.planner.zeta.search import ZetaGraph, ZetaOptions, search as zeta_search
+
+    round_tripped = pickle.loads(pickle.dumps(m_cost))
+    assert round_tripped == m_cost
+    assert hash(round_tripped) == hash(m_cost)
+
     legacy = object.__new__(type(m_cost))
     legacy.__setstate__((None, {"ground_weight": 1.0, "air_weight": 2.0, "hold_weight": 3.0}))
     assert legacy.altitude_weight is None
@@ -494,7 +504,20 @@ def test_level_altitude_cost_matches_intent_cost_and_preserves_level_zero():
     assert hash(legacy) == hash(type(m_cost)(1.0, 2.0, 3.0, None))
     assert legacy == type(m_cost)(1.0, 2.0, 3.0, None)
 
-    # Legacy 3-arg CostModel.evaluate subclasses remain usable at level 0.
+    legacy_pos = object.__new__(type(m_cost))
+    legacy_pos.__setstate__([1.0, 2.0, 3.0])
+    assert legacy_pos == type(m_cost)(1.0, 2.0, 3.0, None)
+    assert legacy_pos.altitude_weight is None
+    current_pos = object.__new__(type(m_cost))
+    current_pos.__setstate__([1.0, 2.0, 3.0, 4.0])
+    assert current_pos == type(m_cost)(1.0, 2.0, 3.0, 4.0)
+
+    # SearchSettings rejects negative or non-finite altitude weights (ground-only pruning requires >= 0).
+    for bad_alt in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="altitude cost weight"):
+            SearchSettings(model=type(m_cost)(1.0, 1.0, None, bad_alt))
+
+    # Legacy 3-arg CostModel.evaluate subclasses remain usable at level 0 across DP and Zeta.
     class _ThreeArgModel(type(m_cost)):
         """Reject altitude_s keyword to verify zero-altitude compatibility."""
 
@@ -505,3 +528,18 @@ def test_level_altitude_cost_matches_intent_cost_and_preserves_level_zero():
     cfg_1lvl = _cfg(flight_levels_m=(30.0,))
     fg_1lvl = build_flight_graph(req_ow, cfg_1lvl, (), params_cost)
     assert seed_column(fg_1lvl, cfg_1lvl, model=three_arg).level == 0
+    for compiled_loop in (False, True):
+        z_graph = ZetaGraph(
+            fg_1lvl,
+            cfg_1lvl,
+            RowIndex(),
+            ZetaOptions(
+                backend="compiled" if compiled_loop else "reference",
+                compiled_loop=compiled_loop,
+                compiled_history=False,
+                compiled_route_coverage=False,
+                native_state_index=False,
+            ),
+        )
+        z_res = zeta_search(z_graph, {}, SearchSettings(model=three_arg))
+        assert z_res.complete and z_res.route is not None and z_res.route.level == 0

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from ..route_cost import level_altitude_s
+from ..route_cost import evaluate_cost, level_altitude_s
 from ..route_domain import RowKey
 from .model import SearchSettings
 from .model import Route
@@ -1238,7 +1238,7 @@ def search_compact(
             ) >= limit:
                 break
             for lv in graph.active_levels:
-                base_cost = model.evaluate(ground_s=ground_s, altitude_s=level_altitude_s(cfg, lv))
+                base_cost = evaluate_cost(model, ground_s=ground_s, altitude_s=level_altitude_s(cfg, lv))
                 if (
                     _zeta_price_floor(base_cost, 0.0, negative, price_error, tol)  # noqa: F821
                     if _native_loop

@@ -38,9 +38,10 @@ def _leg_climb_descent_m(z_m: float, ground_m: float) -> float:
 def level_altitude_s(cfg: Any, level: int, *, legs: int = 1) -> float:
     """Return excess climb/descent seconds for cruising at ``level`` vs ``flight_levels_m[0]``.
 
-    The mandatory climb and descent to ``cfg.flight_levels_m[0]`` is constant across all
-    feasible columns and excluded from congestion cost, matching ``metrics.total_delay_s``
-    and ``metrics.congestion_cost``.
+    The mandatory climb and descent to ``cfg.flight_levels_m[0]`` is subtracted per leg
+    (``legs * 2 * max(0, z0 - ground)``) and excluded from congestion cost, matching
+    ``CostModel.intent_cost`` (whereas legacy itinerary-level helpers in ``metrics.py``
+    subtract one leg's baseline per itinerary).
 
     Parameters
     ------------
@@ -104,15 +105,21 @@ class CostModel:
         if dict_state:
             for key, value in dict_state.items():
                 object.__setattr__(self, key, value)
-        if isinstance(slot_state, dict):
-            for key, value in slot_state.items():
-                object.__setattr__(self, key, value)
-        for field_name, default in (
+        field_defaults = (
             ("ground_weight", 1.0),
             ("air_weight", 1.0),
             ("hold_weight", None),
             ("altitude_weight", None),
-        ):
+        )
+        if isinstance(slot_state, dict):
+            for key, value in slot_state.items():
+                object.__setattr__(self, key, value)
+        elif isinstance(slot_state, (list, tuple)):
+            if len(slot_state) > len(field_defaults):
+                raise ValueError("CostModel pickle state has too many positional fields")
+            for (field_name, _default), value in zip(field_defaults, slot_state):
+                object.__setattr__(self, field_name, value)
+        for field_name, default in field_defaults:
             if not hasattr(self, field_name):
                 object.__setattr__(self, field_name, default)
 

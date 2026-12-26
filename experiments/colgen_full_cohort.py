@@ -305,22 +305,33 @@ def _audit_lp_vertex_cdf(master_obj: Any, *, timeout_s: float = 180.0) -> dict[s
     - output (dict[str, Any] | None): summary integrality metrics plus ``sorted_flight_max_x``,
       or ``{"error": ..., "lp_vertex_solve_s": ...}`` if the diagnostic LP solve fails.
     """
-    if master_obj is None or not getattr(master_obj, "columns", ()):
+    columns = tuple(getattr(master_obj, "columns", ()) or ()) if master_obj is not None else ()
+    if not columns:
         return None
     import numpy as np
 
     lp_started = time.monotonic()
-    deadline = lp_started + max(1.0, float(timeout_s))
+    budget_s = float(timeout_s)
+    deadline = lp_started + budget_s
     prev_method = os.environ.get("COLGEN_GUROBI_LP_METHOD")
     prev_crossover = os.environ.get("COLGEN_GUROBI_CROSSOVER")
     prev_limit = getattr(master_obj.backend, "time_limit_s", None)
     has_limit_attr = hasattr(master_obj.backend, "time_limit_s")
     try:
+        if budget_s <= 0.0:
+            raise TimeoutError(
+                f"lp_vertex_integrality exceeded {timeout_s:.1f}s crossover budget"
+            )
         master_obj.materialize_bindable_rows()
+        remaining_s = deadline - time.monotonic()
+        if remaining_s <= 0.0:
+            raise TimeoutError(
+                f"lp_vertex_integrality exceeded {timeout_s:.1f}s crossover budget before LP solve"
+            )
         os.environ["COLGEN_GUROBI_LP_METHOD"] = "2"
         os.environ["COLGEN_GUROBI_CROSSOVER"] = "1"
         if has_limit_attr:
-            master_obj.backend.time_limit_s = max(1.0, deadline - time.monotonic())
+            master_obj.backend.time_limit_s = remaining_s
         lp_obj, _, x_vertex = master_obj.solve_lp()
         while master_obj.add_violated_rows(x_vertex) > 0:
             remaining_s = deadline - time.monotonic()
@@ -331,6 +342,10 @@ def _audit_lp_vertex_cdf(master_obj: Any, *, timeout_s: float = 180.0) -> dict[s
             if has_limit_attr:
                 master_obj.backend.time_limit_s = remaining_s
             lp_obj, _, x_vertex = master_obj.solve_lp()
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"lp_vertex_integrality exceeded {timeout_s:.1f}s crossover budget"
+            )
     except Exception as exc:
         return {
             "backend": getattr(master_obj, "backend_name", "unknown"),
@@ -354,9 +369,9 @@ def _audit_lp_vertex_cdf(master_obj: Any, *, timeout_s: float = 180.0) -> dict[s
     eps = 1e-6
     fid_to_idx = {fid: idx for idx, fid in enumerate(flight_ids)}
     col_group = np.fromiter(
-        (fid_to_idx[col.flight_id] for col in master_obj.columns),
+        (fid_to_idx[col.flight_id] for col in columns),
         dtype=np.int64,
-        count=len(master_obj.columns),
+        count=len(columns),
     )
     x_clean = np.clip(np.asarray(x_vertex, dtype=float), 0.0, 1.0)
     flight_sum = np.bincount(col_group, weights=x_clean, minlength=n_flights)

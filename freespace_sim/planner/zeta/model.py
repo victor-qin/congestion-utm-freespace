@@ -123,6 +123,8 @@ class SearchSettings:
         if any(not math.isfinite(weight) or weight <= 0.0
                for weight in (self.model.ground_weight, self.model.air_weight)):
             raise ValueError("physical cost weights must be finite and positive")
+        if not math.isfinite(self.model.altitude_per_s) or self.model.altitude_per_s < 0.0:
+            raise ValueError("altitude cost weight must be finite and nonnegative")
         if not math.isfinite(self.epsilon) or self.epsilon <= 0:
             raise ValueError("epsilon must be finite and positive")
         if self.target_cost is not None and not math.isfinite(self.target_cost):

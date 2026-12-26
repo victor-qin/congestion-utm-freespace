@@ -690,3 +690,24 @@ def test_config_overrides_forward_and_audit_multi_level_lp_vertex(tmp_path, monk
         rt_audit["cost_components"][k]
         for k in ("ground_cost", "hold_cost", "detour_cost", "altitude_cost", "denial_cost")
     ) == pytest.approx(rt_audit["objective_cost_recomputed"])
+
+    # _audit_lp_vertex_cdf must fail cleanly without calling solve_lp when materialize exhausts timeout_s.
+    solve_calls = []
+
+    class _ExhaustedMaster:
+        columns = (object(),)
+        backend_name = "stub"
+        backend = type("_B", (), {"time_limit_s": 60.0})()
+
+        def materialize_bindable_rows(self):
+            time.sleep(0.05)
+
+        def solve_lp(self):
+            solve_calls.append(1)
+            raise AssertionError("solve_lp should not be called after timeout")
+
+    import time
+
+    cdf_err = cohort._audit_lp_vertex_cdf(_ExhaustedMaster(), timeout_s=0.01)
+    assert cdf_err is not None and cdf_err["error"].startswith("TimeoutError:")
+    assert not solve_calls

@@ -2338,3 +2338,79 @@ def test_multi_level_dp_and_zeta_parity_and_e2e_solves():
         fg_ow_mid, ow_mid_cfg, forbidden_rows=forb_ow, model=cost_model(ow_mid_cfg, ow_mid_params)
     )
     assert seed_fb.level == 1
+
+    # Uncertified higher-level direct seed must not suppress a cheaper lower-level nominal detour
+    # (for both one-way and round-trip, even after `_shortest_seed` populates `seed_by_forbidden`).
+    det_cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(30.0, 70.0),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        dt_s=4.0,
+        nominal_speed_mps=30.0,
+        max_ground_delay_s=64.0,
+        max_detour_factor=2.5,
+        cost_altitude_change_per_s=2.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    det_params = ColGenParams(solver="highs", objective="total_cost", max_air_overrun_hops=1)
+    det_model = cost_model(det_cfg, det_params)
+    ow_det_req = FlightRequest(7, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0)
+    fg_ow_det = build_flight_graph(ow_det_req, det_cfg, (), det_params)
+    forb_lv0 = frozenset(
+        RowKey.cell(2, 0, 0, s) for s in range(fg_ow_det.base_step, fg_ow_det.max_step + 4)
+    )
+    assert _pricing_mod._shortest_seed(
+        fg_ow_det, det_cfg, forbidden_rows=forb_lv0, model=det_model
+    ).level == 1
+    ow_det_seed = seed_column(fg_ow_det, det_cfg, forbidden_rows=forb_lv0, model=det_model)
+    assert ow_det_seed.level == 0
+
+    rt_det_req = FlightRequest(8, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, return_to_origin=True)
+    fg_rt_det = build_flight_graph(rt_det_req, det_cfg, (), det_params)
+    forb_rt_lv0 = frozenset(
+        RowKey.cell(2, 0, 0, s) for s in range(fg_rt_det.base_step, fg_rt_det.return_graph.max_step + 4)
+    )
+    assert _pricing_mod._shortest_seed(
+        fg_rt_det, det_cfg, forbidden_rows=forb_rt_lv0, model=det_model
+    ).level == 1
+    rt_det_seed = seed_column(fg_rt_det, det_cfg, forbidden_rows=forb_rt_lv0, model=det_model)
+    assert rt_det_seed.level == 0
+
+    # Round-trip compiled pricing must publish non-zero kernel diagnostics in `_LAST_SEARCH`.
+    _pricing_mod.clear_search_record()
+    rc_diag, col_diag = price_flight(
+        fg_rt, lv0_rt_duals, 0.0, cfg, replace(params, bootstrap_roots=0), require_improving=False
+    )
+    assert col_diag is not None and math.isfinite(rc_diag)
+    rec = _pricing_mod.last_search_record()
+    if _pricing_mod._dp_kernel() is not None:
+        assert rec["n_labels"] > 0
+        assert rec["attempts"] >= 1
+        assert rec["status"] == "OK"
+
+    # Single-leg endpoint pricing must include extended pad_hold_after_s rows matching column_claims.
+    hold_cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(80.0,),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        max_ground_delay_s=0.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    hold_req = FlightRequest(9, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, pad_hold_after_s=80.0)
+    fg_hold = build_flight_graph(hold_req, hold_cfg, (), ColGenParams(solver="highs", max_air_overrun_hops=0))
+    hold_seed = seed_column(fg_hold, hold_cfg)
+    arr_step = fg_hold.outbound_arrival_step(
+        hold_seed.departure_step, hold_seed.origin_lane_idx, len(hold_seed.cell_path) - 1, 0
+    )
+    hold_ep = _pricing_mod._endpoint_claims_uncached(
+        fg_hold, hold_cfg, origin=False, step=arr_step, timing_steps=0, level=0
+    )
+    hold_rows_col = {
+        r for r in hold_seed.claims
+        if r.kind == "cell" and r.level == -1 and r.cell_coord == fg_hold.dest_cell
+    }
+    assert hold_rows_col and hold_rows_col.issubset(hold_ep)

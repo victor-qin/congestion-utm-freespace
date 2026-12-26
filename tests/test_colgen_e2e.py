@@ -2607,3 +2607,220 @@ def test_multi_level_dp_and_zeta_parity_and_e2e_solves():
         assert rec_owf["fallback_s"] > 0.0
     finally:
         _pricing_mod._dp_kernel = orig_dp_ow
+
+    # Exact (heuristic_only=False) multi-level one-way bootstrap timeout must publish diagnostics.
+    ow_ml_all_duals = {
+        RowKey.cell(c[0], c[1], lv, s): 500.0 if lv == 0 else 50.0
+        for lv in (0, 1, 2)
+        for c in fg_ow_ml.corridor_cells
+        if c not in (fg_ow_ml.origin_cell, fg_ow_ml.dest_cell)
+        for s in range(fg_ow_ml.base_step, fg_ow_ml.base_step + 12)
+    }
+    orig_best_ex = _pricing_mod._best_column
+    orig_dp_ex = _pricing_mod._dp_kernel
+    ex_calls = {"n": 0}
+    def _timeout_exact_boot(*_a, **_kw):
+        ex_calls["n"] += 1
+        if ex_calls["n"] >= 2:
+            raise _pricing_mod.PricingTimeout("exact bootstrap timeout")
+        return orig_best_ex(*_a, **_kw)
+    _pricing_mod._dp_kernel = lambda: None
+    _pricing_mod._best_column = _timeout_exact_boot
+    try:
+        _pricing_mod.clear_search_record()
+        with pytest.raises(_pricing_mod.PricingTimeout):
+            price_flight(
+                fg_ow_ml,
+                ow_ml_all_duals,
+                0.0,
+                cfg,
+                replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+                heuristic_only=False,
+                require_improving=False,
+            )
+        rec_ex_to = _pricing_mod.last_search_record()
+        assert rec_ex_to["declined"] is True
+        assert rec_ex_to["fallback_s"] > 0.0
+        assert rec_ex_to["bootstrap_s"] > 0.0
+        assert "heuristic_only" not in rec_ex_to
+    finally:
+        _pricing_mod._best_column = orig_best_ex
+        _pricing_mod._dp_kernel = orig_dp_ex
+
+    # Compiled kernel STATUS_CANCELLED must preserve partial counters across single/multi-level paths.
+    dp_mod = _pricing_mod._dp_kernel()
+    if dp_mod is not None:
+        cfg_1l = replace(cfg, flight_levels_m=(80.0,))
+        fg_1l_rt = build_flight_graph(cases[3][1], cfg_1l, statics[:1], params)
+        fg_1l_ow = build_flight_graph(cases[0][1], cfg_1l, (), params)
+        rt_1l_duals = {
+            RowKey.cell(c[0], c[1], 0, s): 50.0
+            for c in fg_1l_rt.corridor_cells
+            if c not in (fg_1l_rt.origin_cell, fg_1l_rt.dest_cell)
+            for s in range(fg_1l_rt.base_step, fg_1l_rt.return_graph.max_step + 1)
+        }
+        ow_1l_duals = {
+            RowKey.cell(c[0], c[1], 0, s): 50.0
+            for c in fg_1l_ow.corridor_cells
+            if c not in (fg_1l_ow.origin_cell, fg_1l_ow.dest_cell)
+            for s in range(fg_1l_ow.base_step, fg_1l_ow.base_step + 12)
+        }
+        orig_price_dag = dp_mod.price_dag
+        orig_check_dl = _pricing_mod._check_deadline
+
+        def _run_cancel_case(graph, dmap, p_obj, *, heur: bool, cancel_on_call: int):
+            state = {"calls": 0, "armed": False, "prior_labels": 0}
+            def _stub_dag(*_a, **_kw):
+                state["calls"] += 1
+                if state["calls"] == cancel_on_call:
+                    state["armed"] = True
+                    return dp_mod.DagResult(
+                        dp_mod.STATUS_CANCELLED, 1357, [], {}, None, 2, (2048, 10, 4096), 5
+                    )
+                res = orig_price_dag(*_a, **_kw)
+                state["prior_labels"] += int(res.n_labels)
+                return res
+            def _stub_dl(deadline):
+                if state["armed"]:
+                    raise _pricing_mod.PricingTimeout("simulated kernel cancel")
+                return orig_check_dl(deadline)
+            dp_mod.price_dag = _stub_dag
+            _pricing_mod._check_deadline = _stub_dl
+            try:
+                _pricing_mod.clear_search_record()
+                with pytest.raises(_pricing_mod.PricingTimeout):
+                    price_flight(
+                        graph, dmap, 0.0, cfg_1l if len(graph.levels) == 1 else cfg, p_obj,
+                        heuristic_only=heur, require_improving=False,
+                    )
+                return _pricing_mod.last_search_record(), state["prior_labels"]
+            finally:
+                dp_mod.price_dag = orig_price_dag
+                _pricing_mod._check_deadline = orig_check_dl
+
+        cancel_cases = (
+            (fg_1l_ow, ow_1l_duals, replace(params, bootstrap_roots=0), False, 1),
+            (fg_1l_rt, rt_1l_duals, replace(params, bootstrap_roots=0), False, 1),
+            (fg_rt, lv0_rt_duals, replace(params, bootstrap_roots=1, bootstrap_method="dp"), True, 1),
+            (fg_rt, lv0_rt_duals, replace(params, bootstrap_roots=1, bootstrap_method="dp"), False, 1),
+            (fg_ow_ml, ow_ml_all_duals, replace(params, bootstrap_roots=1, bootstrap_method="dp"), True, 1),
+            (fg_ow_ml, ow_ml_all_duals, replace(params, bootstrap_roots=0), False, 1),
+            (fg_ow_ml, ow_ml_all_duals, replace(params, bootstrap_roots=0), False, 2),
+        )
+        for g_c, d_c, p_c, h_c, call_k in cancel_cases:
+            rec_c, prior_lbl = _run_cancel_case(g_c, d_c, p_c, heur=h_c, cancel_on_call=call_k)
+            assert rec_c["n_labels"] == prior_lbl + 1357
+            assert rec_c["attempts"] >= 2
+            assert rec_c["label_budget"] >= 2048
+            assert rec_c["turn_rejected"] >= 5
+            assert rec_c["status"] == "CANCELLED"
+            if g_c is fg_1l_ow:
+                assert rec_c["declined"] is False
+                assert rec_c["fallback_s"] == 0.0
+                assert "entry_rc" in rec_c
+
+        # Interrupted Python A* preserves partial expansion count and fallback timing.
+        orig_goal_py_nat = _boot_kernel.goal_directed_bootstrap
+        orig_goal_py_fn = _pricing_mod._goal_directed_bootstrap_python
+        orig_dl_py = _pricing_mod._check_deadline
+        py_state = {"active": False, "ticks": 0}
+        def _wrap_py(*_a, **_kw):
+            py_state["active"] = True
+            try:
+                return orig_goal_py_fn(*_a, **_kw)
+            finally:
+                py_state["active"] = False
+        def _dl_py(deadline):
+            if py_state["active"]:
+                py_state["ticks"] += 1
+                if py_state["ticks"] >= 5:
+                    raise _pricing_mod.PricingTimeout("python astar timeout")
+            return orig_dl_py(deadline)
+        _boot_kernel.goal_directed_bootstrap = _decline_goal
+        _pricing_mod._goal_directed_bootstrap_python = _wrap_py
+        _pricing_mod._check_deadline = _dl_py
+        try:
+            _pricing_mod.clear_search_record()
+            with pytest.raises(_pricing_mod.PricingTimeout):
+                price_flight(
+                    fg_ow_ml,
+                    ow_ml_all_duals,
+                    0.0,
+                    cfg,
+                    replace(params, bootstrap_roots=1, bootstrap_method="astar"),
+                    heuristic_only=True,
+                    require_improving=False,
+                )
+            rec_py_to = _pricing_mod.last_search_record()
+            assert rec_py_to["bootstrap_goal_labels"] == 3
+            assert rec_py_to["n_labels"] == 3
+            assert rec_py_to["bootstrap_goal_fallback_s"] > 0.0
+        finally:
+            _boot_kernel.goal_directed_bootstrap = orig_goal_py_nat
+            _pricing_mod._goal_directed_bootstrap_python = orig_goal_py_fn
+            _pricing_mod._check_deadline = orig_dl_py
+
+        # Interrupted native A* preserves partial expansion count and elapsed goal time.
+        orig_adv_nat = _boot_kernel._advance
+        orig_dl_nat = _pricing_mod._check_deadline
+        nat_state = {"trip": False}
+        def _wrap_adv(*args, **kwargs):
+            res = orig_adv_nat(*args, **kwargs)
+            if int(args[2][0]) >= 1:
+                nat_state["trip"] = True
+            return res
+        def _dl_nat(deadline):
+            if nat_state["trip"]:
+                raise _pricing_mod.PricingTimeout("native astar timeout")
+            return orig_dl_nat(deadline)
+        _boot_kernel._advance = _wrap_adv
+        _pricing_mod._check_deadline = _dl_nat
+        try:
+            _pricing_mod.clear_search_record()
+            with pytest.raises(_pricing_mod.PricingTimeout):
+                price_flight(
+                    fg_ow_ml,
+                    ow_ml_all_duals,
+                    0.0,
+                    cfg,
+                    replace(params, bootstrap_roots=1, bootstrap_method="astar"),
+                    heuristic_only=True,
+                    require_improving=False,
+                )
+            rec_nat_to = _pricing_mod.last_search_record()
+            assert rec_nat_to["bootstrap_goal_native"] is True
+            assert rec_nat_to["bootstrap_goal_labels"] >= 1
+            assert rec_nat_to["n_labels"] >= 1
+            assert rec_nat_to["bootstrap_goal_s"] > 0.0
+        finally:
+            _boot_kernel._advance = orig_adv_nat
+            _pricing_mod._check_deadline = orig_dl_nat
+
+        # Multi-level A* aggregates bootstrap_goal_fallback_s even when later levels run natively.
+        orig_goal_mix = _boot_kernel.goal_directed_bootstrap
+        mix_calls = {"n": 0}
+        def _decline_first_goal(*_a, diagnostics, **_kw):
+            mix_calls["n"] += 1
+            if mix_calls["n"] == 1:
+                diagnostics.update(native_used=False, decline_reason="forced_decline")
+                return None
+            return orig_goal_mix(*_a, diagnostics=diagnostics, **_kw)
+        _boot_kernel.goal_directed_bootstrap = _decline_first_goal
+        try:
+            _pricing_mod.clear_search_record()
+            rc_mix, col_mix = price_flight(
+                fg_ow_ml,
+                ow_ml_all_duals,
+                0.0,
+                cfg,
+                replace(params, bootstrap_roots=1, bootstrap_method="astar"),
+                heuristic_only=True,
+                require_improving=False,
+            )
+            assert col_mix is not None and math.isfinite(rc_mix)
+            rec_mix = _pricing_mod.last_search_record()
+            assert mix_calls["n"] >= 2
+            assert rec_mix["bootstrap_goal_native"] is False
+            assert rec_mix["bootstrap_goal_fallback_s"] > 0.0
+        finally:
+            _boot_kernel.goal_directed_bootstrap = orig_goal_mix

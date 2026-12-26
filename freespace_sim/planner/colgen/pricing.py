@@ -1343,6 +1343,12 @@ def _bootstrap_incumbent(
     )
     goal_labels = 0
     goal_s = 0.0
+    if _diag is None:
+        _LAST_SEARCH.update(
+            bootstrap_goal_labels=0,
+            bootstrap_goal_s=0.0,
+            bootstrap_dp_labels=0,
+        )
     if method == "astar":
         if _diag is not None:
             _LAST_SEARCH.update(
@@ -1366,28 +1372,35 @@ def _bootstrap_incumbent(
             if _diag is not None:
                 if _LAST_SEARCH.get("bootstrap_goal_native") is not None:
                     goal_labels = _absorb_goal_search_fields(_diag, goal_s)
+                else:
+                    _diag["bootstrap_goal_s"] += goal_s
             else:
                 goal_labels = int(_LAST_SEARCH.get("n_labels", 0))
+                _LAST_SEARCH.update(bootstrap_goal_labels=goal_labels, bootstrap_goal_s=goal_s)
     _LAST_SEARCH["n_labels"] = 0
     if _diag is not None:
         _reset_last_search_kernel_fields()
-    outcome = _best_column_compiled(
-        fg,
-        dual_view,
-        pi_f,
-        cfg,
-        benefit,
-        forbidden_rows,
-        incumbent=incumbent,
-        deadline=deadline,
-        model=model,
-        keep_roots=keep,
-        record_budget=False,
-        preparation=preparation,
-        level=lv,
-    )
-    if _diag is not None:
-        _absorb_last_search_kernel_fields(_diag, is_bootstrap_dp=True)
+    try:
+        outcome = _best_column_compiled(
+            fg,
+            dual_view,
+            pi_f,
+            cfg,
+            benefit,
+            forbidden_rows,
+            incumbent=incumbent,
+            deadline=deadline,
+            model=model,
+            keep_roots=keep,
+            record_budget=False,
+            preparation=preparation,
+            level=lv,
+        )
+    finally:
+        if _diag is not None:
+            _absorb_last_search_kernel_fields(_diag, is_bootstrap_dp=True)
+        else:
+            _LAST_SEARCH["bootstrap_dp_labels"] = int(_LAST_SEARCH.get("n_labels", 0))
     if isinstance(outcome, Declined):
         # `roots` roots rather than the whole window, so the reference is affordable here in
         # a way it is not for the main search.
@@ -1461,11 +1474,23 @@ def _goal_directed_bootstrap(
             packed = dict(prepared_rows=preparation.topology_rows[1],
                           prepared_duals=preparation.duals,
                           prepared_forbidden=preparation.forbidden)
-        result = native(
-            fg, duals, pi_f, cfg, benefit, forbidden_rows, model,
-            variants, order, topology, envelopes, incumbent=incumbent,
-            max_labels=max_labels, deadline=deadline, diagnostics=diagnostics, **packed,
-        )
+        try:
+            result = native(
+                fg, duals, pi_f, cfg, benefit, forbidden_rows, model,
+                variants, order, topology, envelopes, incumbent=incumbent,
+                max_labels=max_labels, deadline=deadline, diagnostics=diagnostics, **packed,
+            )
+        except PricingTimeout:
+            if diagnostics.get("native_used"):
+                _LAST_SEARCH.update(
+                    n_labels=int(diagnostics.get("expanded", 0)),
+                    bootstrap_goal_native=True,
+                    bootstrap_goal_decline_reason=None,
+                    bootstrap_goal_sinks_skipped=int(diagnostics.get("sinks_skipped", 0)),
+                    bootstrap_goal_sinks_asked=int(diagnostics.get("sinks_asked", 0)),
+                    bootstrap_goal_fallback_s=0.0,
+                )
+            raise
         if result is not None:
             incumbent, expanded = result
             _LAST_SEARCH.update(n_labels=expanded, bootstrap_goal_native=True,
@@ -1529,81 +1554,82 @@ def _goal_directed_bootstrap_python(
             remaining_cache[cell] = _distance_lower_bound(cell, destinations)
         return remaining_cache[cell]
 
-    for root in order:
-        _check_deadline(deadline)
-        departure = int(variants.departure_step[root])
-        lane_raw = int(variants.lane_idx[root])
-        lane = None if lane_raw < 0 else lane_raw
-        cell_index = int(variants.cell[root])
-        cell = (int(topology.cell_q[cell_index]), int(topology.cell_r[cell_index]))
-        start = int(variants.start_step[root])
-        origin_rows = _call_endpoint_claims(
-            fg, cfg, origin=True, step=departure, timing_steps=0, level=lv
-        )
-        paid_rows = origin_rows | _visit_claims(cell, lv, start, offsets)
-        paid_lookup = {(r.cell_coord, r.step): duals.row_cost(r)
-                       for r in paid_rows if r.kind == "cell" and r.level == lv}
-        paid_cells = {c for c, _step in paid_lookup}
-        delay_bounds, _corridor_start = envelopes._delay_envelope(departure, lane)
-
-        def priority(hops, distance, paid):
-            """Rank by a completion estimate; only certification supplies a cutoff."""
-            total = max(1, hops + distance)
-            if total >= len(delay_bounds):
-                return math.inf
-            destination_cost = envelopes._destination_cost(start + total, total)
-            return float(delay_bounds[total]) + max(paid, destination_cost)
-
-        initial_paid = duals.claim_cost(paid_rows)
-        frontier = [(priority(0, remaining(cell), initial_paid), remaining(cell),
-                     next(serial), start, (cell,), initial_paid, False)]
-        best_paid = {}
-        while frontier and expanded < max_labels:
+    try:
+        for root in order:
             _check_deadline(deadline)
-            _bound, _distance, _serial, step, path, paid, finished = heapq.heappop(frontier)
-            if finished:
-                for dest_lane in destinations[path[-1]]:
-                    candidate = certify(incumbent, departure, lane, dest_lane, step, path)
-                    if candidate is not None:
-                        _LAST_SEARCH["n_labels"] = expanded
-                        return candidate
-                continue
-            expanded += 1
-            hops = len(path) - 1
-            if hops >= fg.max_air_hops or step >= fg.max_step:
-                continue
-            recent = path[-recent_depth:]
-            for neighbor in fg_level.outgoing_neighbors(path[-1]):
-                if revisit_depth and neighbor in path[-revisit_depth:]:
+            departure = int(variants.departure_step[root])
+            lane_raw = int(variants.lane_idx[root])
+            lane = None if lane_raw < 0 else lane_raw
+            cell_index = int(variants.cell[root])
+            cell = (int(topology.cell_q[cell_index]), int(topology.cell_r[cell_index]))
+            start = int(variants.start_step[root])
+            origin_rows = _call_endpoint_claims(
+                fg, cfg, origin=True, step=departure, timing_steps=0, level=lv
+            )
+            paid_rows = origin_rows | _visit_claims(cell, lv, start, offsets)
+            paid_lookup = {(r.cell_coord, r.step): duals.row_cost(r)
+                           for r in paid_rows if r.kind == "cell" and r.level == lv}
+            paid_cells = {c for c, _step in paid_lookup}
+            delay_bounds, _corridor_start = envelopes._delay_envelope(departure, lane)
+
+            def priority(hops, distance, paid):
+                """Rank by a completion estimate; only certification supplies a cutoff."""
+                total = max(1, hops + distance)
+                if total >= len(delay_bounds):
+                    return math.inf
+                destination_cost = envelopes._destination_cost(start + total, total)
+                return float(delay_bounds[total]) + max(paid, destination_cost)
+
+            initial_paid = duals.claim_cost(paid_rows)
+            frontier = [(priority(0, remaining(cell), initial_paid), remaining(cell),
+                         next(serial), start, (cell,), initial_paid, False)]
+            best_paid = {}
+            while frontier and expanded < max_labels:
+                _check_deadline(deadline)
+                _bound, _distance, _serial, step, path, paid, finished = heapq.heappop(frontier)
+                if finished:
+                    for dest_lane in destinations[path[-1]]:
+                        candidate = certify(incumbent, departure, lane, dest_lane, step, path)
+                        if candidate is not None:
+                            return candidate
                     continue
-                if fg.turn_below_90 and hops and not turn_allowed_at(path[-2], path[-1], neighbor):
+                expanded += 1
+                hops = len(path) - 1
+                if hops >= fg.max_air_hops or step >= fg.max_step:
                     continue
-                distance = remaining(neighbor)
-                next_step = step + 1
-                if hops + 1 + distance > fg.max_air_hops or next_step + distance > fg.max_step:
-                    continue
-                finish = neighbor in destinations and fg_level.hop_allowed_for_role(
-                    path[-1], neighbor, first=hops == 0, last=True)
-                onward = fg_level.hop_allowed_for_role(path[-1], neighbor, first=hops == 0, last=False)
-                if not (finish or onward) or _visit_hits_forbidden(neighbor, lv, next_step, offsets, forbidden_rows):
-                    continue
-                visit = duals.visit_cost(neighbor, lv, next_step)
-                if neighbor in paid_cells:
-                    visit -= math.fsum(paid_lookup.get((neighbor, t), 0.0)
-                                       for t in visit_rows(next_step, offsets))
-                new_paid = paid + visit
-                new_path = (*path, neighbor)
-                bound = priority(hops + 1, distance, new_paid)
-                if finish:
-                    heapq.heappush(frontier, (bound, 0, next(serial), next_step, new_path, new_paid, True))
-                if onward:
-                    first_hop = new_path[:2] if fg.static_walls and fg.origin_terminal is not None else ()
-                    state = (neighbor, next_step, (*recent, neighbor)[-recent_depth:], first_hop)
-                    if new_paid < best_paid.get(state, math.inf) - _SCORE_EPS:
-                        best_paid[state] = new_paid
-                        heapq.heappush(frontier, (bound, distance, next(serial), next_step, new_path, new_paid, False))
-    _LAST_SEARCH["n_labels"] = expanded
-    return incumbent
+                recent = path[-recent_depth:]
+                for neighbor in fg_level.outgoing_neighbors(path[-1]):
+                    if revisit_depth and neighbor in path[-revisit_depth:]:
+                        continue
+                    if fg.turn_below_90 and hops and not turn_allowed_at(path[-2], path[-1], neighbor):
+                        continue
+                    distance = remaining(neighbor)
+                    next_step = step + 1
+                    if hops + 1 + distance > fg.max_air_hops or next_step + distance > fg.max_step:
+                        continue
+                    finish = neighbor in destinations and fg_level.hop_allowed_for_role(
+                        path[-1], neighbor, first=hops == 0, last=True)
+                    onward = fg_level.hop_allowed_for_role(path[-1], neighbor, first=hops == 0, last=False)
+                    if not (finish or onward) or _visit_hits_forbidden(neighbor, lv, next_step, offsets, forbidden_rows):
+                        continue
+                    visit = duals.visit_cost(neighbor, lv, next_step)
+                    if neighbor in paid_cells:
+                        visit -= math.fsum(paid_lookup.get((neighbor, t), 0.0)
+                                           for t in visit_rows(next_step, offsets))
+                    new_paid = paid + visit
+                    new_path = (*path, neighbor)
+                    bound = priority(hops + 1, distance, new_paid)
+                    if finish:
+                        heapq.heappush(frontier, (bound, 0, next(serial), next_step, new_path, new_paid, True))
+                    if onward:
+                        first_hop = new_path[:2] if fg.static_walls and fg.origin_terminal is not None else ()
+                        state = (neighbor, next_step, (*recent, neighbor)[-recent_depth:], first_hop)
+                        if new_paid < best_paid.get(state, math.inf) - _SCORE_EPS:
+                            best_paid[state] = new_paid
+                            heapq.heappush(frontier, (bound, distance, next(serial), next_step, new_path, new_paid, False))
+        return incumbent
+    finally:
+        _LAST_SEARCH["n_labels"] = expanded
 
 
 def _benefit(params: Any) -> float:
@@ -5368,8 +5394,12 @@ def _bootstrap_return(
                 incumbent=incumbent, max_labels=max_labels, deadline=deadline, preparation=prep,
             )
         finally:
-            if _diag is not None and _LAST_SEARCH.get("bootstrap_goal_native") is not None:
-                _absorb_goal_search_fields(_diag, time.perf_counter() - _goal_started)
+            _goal_elapsed = time.perf_counter() - _goal_started
+            if _diag is not None:
+                if _LAST_SEARCH.get("bootstrap_goal_native") is not None:
+                    _absorb_goal_search_fields(_diag, _goal_elapsed)
+                else:
+                    _diag["bootstrap_goal_s"] += _goal_elapsed
     return incumbent, frozenset((departure, int(variants.lane_idx[i])) for i in order)
 
 
@@ -5510,14 +5540,16 @@ def _round_trip_bootstrap(
         return incumbent
     if _diag is not None:
         _reset_last_search_kernel_fields()
-    comp_rb = _best_column_compiled(
-        ret_fg, view, 0.0, cfg, benefit, forbidden,
-        incumbent=ret_pair_b, deadline=deadline, model=model, keep_roots=keep_rb,
-        record_budget=False, preparation=prep_rb, _departure_steps=(chosen_d2_b,),
-        level=lv,
-    )
-    if _diag is not None:
-        _absorb_last_search_kernel_fields(_diag, is_bootstrap_dp=True)
+    try:
+        comp_rb = _best_column_compiled(
+            ret_fg, view, 0.0, cfg, benefit, forbidden,
+            incumbent=ret_pair_b, deadline=deadline, model=model, keep_roots=keep_rb,
+            record_budget=False, preparation=prep_rb, _departure_steps=(chosen_d2_b,),
+            level=lv,
+        )
+    finally:
+        if _diag is not None:
+            _absorb_last_search_kernel_fields(_diag, is_bootstrap_dp=True)
     if isinstance(comp_rb, Declined):
         _fb_rb_started: float | None = None
         if _diag is not None:
@@ -5722,6 +5754,7 @@ def _new_search_diag() -> dict[str, Any]:
         "bootstrap_goal_decline_reason": None,
         "bootstrap_goal_sinks_skipped": 0,
         "bootstrap_goal_sinks_asked": 0,
+        "bootstrap_goal_fallback_s": 0.0,
     }
 
 
@@ -5746,6 +5779,7 @@ def _absorb_goal_search_fields(diag: dict[str, Any], goal_s: float) -> int:
         _KERNEL_STATS["fell_back"] += 1
         if g_reason:
             _KERNEL_STATS[f"declined_{g_reason}"] += 1
+        diag["bootstrap_goal_fallback_s"] += g_fb_s
         diag["fallback_s"] += g_fb_s
     _reset_last_search_kernel_fields()
     return g_labels
@@ -5762,6 +5796,7 @@ def _goal_diag_fields(diag: dict[str, Any]) -> dict[str, Any]:
         "bootstrap_goal_decline_reason": diag["bootstrap_goal_decline_reason"],
         "bootstrap_goal_sinks_skipped": diag["bootstrap_goal_sinks_skipped"],
         "bootstrap_goal_sinks_asked": diag["bootstrap_goal_sinks_asked"],
+        "bootstrap_goal_fallback_s": diag["bootstrap_goal_fallback_s"],
     }
 
 
@@ -6009,23 +6044,25 @@ def _round_trip_stage1_returns(
 
         if _diag is not None:
             _reset_last_search_kernel_fields()
-        compiled_d2 = _best_column_compiled(
-            ret_fg,
-            view,
-            pi_value,
-            cfg,
-            benefit,
-            forbidden,
-            incumbent=inc_d2,
-            deadline=deadline,
-            model=model,
-            record_budget=False,
-            preparation=prep_r,
-            _departure_steps=(d2,),
-            level=lv,
-        )
-        if _diag is not None:
-            _absorb_last_search_kernel_fields(_diag)
+        try:
+            compiled_d2 = _best_column_compiled(
+                ret_fg,
+                view,
+                pi_value,
+                cfg,
+                benefit,
+                forbidden,
+                incumbent=inc_d2,
+                deadline=deadline,
+                model=model,
+                record_budget=False,
+                preparation=prep_r,
+                _departure_steps=(d2,),
+                level=lv,
+            )
+        finally:
+            if _diag is not None:
+                _absorb_last_search_kernel_fields(_diag)
         if isinstance(compiled_d2, Declined):
             _KERNEL_STATS["fell_back"] += 1
             _KERNEL_STATS[f"declined_{compiled_d2.value}"] += 1
@@ -6482,6 +6519,7 @@ def _price_round_trip(
     last_status: str | None = None
     goal_labels = 0
     goal_s = 0.0
+    goal_fallback_s = 0.0
     goal_sinks_skipped = 0
     goal_sinks_asked = 0
     goal_calls = 0
@@ -6494,7 +6532,7 @@ def _price_round_trip(
         """Accumulate per-level kernel and A* bootstrap diagnostics from ``_LAST_SEARCH``."""
         nonlocal unproved_any, compiled_s, fallback_s, any_declined, last_declined_reason
         nonlocal total_labels, total_attempts, total_turn_rejected, max_label_budget, last_status
-        nonlocal goal_labels, goal_s, goal_sinks_skipped, goal_sinks_asked
+        nonlocal goal_labels, goal_s, goal_fallback_s, goal_sinks_skipped, goal_sinks_asked
         nonlocal goal_calls, goal_all_native, goal_decline_reason
         unproved_any = unproved_any or bool(_LAST_SEARCH.get("unproved_overlap"))
         compiled_s += float(_LAST_SEARCH.get("compiled_s", 0.0) or 0.0)
@@ -6510,6 +6548,7 @@ def _price_round_trip(
             last_status = _LAST_SEARCH.get("status")
         lv_goal_labels = int(_LAST_SEARCH.get("bootstrap_goal_labels", 0) or 0)
         lv_goal_s = float(_LAST_SEARCH.get("bootstrap_goal_s", 0.0) or 0.0)
+        lv_goal_fb_s = float(_LAST_SEARCH.get("bootstrap_goal_fallback_s", 0.0) or 0.0)
         lv_goal_skipped = int(_LAST_SEARCH.get("bootstrap_goal_sinks_skipped", 0) or 0)
         lv_goal_asked = int(_LAST_SEARCH.get("bootstrap_goal_sinks_asked", 0) or 0)
         lv_goal_reason = _LAST_SEARCH.get("bootstrap_goal_decline_reason")
@@ -6518,6 +6557,7 @@ def _price_round_trip(
             goal_calls += 1
             goal_labels += lv_goal_labels
             goal_s += lv_goal_s
+            goal_fallback_s += lv_goal_fb_s
             goal_sinks_skipped += lv_goal_skipped
             goal_sinks_asked += lv_goal_asked
             if not lv_goal_native:
@@ -6544,6 +6584,7 @@ def _price_round_trip(
             status=last_status,
             bootstrap_goal_labels=goal_labels,
             bootstrap_goal_s=goal_s,
+            bootstrap_goal_fallback_s=goal_fallback_s,
             bootstrap_goal_native=bool(goal_calls > 0 and goal_all_native),
             bootstrap_goal_decline_reason=goal_decline_reason,
             bootstrap_goal_sinks_skipped=goal_sinks_skipped,
@@ -6565,6 +6606,7 @@ def _price_round_trip(
                 status=None, declined=False, declined_reason=None,
                 compiled_s=0.0, fallback_s=0.0, unproved_overlap=False,
                 bootstrap_goal_labels=0, bootstrap_goal_s=0.0,
+                bootstrap_goal_fallback_s=0.0,
                 bootstrap_goal_native=False, bootstrap_goal_decline_reason=None,
                 bootstrap_goal_sinks_skipped=0, bootstrap_goal_sinks_asked=0,
             )
@@ -7384,11 +7426,13 @@ def _price_round_trip_level(
                         (int(variants.departure_step[i]), int(variants.lane_idx[i])) for i in order
                     )
                     _reset_last_search_kernel_fields()
-                    boot, boot_status = _outbound_dag(
-                        outbound, arr_offset, incumbent, deadline, keep, _compose_sink,
-                        record_budget=False,
-                    )
-                    _absorb_last_search_kernel_fields(rt_diag)
+                    try:
+                        boot, boot_status = _outbound_dag(
+                            outbound, arr_offset, incumbent, deadline, keep, _compose_sink,
+                            record_budget=False,
+                        )
+                    finally:
+                        _absorb_last_search_kernel_fields(rt_diag)
                     if boot is None:
                         _KERNEL_STATS["fell_back"] += 1
                         _KERNEL_STATS[f"declined_{boot_status}"] += 1
@@ -7413,10 +7457,12 @@ def _price_round_trip_level(
         entry_rc_active = entry_rc
         best_final = incumbent
         _reset_last_search_kernel_fields()
-        result, outcome_status = _outbound_dag(
-            outbound, arr_offset, incumbent, deadline, stage3_roots, _compose_sink, record_budget=True
-        )
-        _absorb_last_search_kernel_fields(rt_diag)
+        try:
+            result, outcome_status = _outbound_dag(
+                outbound, arr_offset, incumbent, deadline, stage3_roots, _compose_sink, record_budget=True
+            )
+        finally:
+            _absorb_last_search_kernel_fields(rt_diag)
         if result is not None:
             topology, _ = outbound.topology_rows
             best_final = result.incumbent
@@ -7719,10 +7765,9 @@ def price_flight(
                 **_goal_diag_fields(boot_diag),
             )
 
-        def _publish_ml_heuristic(final_val: float) -> None:
+        def _publish_ml_bootstrap(final_val: float) -> None:
             _LAST_SEARCH.update(
                 flight_id=int(fg.request.flight_id),
-                heuristic_only=True,
                 entry_rc=pre_boot_rc,
                 final_rc=float(final_val),
                 compiled_s=boot_diag["compiled_s"],
@@ -7736,10 +7781,12 @@ def price_flight(
                 status=boot_diag["status"],
                 **_ml_bootstrap_record(),
             )
+            if heuristic_only:
+                _LAST_SEARCH["heuristic_only"] = True
 
         if params.bootstrap_roots or heuristic_only:
             _bootstrap_started = time.perf_counter()
-            _heur_published = False
+            _boot_completed = False
             try:
                 for lv in range(len(fg.levels)):
                     min_lv_cost = evaluate_cost(model, ground_s=0.0, altitude_s=level_altitude_s(cfg, lv))
@@ -7770,18 +7817,18 @@ def price_flight(
                             (time.perf_counter() - _lv_boot_started)
                             - (boot_diag["fallback_s"] - _fb_before_lv),
                         )
-                _heur_published = True
+                _boot_completed = True
             finally:
                 _bootstrap_s = time.perf_counter() - _bootstrap_started
-                if heuristic_only and not _heur_published:
-                    _publish_ml_heuristic(
+                if not _boot_completed:
+                    _publish_ml_bootstrap(
                         float("-inf") if incumbent is None else float(incumbent[0])
                     )
         _bootstrap_record = _ml_bootstrap_record()
         if heuristic_only:
             _KERNEL_STATS["cheap_priced"] += 1
             reduced_cost, column = incumbent if incumbent is not None else (-math.inf, None)
-            _publish_ml_heuristic(reduced_cost)
+            _publish_ml_bootstrap(reduced_cost)
             if (column is None or column == known_column
                     or (require_improving and reduced_cost <= _IMPROVING_RC_TOL)):
                 return reduced_cost, None
@@ -7845,12 +7892,12 @@ def price_flight(
                     )
                 finally:
                     _compiled_s += time.perf_counter() - _lv_compiled_started
-                total_labels += int(_LAST_SEARCH.get("n_labels", 0))
-                total_attempts += int(_LAST_SEARCH.get("attempts", 0))
-                total_turn_rejected += int(_LAST_SEARCH.get("turn_rejected", 0))
-                max_label_budget = max(max_label_budget, int(_LAST_SEARCH.get("label_budget", 0)))
-                if _LAST_SEARCH.get("status") is not None:
-                    last_status = _LAST_SEARCH.get("status")
+                    total_labels += int(_LAST_SEARCH.get("n_labels", 0))
+                    total_attempts += int(_LAST_SEARCH.get("attempts", 0))
+                    total_turn_rejected += int(_LAST_SEARCH.get("turn_rejected", 0))
+                    max_label_budget = max(max_label_budget, int(_LAST_SEARCH.get("label_budget", 0)))
+                    if _LAST_SEARCH.get("status") is not None:
+                        last_status = _LAST_SEARCH.get("status")
                 if isinstance(outcome, Declined):
                     any_declined = True
                     last_declined_reason = outcome.value
@@ -7997,31 +8044,43 @@ def price_flight(
     )
     if params.bootstrap_roots or heuristic_only:
         _bootstrap_started = time.perf_counter()
-        incumbent = _bootstrap_incumbent(
-            fg,
-            view,
-            pi_value,
-            cfg,
-            benefit,
-            forbidden,
-            model,
-            incumbent=incumbent,
-            roots=max(1, params.bootstrap_roots) if heuristic_only else params.bootstrap_roots,
-            search_single_root=heuristic_only,
-            ranking=getattr(params, "bootstrap_ranking", "score"),
-            method=params.bootstrap_method,
-            max_labels=params.bootstrap_max_labels,
-            deadline=deadline,
-            preparation=preparation,
-        )
-        _bootstrap_s = time.perf_counter() - _bootstrap_started
-        # Snapshot NOW: `_bootstrap_incumbent` runs its own restricted
-        # `_best_column_compiled`, which writes `_LAST_SEARCH`, and the main search below
-        # overwrites it. Read late and this reports the main search's labels twice.
-        _bootstrap_goal_labels = int(_LAST_SEARCH.get("bootstrap_goal_labels", 0))
-        _bootstrap_goal_s = float(_LAST_SEARCH.get("bootstrap_goal_s", 0.0))
-        _bootstrap_dp_labels = int(_LAST_SEARCH.get("n_labels", 0))
-        _bootstrap_labels = _bootstrap_goal_labels + _bootstrap_dp_labels
+        _boot_1l_ok = False
+        try:
+            incumbent = _bootstrap_incumbent(
+                fg,
+                view,
+                pi_value,
+                cfg,
+                benefit,
+                forbidden,
+                model,
+                incumbent=incumbent,
+                roots=max(1, params.bootstrap_roots) if heuristic_only else params.bootstrap_roots,
+                search_single_root=heuristic_only,
+                ranking=getattr(params, "bootstrap_ranking", "score"),
+                method=params.bootstrap_method,
+                max_labels=params.bootstrap_max_labels,
+                deadline=deadline,
+                preparation=preparation,
+            )
+            _boot_1l_ok = True
+        finally:
+            _bootstrap_s = time.perf_counter() - _bootstrap_started
+            # Snapshot NOW: `_bootstrap_incumbent` runs its own restricted
+            # `_best_column_compiled`, which writes `_LAST_SEARCH`, and the main search below
+            # overwrites it. Read late and this reports the main search's labels twice.
+            _bootstrap_goal_labels = int(_LAST_SEARCH.get("bootstrap_goal_labels", 0))
+            _bootstrap_goal_s = float(_LAST_SEARCH.get("bootstrap_goal_s", 0.0))
+            _bootstrap_dp_labels = int(_LAST_SEARCH.get("bootstrap_dp_labels", 0))
+            _bootstrap_labels = _bootstrap_goal_labels + _bootstrap_dp_labels
+            if not _boot_1l_ok:
+                _LAST_SEARCH.update(
+                    bootstrap_s=_bootstrap_s,
+                    bootstrap_labels=_bootstrap_labels,
+                    bootstrap_goal_labels=_bootstrap_goal_labels,
+                    bootstrap_goal_s=_bootstrap_goal_s,
+                    bootstrap_dp_labels=_bootstrap_dp_labels,
+                )
     _bootstrap_record = dict(
         bootstrap_s=_bootstrap_s, bootstrap_labels=_bootstrap_labels,
         bootstrap_goal_labels=_bootstrap_goal_labels, bootstrap_goal_s=_bootstrap_goal_s,
@@ -8040,40 +8099,44 @@ def price_flight(
     # the greedy, so a Python round trip per repair would be a scaling cliff at thousands of
     # flights, and the exclusion set is a bitset over dense row ids inside the kernel.
     _compiled_started = time.perf_counter()
-    outcome = _best_column_compiled(
-        fg,
-        view,
-        pi_value,
-        cfg,
-        benefit,
-        forbidden,
-        incumbent=incumbent,
-        deadline=deadline,
-        model=model,
-        preparation=preparation,
-        **({"additional_columns": additional_columns, "column_limit": params.columns_per_flight}
-            if additional_columns is not None else {}),
-    )
-    # Split here rather than timing the whole call, because on a flight that DECLINES the
-    # two halves want opposite fixes and a combined number cannot tell them apart: most of a
-    # declining straggler's wall is the pure-Python fallback, not the compiled ladder that
-    # triggered it, and raising the label ceiling attacks only the smaller half. Both are
-    # written unconditionally so a flight that never fell back still reports `fallback_s = 0.0`
-    # rather than a missing key.
-    _LAST_SEARCH["compiled_s"] = time.perf_counter() - _compiled_started
     _LAST_SEARCH["fallback_s"] = 0.0
+    _LAST_SEARCH["declined"] = False
+    outcome = None
+    try:
+        outcome = _best_column_compiled(
+            fg,
+            view,
+            pi_value,
+            cfg,
+            benefit,
+            forbidden,
+            incumbent=incumbent,
+            deadline=deadline,
+            model=model,
+            preparation=preparation,
+            **({"additional_columns": additional_columns, "column_limit": params.columns_per_flight}
+                if additional_columns is not None else {}),
+        )
+    finally:
+        # Split here rather than timing the whole call, because on a flight that DECLINES the
+        # two halves want opposite fixes and a combined number cannot tell them apart: most of a
+        # declining straggler's wall is the pure-Python fallback, not the compiled ladder that
+        # triggered it, and raising the label ceiling attacks only the smaller half. Both are
+        # written unconditionally so a flight that never fell back still reports `fallback_s = 0.0`
+        # rather than a missing key.
+        _LAST_SEARCH["compiled_s"] = time.perf_counter() - _compiled_started
+        # The bootstrap is a SEPARATE `_best_column_compiled` call at the seam above, so it is not
+        # inside `compiled_s`; timed on its own so a straggler's bootstrap wall is not lost between
+        # the two fields.
+        _LAST_SEARCH.update(_bootstrap_record)
+        # What the main search actually ENTERS with, which is the number that separates the two
+        # explanations for an expensive flight: a cutoff at or near the final reduced cost means
+        # the cutoff was fine and the labels went somewhere else. `-inf` is no incumbent at all,
+        # the worst case for pruning, and LP optimality pins this at 0 without a bootstrap.
+        _LAST_SEARCH["entry_rc"] = (
+            float("-inf") if incumbent is None else float(incumbent[0])
+        )
     _LAST_SEARCH["declined"] = isinstance(outcome, Declined)
-    # The bootstrap is a SEPARATE `_best_column_compiled` call at the seam above, so it is not
-    # inside `compiled_s`; timed on its own so a straggler's bootstrap wall is not lost between
-    # the two fields.
-    _LAST_SEARCH.update(_bootstrap_record)
-    # What the main search actually ENTERS with, which is the number that separates the two
-    # explanations for an expensive flight: a cutoff at or near the final reduced cost means
-    # the cutoff was fine and the labels went somewhere else. `-inf` is no incumbent at all,
-    # the worst case for pruning, and LP optimality pins this at 0 without a bootstrap.
-    _LAST_SEARCH["entry_rc"] = (
-        float("-inf") if incumbent is None else float(incumbent[0])
-    )
     _KERNEL_STATS["priced"] += 1
     if isinstance(outcome, Declined):
         _KERNEL_STATS["fell_back"] += 1

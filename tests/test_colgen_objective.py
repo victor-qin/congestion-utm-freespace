@@ -532,6 +532,7 @@ def test_level_altitude_cost_matches_intent_cost_and_preserves_level_zero(compil
     cfg_1lvl = _cfg(flight_levels_m=(30.0,))
     fg_1lvl = build_flight_graph(req_ow, cfg_1lvl, (), params_cost)
     assert seed_column(fg_1lvl, cfg_1lvl, model=three_arg).level == 0
+    # Disable hub_distance on reference runs so they do not require numba.
     z_graph = ZetaGraph(
         fg_1lvl,
         cfg_1lvl,
@@ -542,6 +543,7 @@ def test_level_altitude_cost_matches_intent_cost_and_preserves_level_zero(compil
             compiled_history=False,
             compiled_route_coverage=False,
             native_state_index=False,
+            hub_distance=compiled_loop,
         ),
     )
     z_res = zeta_search(z_graph, {}, SearchSettings(model=three_arg))

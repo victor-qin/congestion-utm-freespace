@@ -389,7 +389,10 @@ def test_zeta_multi_level_separates_crossing_flights_cleanly(native: bool) -> No
         cfg,
         requests=requests,
         progress=False,
-        planner_params=replace(_params(), options=replace(base_opts, backend="reference", compiled_loop=False)),
+        planner_params=replace(
+            _params(),
+            options=replace(base_opts, backend="reference", compiled_loop=False, hub_distance=False),
+        ),
     )
     if native:
         native_res = run(
@@ -428,7 +431,7 @@ def test_zeta_multi_level_separates_crossing_flights_cleanly(native: bool) -> No
         requests=[rt_req],
         demand=None,
         progress=False,
-        planner_params=_params(),
+        planner_params=replace(_params(), options=replace(_params().options, hub_distance=False)),
     )
     assert rt_res.verified and len(rt_res.accepted) == 1
     assert verify.find_interflight_conflict(rt_res.intents, cfg, [(vec(0, 0, 0), hub)]) is None
@@ -438,7 +441,7 @@ def test_zeta_multi_level_separates_crossing_flights_cleanly(native: bool) -> No
     fg_hub = build_flight_graph(hub_req, cfg, [(vec(0, 0, 0), hub)], _params())
     ri_hub = RowIndex()
     ri_hub.register_terminal(hub)
-    g_hub = ZetaGraph(fg_hub, cfg, ri_hub, ZetaOptions(connection_mode="hex12"))
+    g_hub = ZetaGraph(fg_hub, cfg, ri_hub, ZetaOptions(connection_mode="hex12", hub_distance=False))
     assert g_hub._walls_span_active_levels() is True
     g_hub.seed_routes(cost_model(cfg, _params()))
     assert g_hub._seeds is not None and g_hub._seeds_by_level[1] == g_hub._seeds
@@ -468,7 +471,7 @@ def test_zeta_multi_level_separates_crossing_flights_cleanly(native: bool) -> No
         static_walls=box_walls,
         _wall_index=_WallSpatialIndex(box_walls, max(256.0, 4.0 * cfg.corridor_width_m)),
     )
-    g_box = ZetaGraph(fg_box, cfg, RowIndex(), ZetaOptions(connection_mode="hex12"))
+    g_box = ZetaGraph(fg_box, cfg, RowIndex(), ZetaOptions(connection_mode="hex12", hub_distance=False))
     assert g_box._walls_span_active_levels() is False
     g_box.seed_routes(cost_model(cfg, _params()))
     assert g_box._seeds is not None and g_box._seeds_by_level[1] != g_box._seeds

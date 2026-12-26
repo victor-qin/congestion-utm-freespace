@@ -3008,166 +3008,186 @@ def price_dag(
         inc_state[4] = -1 if column.dest_lane_idx is None else column.dest_lane_idx
 
     incumbent = initial_incumbent
-    arena = _load_arena()
+    attempts_started = 0
     status = STATUS_OK
     paths: dict[int, tuple[int, ...]] = {}
     candidates: list[tuple[int, int, int, int, int]] = []
+    try:
+        arena = _load_arena()
 
-    for attempt in range(max_attempts):
-        cap = 1 << log2cap
-        # All nine label fields are `np.empty`. Untouched pages of a fresh allocation are
-        # mapped lazily, so requesting the 1<<26 ceiling costs only the pages a search
-        # fills. Zero-filling is not free: an allocator that recycles a large freed block
-        # must write every page, which on macOS made these six fills most of a warm
-        # search's allocation time and ~3x the workers' resident memory at the ceiling.
-        # Safe only while the root (`_seed_layer`) and child constructors write EVERY
-        # field before a label id is handed out, and every read is indexed by an id
-        # already handed out.
-        label_score = np.empty(label_capacity, np.float64)
-        label_cell = np.empty(label_capacity, np.int32)
-        label_parent = np.empty(label_capacity, np.int32)
-        label_hops = np.empty(label_capacity, np.int32)
-        label_variant = np.empty(label_capacity, np.int32)
-        label_departure = np.empty(label_capacity, np.int32)
-        label_lane = np.empty(label_capacity, np.int32)
-        label_first_a = np.empty(label_capacity, np.int32)
-        label_first_b = np.empty(label_capacity, np.int32)
-        cand_label = np.zeros(candidate_capacity, np.int32)
-        cand_lane = np.zeros(candidate_capacity, np.int32)
-        cand_step = np.zeros(candidate_capacity, np.int32)
-        touched_a = np.empty(cap, np.int32)
-        touched_b = np.empty(cap, np.int32)
-        touched_count = np.zeros(2, np.int64)
-        tbl_label_a = np.full(cap, -1, np.int32)
-        tbl_hash_a = np.zeros(cap, np.uint64)
-        tbl_label_b = np.full(cap, -1, np.int32)
-        tbl_hash_b = np.zeros(cap, np.uint64)
-        layer_items = np.zeros(max(cap, 1), np.int32)
-        layer_buffer = np.zeros(max(cap, 1), np.int32)
-        recent_a = np.zeros(depth, np.int32)
-        recent_b = np.zeros(depth, np.int32)
-        probe_recent = np.zeros(depth, np.int32)
-        scratch_a = np.zeros(hop_scratch, np.int32)
-        scratch_b = np.zeros(hop_scratch, np.int32)
-        partials = np.zeros(FSUM_MAX_PARTIALS, np.float64)
+        for attempt in range(max_attempts):
+            attempts_started = attempt + 1
+            out_counts[0] = 0
+            out_counts[1] = 0
+            cap = 1 << log2cap
+            # All nine label fields are `np.empty`. Untouched pages of a fresh allocation are
+            # mapped lazily, so requesting the 1<<26 ceiling costs only the pages a search
+            # fills. Zero-filling is not free: an allocator that recycles a large freed block
+            # must write every page, which on macOS made these six fills most of a warm
+            # search's allocation time and ~3x the workers' resident memory at the ceiling.
+            # Safe only while the root (`_seed_layer`) and child constructors write EVERY
+            # field before a label id is handed out, and every read is indexed by an id
+            # already handed out.
+            label_score = np.empty(label_capacity, np.float64)
+            label_cell = np.empty(label_capacity, np.int32)
+            label_parent = np.empty(label_capacity, np.int32)
+            label_hops = np.empty(label_capacity, np.int32)
+            label_variant = np.empty(label_capacity, np.int32)
+            label_departure = np.empty(label_capacity, np.int32)
+            label_lane = np.empty(label_capacity, np.int32)
+            label_first_a = np.empty(label_capacity, np.int32)
+            label_first_b = np.empty(label_capacity, np.int32)
+            cand_label = np.zeros(candidate_capacity, np.int32)
+            cand_lane = np.zeros(candidate_capacity, np.int32)
+            cand_step = np.zeros(candidate_capacity, np.int32)
+            touched_a = np.empty(cap, np.int32)
+            touched_b = np.empty(cap, np.int32)
+            touched_count = np.zeros(2, np.int64)
+            tbl_label_a = np.full(cap, -1, np.int32)
+            tbl_hash_a = np.zeros(cap, np.uint64)
+            tbl_label_b = np.full(cap, -1, np.int32)
+            tbl_hash_b = np.zeros(cap, np.uint64)
+            layer_items = np.zeros(max(cap, 1), np.int32)
+            layer_buffer = np.zeros(max(cap, 1), np.int32)
+            recent_a = np.zeros(depth, np.int32)
+            recent_b = np.zeros(depth, np.int32)
+            probe_recent = np.zeros(depth, np.int32)
+            scratch_a = np.zeros(hop_scratch, np.int32)
+            scratch_b = np.zeros(hop_scratch, np.int32)
+            partials = np.zeros(FSUM_MAX_PARTIALS, np.float64)
 
-        def _drain():
-            """Copy the filled part of the output buffer out, so it can be refilled."""
+            def _drain():
+                """Copy the filled part of the output buffer out, so it can be refilled."""
 
-            for i in range(int(out_counts[1])):
-                label = int(cand_label[i])
-                if label not in paths:
-                    chain = []
+                for i in range(int(out_counts[1])):
+                    label = int(cand_label[i])
+                    if label not in paths:
+                        chain = []
+                        node = label
+                        while node >= 0:
+                            chain.append(int(label_cell[node]))
+                            node = int(label_parent[node])
+                        chain.reverse()
+                        paths[label] = tuple(chain)
+                    candidates.append(
+                        (
+                            int(label_departure[label]),
+                            int(label_lane[label]),
+                            int(cand_lane[i]),
+                            int(cand_step[i]),
+                            label,
+                        )
+                    )
+                out_counts[1] = 0
+
+            resume[0] = 0
+            paths.clear()
+            candidates.clear()
+            if attempt:
+                # Restart from the conditions the first attempt began with, not from the ones
+                # it reached.  See the docstring: a mid-sweep envelope is a stronger prune.
+                incumbent = initial_incumbent
+                if envelopes is not None:
+                    envelopes.rewind(initial_keys)
+                arena = _load_arena()
+            _publish(incumbent)
+
+            while True:
+                status = _price_dag(
+                    topology.arc_start, topology.arc_target, topology.arc_roles,
+                    topology.hex_remaining, topology.dest_mask, topology.dest_lane_start,
+                    topology.dest_lane_idx,
+                    topology.air_hop_limit, topology.revisit_depth, depth,
+                    bool(topology.track_first_hop), topology.min_step, topology.max_step,
+                    bool(topology.turn_below_90), topology.cell_q, topology.cell_r,
+                    order, bucket_start,
+                    variants.cell, variants.score, variants.paid_class,
+                    variants.departure_step, variants.lane_idx,
+                    variants.ground_delay_s, variants.origin_leg_w_s,
+                    variants.paid_start, variants.paid_cell, variants.paid_step,
+                    variants.paid_value,
+                    duals.cell_series, duals.series_first, duals.series_start,
+                    duals.series_prefix, duals.offsets_lo, duals.offsets_hi,
+                    forbidden.bits, rows.n_steps, rows.step0,
+                    air_dt_s, float(air_weight), float(dt_s), float(benefit), float(pi_f),
+                    duals.max_negative_credit,
+                    arena.start, arena.length, arena.delay, arena.dest,
+                    destination_lane_tie, cutoff, inc_state, sink_probe,
+                    label_score, label_cell, label_parent, label_hops, label_variant,
+                    label_departure, label_lane, label_first_a, label_first_b,
+                    tbl_label_a, tbl_hash_a, tbl_label_b, tbl_hash_b, log2cap,
+                    touched_a, touched_b, touched_count,
+                    layer_items, layer_buffer, recent_a, recent_b, probe_recent,
+                    scratch_a, scratch_b, partials,
+                    cand_label, cand_lane, cand_step,
+                    cancel, out_counts, resume, out_sink,
+                )
+                if status == STATUS_IMPROVING_SINK:
+                    label = int(out_sink[1])
+                    path = []
                     node = label
                     while node >= 0:
-                        chain.append(int(label_cell[node]))
+                        path.append(int(label_cell[node]))
                         node = int(label_parent[node])
-                    chain.reverse()
-                    paths[label] = tuple(chain)
-                candidates.append(
-                    (
+                    path.reverse()
+                    lane = int(out_sink[2])
+                    certified = certify(
+                        incumbent,
                         int(label_departure[label]),
-                        int(label_lane[label]),
-                        int(cand_lane[i]),
-                        int(cand_step[i]),
-                        label,
+                        None if label_lane[label] < 0 else int(label_lane[label]),
+                        None if lane < 0 else lane,
+                        int(out_sink[3]),
+                        tuple((cell_q[c], cell_r[c]) for c in path),
                     )
-                )
-            out_counts[1] = 0
+                    if certified is not None:
+                        incumbent = certified
+                        envelopes.set_incumbent(certified)
+                        _publish(incumbent)
+                    continue
+                if status == STATUS_NEED_ENVELOPE:
+                    variant = int(out_sink[0])
+                    key = departures[variant], lane_of[variant]
+                    arena.add(variant, *envelopes.envelope(*key))
+                    continue
+                if status == STATUS_CANDIDATE_FULL:
+                    _drain()
+                    continue
+                break
 
-        resume[0] = 0
-        paths.clear()
-        candidates.clear()
-        if attempt:
-            # Restart from the conditions the first attempt began with, not from the ones
-            # it reached.  See the docstring: a mid-sweep envelope is a stronger prune.
-            incumbent = initial_incumbent
-            if envelopes is not None:
-                envelopes.rewind(initial_keys)
-            arena = _load_arena()
-        _publish(incumbent)
-
-        while True:
-            status = _price_dag(
-                topology.arc_start, topology.arc_target, topology.arc_roles,
-                topology.hex_remaining, topology.dest_mask, topology.dest_lane_start,
-                topology.dest_lane_idx,
-                topology.air_hop_limit, topology.revisit_depth, depth,
-                bool(topology.track_first_hop), topology.min_step, topology.max_step,
-                bool(topology.turn_below_90), topology.cell_q, topology.cell_r,
-                order, bucket_start,
-                variants.cell, variants.score, variants.paid_class,
-                variants.departure_step, variants.lane_idx,
-                variants.ground_delay_s, variants.origin_leg_w_s,
-                variants.paid_start, variants.paid_cell, variants.paid_step,
-                variants.paid_value,
-                duals.cell_series, duals.series_first, duals.series_start,
-                duals.series_prefix, duals.offsets_lo, duals.offsets_hi,
-                forbidden.bits, rows.n_steps, rows.step0,
-                air_dt_s, float(air_weight), float(dt_s), float(benefit), float(pi_f),
-                duals.max_negative_credit,
-                arena.start, arena.length, arena.delay, arena.dest,
-                destination_lane_tie, cutoff, inc_state, sink_probe,
-                label_score, label_cell, label_parent, label_hops, label_variant,
-                label_departure, label_lane, label_first_a, label_first_b,
-                tbl_label_a, tbl_hash_a, tbl_label_b, tbl_hash_b, log2cap,
-                touched_a, touched_b, touched_count,
-                layer_items, layer_buffer, recent_a, recent_b, probe_recent,
-                scratch_a, scratch_b, partials,
-                cand_label, cand_lane, cand_step,
-                cancel, out_counts, resume, out_sink,
-            )
-            if status == STATUS_IMPROVING_SINK:
-                label = int(out_sink[1])
-                path = []
-                node = label
-                while node >= 0:
-                    path.append(int(label_cell[node]))
-                    node = int(label_parent[node])
-                path.reverse()
-                lane = int(out_sink[2])
-                certified = certify(
-                    incumbent,
-                    int(label_departure[label]),
-                    None if label_lane[label] < 0 else int(label_lane[label]),
-                    None if lane < 0 else lane,
-                    int(out_sink[3]),
-                    tuple((cell_q[c], cell_r[c]) for c in path),
+            if status == STATUS_LABEL_LIMIT:
+                # Already at the ceiling: stop rather than ask for an allocation that would
+                # raise instead of degrading.  The status survives, so the caller reads this
+                # as the `Declined` its docstring already promises.
+                if label_capacity >= MAX_LABEL_CAPACITY:
+                    break
+                label_capacity = min(
+                    MAX_LABEL_CAPACITY,
+                    _next_label_capacity(
+                        label_capacity, int(out_counts[2]), topology.min_step, topology.max_step
+                    ),
                 )
-                if certified is not None:
-                    incumbent = certified
-                    envelopes.set_incumbent(certified)
-                    _publish(incumbent)
                 continue
-            if status == STATUS_NEED_ENVELOPE:
-                variant = int(out_sink[0])
-                key = departures[variant], lane_of[variant]
-                arena.add(variant, *envelopes.envelope(*key))
-                continue
-            if status == STATUS_CANDIDATE_FULL:
-                _drain()
+            if status == STATUS_STATE_LIMIT:
+                if log2cap >= MAX_LOG2CAP:
+                    break
+                log2cap += 1
                 continue
             break
+    except TimeoutError as exc:
+        from .pricing import PricingTimeout
 
-        if status == STATUS_LABEL_LIMIT:
-            # Already at the ceiling: stop rather than ask for an allocation that would
-            # raise instead of degrading.  The status survives, so the caller reads this
-            # as the `Declined` its docstring already promises.
-            if label_capacity >= MAX_LABEL_CAPACITY:
-                break
-            label_capacity = min(
-                MAX_LABEL_CAPACITY,
-                _next_label_capacity(
-                    label_capacity, int(out_counts[2]), topology.min_step, topology.max_step
-                ),
+        if isinstance(exc, PricingTimeout) and attempts_started > 0:
+            exc.dag_result = DagResult(
+                STATUS_CANCELLED,
+                int(out_counts[0]),
+                [],
+                {},
+                incumbent,
+                attempts_started,
+                (label_capacity, log2cap, candidate_capacity),
+                int(out_counts[3]),
             )
-            continue
-        if status == STATUS_STATE_LIMIT:
-            if log2cap >= MAX_LOG2CAP:
-                break
-            log2cap += 1
-            continue
-        break
+        raise
 
     _drain()
     return DagResult(

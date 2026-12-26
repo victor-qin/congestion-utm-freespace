@@ -1260,6 +1260,7 @@ def _bootstrap_incumbent(
     """
 
     _LAST_SEARCH.update(n_labels=0, bootstrap_goal_labels=0, bootstrap_goal_s=0.0,
+                        bootstrap_dp_labels=0,
                         bootstrap_goal_native=False, bootstrap_goal_decline_reason=None,
                         bootstrap_goal_sinks_skipped=0, bootstrap_goal_sinks_asked=0)
 
@@ -4245,6 +4246,19 @@ def _best_column_compiled(
             cancel=cancel,
             **sizes,
         )
+    except PricingTimeout as exc:
+        partial = getattr(exc, "dag_result", None)
+        if partial is not None:
+            _warn_budget_growth(kernel, fg, partial)
+            _LAST_SEARCH.update(
+                flight_id=int(fg.request.flight_id),
+                n_labels=int(partial.n_labels),
+                attempts=int(partial.attempts),
+                label_budget=int(partial.budget[0]),
+                turn_rejected=int(partial.turn_rejected),
+                status=kernel.STATUS_NAMES.get(partial.status, str(partial.status)),
+            )
+        raise
     finally:
         if watchdog is not None:
             watchdog.cancel()
@@ -4278,33 +4292,37 @@ def _best_column_compiled(
         with fg._search_cache.lock:
             fg._search_cache.dag_budget = result.budget
 
-    candidates = _dag_candidates(
-        result,
-        topology,
-        fg,
-        cfg,
-        dual_view,
-        pi_f,
-        benefit,
-        forbidden_rows,
-        model,
-        deadline=deadline,
-        level=lv,
-    )
-    best = _certify_candidates(
-        candidates,
-        fg,
-        dual_view,
-        pi_f,
-        cfg,
-        benefit,
-        forbidden_rows,
-        model,
-        incumbent=result.incumbent,
-        deadline=deadline,
-        additional_columns=additional_columns, column_limit=column_limit,
-        level=lv,
-    )
+    try:
+        candidates = _dag_candidates(
+            result,
+            topology,
+            fg,
+            cfg,
+            dual_view,
+            pi_f,
+            benefit,
+            forbidden_rows,
+            model,
+            deadline=deadline,
+            level=lv,
+        )
+        best = _certify_candidates(
+            candidates,
+            fg,
+            dual_view,
+            pi_f,
+            cfg,
+            benefit,
+            forbidden_rows,
+            model,
+            incumbent=result.incumbent,
+            deadline=deadline,
+            additional_columns=additional_columns, column_limit=column_limit,
+            level=lv,
+        )
+    except PricingTimeout:
+        _LAST_SEARCH["status"] = kernel.STATUS_NAMES.get(kernel.STATUS_CANCELLED, "CANCELLED")
+        raise
     return (-math.inf, None) if best is None else best
 
 
@@ -6351,6 +6369,20 @@ def _outbound_dag(
             benefit=prep.benefit, pi_f=prep.pi_f, envelopes=envelopes,
             certify=certify, cancel=cancel, **sizes,
         )
+    except PricingTimeout as exc:
+        partial = getattr(exc, "dag_result", None)
+        if partial is not None:
+            if record_budget:
+                _warn_budget_growth(kernel, prep.fg, partial)
+            _LAST_SEARCH.update(
+                flight_id=int(prep.fg.request.flight_id),
+                n_labels=int(partial.n_labels),
+                attempts=int(partial.attempts),
+                label_budget=int(partial.budget[0]),
+                turn_rejected=int(partial.turn_rejected),
+                status=kernel.STATUS_NAMES.get(partial.status, str(partial.status)),
+            )
+        raise
     finally:
         if watchdog is not None:
             watchdog.cancel()
@@ -7474,36 +7506,40 @@ def _price_round_trip_level(
                 if want_extra_cols or best_final is None
                 else (best_final[0] - _RECOMPUTE_EPS, best_final[1])
             )
-            for dep_1, orig_lane_1, dest_lane_1, arr_1, label_idx in result.candidates:
-                if arr_1 not in valid_partners:
-                    continue
-                out_path = decoded_paths.get(label_idx)
-                if out_path is None:
-                    out_path = tuple(cells_o[idx] for idx in result.paths[label_idx])
-                    decoded_paths[label_idx] = out_path
-                replayed = _compose_sink(
-                    replay_cutoff,
-                    dep_1,
-                    None if orig_lane_1 < 0 else orig_lane_1,
-                    None if dest_lane_1 < 0 else dest_lane_1,
-                    arr_1,
-                    out_path,
-                    record_sink=True,
-                )
-                if (
-                    not want_extra_cols
-                    and replayed is not None
-                    and (
-                        best_final is None
-                        or replayed[0] > best_final[0] + _SCORE_EPS
-                        or (
-                            abs(replayed[0] - best_final[0]) <= _SCORE_EPS
-                            and _column_sort_key(replayed[1]) < _column_sort_key(best_final[1])
-                        )
+            try:
+                for dep_1, orig_lane_1, dest_lane_1, arr_1, label_idx in result.candidates:
+                    if arr_1 not in valid_partners:
+                        continue
+                    out_path = decoded_paths.get(label_idx)
+                    if out_path is None:
+                        out_path = tuple(cells_o[idx] for idx in result.paths[label_idx])
+                        decoded_paths[label_idx] = out_path
+                    replayed = _compose_sink(
+                        replay_cutoff,
+                        dep_1,
+                        None if orig_lane_1 < 0 else orig_lane_1,
+                        None if dest_lane_1 < 0 else dest_lane_1,
+                        arr_1,
+                        out_path,
+                        record_sink=True,
                     )
-                ):
-                    best_final = replayed
-                    replay_cutoff = (best_final[0] - _RECOMPUTE_EPS, best_final[1])
+                    if (
+                        not want_extra_cols
+                        and replayed is not None
+                        and (
+                            best_final is None
+                            or replayed[0] > best_final[0] + _SCORE_EPS
+                            or (
+                                abs(replayed[0] - best_final[0]) <= _SCORE_EPS
+                                and _column_sort_key(replayed[1]) < _column_sort_key(best_final[1])
+                            )
+                        )
+                    ):
+                        best_final = replayed
+                        replay_cutoff = (best_final[0] - _RECOMPUTE_EPS, best_final[1])
+            except PricingTimeout:
+                rt_diag["status"] = "CANCELLED"
+                raise
 
         rt_diag["compiled_s"] += max(
             0.0,
@@ -8098,6 +8134,7 @@ def price_flight(
     # `forbidden_rows` deliberately does NOT force the fallback: repair is O(flights) inside
     # the greedy, so a Python round trip per repair would be a scaling cliff at thousands of
     # flights, and the exclusion set is a bitset over dense row ids inside the kernel.
+    _reset_last_search_kernel_fields()
     _compiled_started = time.perf_counter()
     _LAST_SEARCH["fallback_s"] = 0.0
     _LAST_SEARCH["declined"] = False

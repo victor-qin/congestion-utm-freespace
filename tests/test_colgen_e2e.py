@@ -2824,3 +2824,122 @@ def test_multi_level_dp_and_zeta_parity_and_e2e_solves():
             assert rec_mix["bootstrap_goal_fallback_s"] > 0.0
         finally:
             _boot_kernel.goal_directed_bootstrap = orig_goal_mix
+
+        # Timeout raised inside compiled sink certification preserves interrupted kernel counters.
+        cert_duals_3l = {
+            RowKey.cell(1, 0, lv, s): 50.0 for lv in (0, 1, 2) for s in range(40)
+        }
+        cert_duals_1l = {RowKey.cell(1, 0, 0, s): 50.0 for s in range(40)}
+        orig_sink_factory = _pricing_mod._sink_certifier
+        orig_outbound_dag = _pricing_mod._outbound_dag
+        orig_price_dag_sc = dp_mod.price_dag
+        orig_check_dl_sc = _pricing_mod._check_deadline
+
+        def _run_cert_timeout(graph, dmap, *, is_rt: bool):
+            state = {"armed": False, "prior_labels": 0}
+            def _dl_sc(deadline):
+                if state["armed"]:
+                    raise _pricing_mod.PricingTimeout("sink cert timeout")
+                return orig_check_dl_sc(deadline)
+            def _wrap_dag(*a, **kw):
+                res = orig_price_dag_sc(*a, **kw)
+                state["prior_labels"] += int(res.n_labels)
+                return res
+            def _wrap_sink_factory(*a, **kw):
+                real = orig_sink_factory(*a, **kw)
+                def _armed_cert(*ca, **ckw):
+                    state["armed"] = True
+                    return real(*ca, **ckw)
+                return _armed_cert
+            def _wrap_outbound(prep, arr_off, inc, dl, keep, certify, *, record_budget):
+                def _armed_rt_cert(*ca, **ckw):
+                    state["armed"] = True
+                    return certify(*ca, **ckw)
+                return orig_outbound_dag(
+                    prep, arr_off, inc, dl, keep, _armed_rt_cert, record_budget=record_budget
+                )
+            _pricing_mod._check_deadline = _dl_sc
+            dp_mod.price_dag = _wrap_dag
+            if is_rt:
+                _pricing_mod._outbound_dag = _wrap_outbound
+            else:
+                _pricing_mod._sink_certifier = _wrap_sink_factory
+            try:
+                _pricing_mod.clear_search_record()
+                with pytest.raises(_pricing_mod.PricingTimeout):
+                    price_flight(
+                        graph,
+                        dmap,
+                        0.0,
+                        cfg_1l if len(graph.levels) == 1 else cfg,
+                        replace(params, bootstrap_roots=0),
+                        require_improving=False,
+                    )
+                return _pricing_mod.last_search_record(), state["prior_labels"]
+            finally:
+                _pricing_mod._check_deadline = orig_check_dl_sc
+                dp_mod.price_dag = orig_price_dag_sc
+                _pricing_mod._sink_certifier = orig_sink_factory
+                _pricing_mod._outbound_dag = orig_outbound_dag
+
+        for g_sc, d_sc, rt_flag in (
+            (fg_ow_ml, cert_duals_3l, False),
+            (fg_1l_ow, cert_duals_1l, False),
+            (fg_rt, lv0_rt_duals, True),
+        ):
+            rec_sc, prior_sc = _run_cert_timeout(g_sc, d_sc, is_rt=rt_flag)
+            assert rec_sc["n_labels"] > prior_sc
+            assert rec_sc["attempts"] >= 1
+            assert rec_sc["status"] == "CANCELLED"
+
+        # Single-level main-search timeout after DP bootstrap keeps bootstrap labels separate.
+        orig_bcc = _pricing_mod._best_column_compiled
+        bcc_calls = {"n": 0}
+        def _timeout_second_bcc(*a, **kw):
+            bcc_calls["n"] += 1
+            if bcc_calls["n"] == 2:
+                raise _pricing_mod.PricingTimeout("main entry timeout")
+            return orig_bcc(*a, **kw)
+        _pricing_mod._best_column_compiled = _timeout_second_bcc
+        try:
+            _pricing_mod.clear_search_record()
+            with pytest.raises(_pricing_mod.PricingTimeout):
+                price_flight(
+                    fg_1l_ow,
+                    ow_1l_duals,
+                    0.0,
+                    cfg_1l,
+                    replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+                    heuristic_only=False,
+                    require_improving=False,
+                )
+            rec_1l_sep = _pricing_mod.last_search_record()
+            assert rec_1l_sep["bootstrap_dp_labels"] > 0
+            assert rec_1l_sep["bootstrap_labels"] == rec_1l_sep["bootstrap_dp_labels"]
+            assert rec_1l_sep["n_labels"] == 0
+            assert rec_1l_sep["attempts"] == 0
+            assert rec_1l_sep["status"] is None
+        finally:
+            _pricing_mod._best_column_compiled = orig_bcc
+
+        # Back-to-back early bootstrap exit without clear_search_record must reset bootstrap_dp_labels.
+        from freespace_sim.planner.colgen import dp_prepare as _dp_prep
+
+        orig_prep_for = _dp_prep.prepared_for
+        _dp_prep.prepared_for = lambda *_a, **_kw: (
+            _dp_prep.PreparedTopology(unsupported_reason="forced_skip"),
+            _dp_prep.PreparedRows(),
+        )
+        try:
+            price_flight(
+                fg_1l_ow,
+                ow_1l_duals,
+                0.0,
+                cfg_1l,
+                replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+                heuristic_only=True,
+                require_improving=False,
+            )
+            assert _pricing_mod.last_search_record()["bootstrap_dp_labels"] == 0
+        finally:
+            _dp_prep.prepared_for = orig_prep_for

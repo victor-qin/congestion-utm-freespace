@@ -464,14 +464,15 @@ def test_config_overrides_forward_and_audit_multi_level_lp_vertex(tmp_path, monk
 
     source = Path(cohort.__file__).with_name("worker_seed_full_input.json")
     commands = []
-    monkeypatch.setattr(cohort.subprocess, "run", lambda command, **kw: commands.append(command))
-    cohort.main([
-        "--pricing", "dp,zeta",
-        "--input", str(source),
-        "--out", str(tmp_path / "seq.json"),
-        "--config", "flight_levels_m=80.0,95.0,110.0",
-        "--config", "corridor_height_m=14.0",
-    ])
+    with monkeypatch.context() as mp:
+        mp.setattr(cohort.subprocess, "run", lambda command, **kw: commands.append(command))
+        cohort.main([
+            "--pricing", "dp,zeta",
+            "--input", str(source),
+            "--out", str(tmp_path / "seq.json"),
+            "--config", "flight_levels_m=80.0,95.0,110.0",
+            "--config", "corridor_height_m=14.0",
+        ])
     assert len(commands) == 2
     for command in commands:
         assert "flight_levels_m=80.0,95.0,110.0" in command
@@ -571,6 +572,125 @@ def test_config_overrides_forward_and_audit_multi_level_lp_vertex(tmp_path, monk
     assert "altitude_s" in report["audit"]["cost_components"]
     assert "altitude_cost" in report["audit"]["cost_components"]
 
+    # Round-trip audit must charge legs=2 altitude, and _audit_lp_vertex_cdf must capture timeouts.
+    from freespace_sim.planner.colgen.objective import level_altitude_s
+
+    class _TimeoutMaster:
+        backend_name = "stub"
+        columns = (object(),)
+        backend = SimpleNamespace(time_limit_s=10.0)
+
+        def materialize_bindable_rows(self):
+            return 0
+
+        def solve_lp(self):
+            raise TimeoutError("forced crossover timeout")
+
+    err_payload = cohort._audit_lp_vertex_cdf(_TimeoutMaster(), timeout_s=5.0)
+    assert err_payload is not None and "TimeoutError" in err_payload["error"]
+
+    from experiments import colgen_four_round as four_round
+    from freespace_sim.planner.colgen import pricing_pool as _pp
+
+    orig_one = _pp._price_one
+    orig_load = _pp._load_sweep_state
+    try:
+        stub_graph = SimpleNamespace(_search_cache=SimpleNamespace(cpu_completion={}))
+        _pp._WORKER["graphs"] = {99: stub_graph}
+        _pp._price_one = lambda *a, **kw: (None, None, None, None, None, None, {})
+        four_round.instrument(timing=False)
+        rec_empty = _pp._price_one("e", 99)[6]
+        assert rec_empty["experiment_cache"] == {"keys": 0, "scalars": 0}
+        stub_graph._search_cache.cpu_completion = {
+            (0, "c", "m"): SimpleNamespace(air_values={None: [1.0, 2.0], 0: [3.0]}),
+            (1, "c", "m"): SimpleNamespace(air_values={None: [4.0]}),
+        }
+        rec_pop = _pp._price_one("e", 99)[6]
+        assert rec_pop["experiment_cache"] == {"keys": 3, "scalars": 4}
+    finally:
+        _pp._price_one = orig_one
+        _pp._load_sweep_state = orig_load
+        _pp._WORKER.pop("graphs", None)
+
+    rt_cfg = SimConfig(
+        flight_levels_m=(80.0, 95.0),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        cost_altitude_change_per_s=2.0,
+        max_ground_delay_s=0.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    rt_payload = {
+        "config": {
+            "planner": "colgen",
+            "flight_levels_m": [80.0, 95.0],
+            "airspace_ceiling_m": 125.0,
+            "corridor_height_m": 14.0,
+            "cost_altitude_change_per_s": 2.0,
+            "region_center_latlon": [32.9, -97.04],
+            "region_size_m": [12000.0, 12000.0],
+            "max_ground_delay_s": 0.0,
+            "terminal_airspace_always_active": True,
+            "fixed_exit_lanes": True,
+        },
+        "static_terminals": [[pt(10, 10), term]],
+        "params": {
+            "solver": "highs",
+            "max_air_overrun_hops": 0,
+            "time_limit_s": 20.0,
+            "ip_time_limit_s": 2.0,
+            "ip_reserve_s": 2.0,
+        },
+        "requests": [
+            {
+                "flight_id": 1,
+                "origin": pt(10, 10),
+                "dest": pt(16, 10),
+                "t_request": 0.0,
+                "t_departure": 0.0,
+                "origin_terminal": term,
+                "dest_terminal": None,
+                "uss_id": "u0",
+                "return_to_origin": True,
+                "turnaround_s": 8.0,
+            },
+            {
+                "flight_id": 2,
+                "origin": pt(14, 7),
+                "dest": pt(14, 13),
+                "t_request": 0.0,
+                "t_departure": 0.0,
+                "origin_terminal": None,
+                "dest_terminal": None,
+                "uss_id": "u0",
+                "return_to_origin": True,
+                "turnaround_s": 8.0,
+            },
+        ],
+    }
+    rt_inp = tmp_path / "rt_2lvl.json"
+    rt_inp.write_text(json.dumps(rt_payload))
+    rt_out = tmp_path / "rt_2lvl_out.json"
+    cohort.main([
+        "--input", str(rt_inp),
+        "--out", str(rt_out),
+        "--pricing", "dp",
+        "--workers", "0",
+        "--param", "solver=highs",
+    ])
+    rt_report = json.loads(rt_out.read_text())
+    rt_audit = rt_report["audit"]
+    assert rt_audit["served"] == 2 and rt_audit["denied"] == 0
+    assert rt_audit["level_counts"].get("95.0", 0) == 1
+    assert rt_audit["cost_components"]["altitude_s"] == pytest.approx(
+        level_altitude_s(rt_cfg, 1, legs=2)
+    )
+    assert sum(
+        rt_audit["cost_components"][k]
+        for k in ("ground_cost", "hold_cost", "detour_cost", "altitude_cost", "denial_cost")
+    ) == pytest.approx(rt_audit["objective_cost_recomputed"])
+
 
 def test_colgen_full_cohort_cell_capacity_3_audit_and_sequence_forwarding(tmp_path, monkeypatch):
     """--cell-capacity validates, forwards in run_sequence, and audits unified 2D cap=3 solves."""
@@ -583,17 +703,26 @@ def test_colgen_full_cohort_cell_capacity_3_audit_and_sequence_forwarding(tmp_pa
             "--input", str(source),
             "--out", str(tmp_path / "seq_cap3.json"),
             "--cell-capacity", "3",
+            "--ground-pad-capacity", "2",
         ])
     assert len(commands) == 2
     for command in commands:
         assert "--cell-capacity" in command and "3" in command
+        assert "--ground-pad-capacity" in command and "2" in command
 
-    with pytest.raises(SystemExit, match="--cell-capacity must be positive"):
+    with pytest.raises(SystemExit, match=r"--cell-capacity must be in \[1, 2147483647\]"):
         cohort.main([
             "--pricing", "zeta",
             "--input", str(source),
             "--out", str(tmp_path / "bad_cap.json"),
             "--cell-capacity", "0",
+        ])
+    with pytest.raises(SystemExit, match=r"--ground-pad-capacity must be in \[1, 2147483647\]"):
+        cohort.main([
+            "--pricing", "zeta",
+            "--input", str(source),
+            "--out", str(tmp_path / "bad_pad_cap.json"),
+            "--ground-pad-capacity", str(2**31),
         ])
     with pytest.raises(SystemExit, match="conflicting cell_capacity overrides"):
         cohort.main([
@@ -602,6 +731,31 @@ def test_colgen_full_cohort_cell_capacity_3_audit_and_sequence_forwarding(tmp_pa
             "--out", str(tmp_path / "conflict_cap.json"),
             "--cell-capacity", "3",
             "--param", "cell_capacity=2",
+        ])
+    # Early rejection before run_sequence launches DP.
+    with pytest.raises(SystemExit, match="requires cell_capacity=1 and ground_pad_capacity=1"):
+        cohort.main([
+            "--pricing", "dp,zeta",
+            "--input", str(source),
+            "--out", str(tmp_path / "early_fcfs_cap3.json"),
+            "--cell-capacity", "3",
+            "--zeta-seed", "zeta_fcfs",
+        ])
+    with pytest.raises(SystemExit, match="requires cell_capacity=1 and ground_pad_capacity=1"):
+        cohort.main([
+            "--pricing", "dp,zeta",
+            "--input", str(source),
+            "--out", str(tmp_path / "early_fcfs_pad2.json"),
+            "--ground-pad-capacity", "2",
+            "--zeta-seed", "zeta_fcfs",
+        ])
+    with pytest.raises(SystemExit, match="single nominal flight level"):
+        cohort.main([
+            "--pricing", "dp,zeta",
+            "--input", str(source),
+            "--out", str(tmp_path / "early_mlvl_cap3.json"),
+            "--cell-capacity", "3",
+            "--config", "flight_levels_m=80.0,95.0",
         ])
 
     cfg = SimConfig(
@@ -694,3 +848,94 @@ def test_colgen_full_cohort_cell_capacity_3_audit_and_sequence_forwarding(tmp_pa
             ColGenParams(solver="highs", cell_capacity=3),
             ZetaOptions(),
         )
+
+    # Fallback RowIndex audit on early DP timeout must register request-only terminals.
+    from freespace_sim.planner.colgen.network import RowKey
+    from freespace_sim.planner.colgen.solver import ColGenResult, ColGenSolver
+    from freespace_sim.planner.colgen.translate import Column
+    from freespace_sim.types import FlightRequest
+
+    req_term_payload = {
+        **payload,
+        "static_terminals": [],
+        "requests": [
+            {
+                "flight_id": 1,
+                "origin": pt(10, 10),
+                "dest": pt(14, 10),
+                "t_request": 0.0,
+                "t_departure": 0.0,
+                "origin_terminal": ["req_only_hub", 2, 180.0, None],
+                "dest_terminal": None,
+                "uss_id": "u0",
+            },
+        ],
+    }
+    req_inp = tmp_path / "req_only_term.json"
+    req_inp.write_text(json.dumps(req_term_payload))
+    req_out = tmp_path / "req_only_term_out.json"
+    from freespace_sim.planner.colgen.network import build_flight_graph
+    from freespace_sim.planner.colgen.pricing import seed_column
+
+    req_cfg, req_list, req_terms, _ = cohort.load_input(req_inp.read_bytes(), None)
+    hub_col = seed_column(
+        build_flight_graph(req_list[0], req_cfg, req_terms, ColGenParams(solver="highs")),
+        req_cfg,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ColGenSolver, "solve",
+            lambda self, reqs, c, t, p, on_iteration=None: ColGenResult(
+                columns={1: hub_col},
+                stats={"termination_reason": "time_limit", "selected_flights": 1},
+            ),
+        )
+        cohort.main([
+            "--input", str(req_inp),
+            "--out", str(req_out),
+            "--pricing", "dp",
+            "--workers", "0",
+        ])
+    assert json.loads(req_out.read_text())["audit"]["violated_rows"] == 0
+
+    # Fractional binding attribution must ignore unbindable rows and match endpoint time steps.
+    from freespace_sim.planner.colgen.network import RowIndex
+
+    ri_attr = RowIndex(cell_capacity=1, ground_pad_capacity=1)
+    unbindable = RowKey.cell(0, 0, 0, 10)
+    transit_over_cust = RowKey.cell(0, 0, 0, 1999)
+    c1a = Column(1, 0, 0, None, None, ((0, 0), (1, 0)), 0.0, frozenset({unbindable, transit_over_cust}))
+    c1b = Column(1, 1, 0, None, None, ((0, 0), (1, 0)), 0.0, frozenset({unbindable}))
+    c2a = Column(2, 0, 0, None, None, ((2, 0), (3, 0)), 0.0, frozenset({transit_over_cust}))
+    c2b = Column(2, 1, 0, None, None, ((2, 0), (3, 0)), 0.0, frozenset())
+
+    class _AttrMaster:
+        backend_name = "stub"
+        flight_ids = (1, 2)
+        params = ColGenParams(solver="highs")
+        row_index = ri_attr
+        columns = (c1a, c1b, c2a, c2b)
+        bindable_rows = frozenset({transit_over_cust})
+        backend = SimpleNamespace(time_limit_s=10.0)
+
+        def materialize_bindable_rows(self):
+            return 1
+
+        def solve_lp(self):
+            return 19999.0, {}, [0.5, 0.5, 0.5, 0.5]
+
+        def add_violated_rows(self, _x):
+            return 0
+
+        def fractional_loads(self, _x):
+            return {unbindable: 1.0, transit_over_cust: 1.0}
+
+    attr_req = FlightRequest(1, tuple(pt(0, 0)), tuple(pt(1, 0)), 0.0)
+    attr_lp = cohort._audit_lp_vertex_cdf(_AttrMaster(), requests=[attr_req], cfg=cfg)
+    assert attr_lp is not None
+    assert attr_lp["fractional_binding_rows"] == {
+        "terminal": 0,
+        "ground_pad": 0,
+        "customer_endpoint_cell": 0,
+        "enroute_cell": 1,
+    }

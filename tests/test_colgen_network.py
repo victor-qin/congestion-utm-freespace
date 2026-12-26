@@ -522,6 +522,12 @@ def test_row_index_interns_stably_and_uses_terminal_pad_capacity():
         rows.cap(-1)
 
 
+class _SlottedRowIndex(RowIndex):
+    """Test helper verifying RowIndex.__setstate__ restores slotted subclass state."""
+
+    __slots__ = ("label",)
+
+
 def test_row_index_and_params_multi_capacity_validation_and_pickle():
     """Airspace cell, ground-pad, and terminal capacities stay separate, validated, and picklable."""
     from dataclasses import fields
@@ -546,6 +552,11 @@ def test_row_index_and_params_multi_capacity_validation_and_pickle():
     assert restored.cell_capacity == 3 and restored.ground_pad_capacity == 1
     assert restored.cap(cruise_0) == 3 and restored.cap(pad) == 1 and restored.cap(term) == 40
 
+    sub = _SlottedRowIndex(terminal_capacities={"hub": 40}, cell_capacity=3, ground_pad_capacity=1)
+    sub.label = "ok"
+    restored_sub = pickle.loads(pickle.dumps(sub))
+    assert restored_sub.label == "ok" and restored_sub.cap(cruise_0) == 3 and restored_sub.cap(pad) == 1
+
     # Legacy RowIndex pickles without the new capacity fields default both to 1.
     legacy = RowIndex.__new__(RowIndex)
     legacy.__setstate__({
@@ -564,14 +575,14 @@ def test_row_index_and_params_multi_capacity_validation_and_pickle():
             ColGenParams(cell_capacity=bad_type)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="must be an integer"):
             ColGenParams(ground_pad_capacity=bad_type)  # type: ignore[arg-type]
-    for bad_val in (0, -1):
-        with pytest.raises(ValueError, match="must be positive"):
+    for bad_val in (0, -1, 2**31):
+        with pytest.raises(ValueError, match=r"must be in \[1, 2147483647\]"):
             RowIndex(cell_capacity=bad_val)
-        with pytest.raises(ValueError, match="must be positive"):
+        with pytest.raises(ValueError, match=r"must be in \[1, 2147483647\]"):
             RowIndex(ground_pad_capacity=bad_val)
-        with pytest.raises(ValueError, match="must be positive"):
+        with pytest.raises(ValueError, match=r"must be in \[1, 2147483647\]"):
             ColGenParams(cell_capacity=bad_val)
-        with pytest.raises(ValueError, match="must be positive"):
+        with pytest.raises(ValueError, match=r"must be in \[1, 2147483647\]"):
             ColGenParams(ground_pad_capacity=bad_val)
 
     # Legacy truncated ColGenParams slot state defaults appended capacity fields to 1.

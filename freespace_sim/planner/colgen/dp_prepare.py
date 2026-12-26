@@ -1584,13 +1584,13 @@ class CompletionEnvelopes:
           claims hit a forbidden row.
         """
 
-        from .pricing import _endpoint_claims, _visit_claims
+        from .pricing import _call_endpoint_claims, _visit_claims
 
         key = arrival_step, total_hops
         cached = self._destination_costs.get(key)
         if cached is not None:
             return cached
-        endpoint_claims = _endpoint_claims(
+        endpoint_claims = _call_endpoint_claims(
             self._fg, self._cfg, origin=False, step=arrival_step, timing_steps=total_hops,
             level=self._level,
         )
@@ -2295,9 +2295,9 @@ def pricing_endpoint_claims(fg, cfg, *, origin: bool, step: int, level: int = 0)
     - output (frozenset[RowKey]): the endpoint's dwell claim rows (``timing_steps=0``).
     """
 
-    from .pricing import _endpoint_claims
+    from .pricing import _call_endpoint_claims
 
-    return _endpoint_claims(fg, cfg, origin=origin, step=step, timing_steps=0, level=level)
+    return _call_endpoint_claims(fg, cfg, origin=origin, step=step, timing_steps=0, level=level)
 
 
 class PricingWorkspace:

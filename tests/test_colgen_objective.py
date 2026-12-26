@@ -485,3 +485,23 @@ def test_level_altitude_cost_matches_intent_cost_and_preserves_level_zero():
             assert model.evaluate(ground_s=0.0, altitude_s=alt_rt_s) == pytest.approx(
                 model.intent_cost(intent_rt, cfg), abs=1e-9,
             )
+
+    # Legacy 3-slot CostModel pickles restore cleanly with altitude_weight=None.
+    legacy = object.__new__(type(m_cost))
+    legacy.__setstate__((None, {"ground_weight": 1.0, "air_weight": 2.0, "hold_weight": 3.0}))
+    assert legacy.altitude_weight is None
+    assert legacy.altitude_per_s == pytest.approx(2.0)
+    assert hash(legacy) == hash(type(m_cost)(1.0, 2.0, 3.0, None))
+    assert legacy == type(m_cost)(1.0, 2.0, 3.0, None)
+
+    # Legacy 3-arg CostModel.evaluate subclasses remain usable at level 0.
+    class _ThreeArgModel(type(m_cost)):
+        """Reject altitude_s keyword to verify zero-altitude compatibility."""
+
+        def evaluate(self, *, ground_s, air_hold_s=0.0, air_detour_s=0.0):
+            return self.ground_weight * ground_s + self.hover_per_s * air_hold_s + self.air_weight * air_detour_s
+
+    three_arg = _ThreeArgModel(1.0, 2.0, 3.0)
+    cfg_1lvl = _cfg(flight_levels_m=(30.0,))
+    fg_1lvl = build_flight_graph(req_ow, cfg_1lvl, (), params_cost)
+    assert seed_column(fg_1lvl, cfg_1lvl, model=three_arg).level == 0

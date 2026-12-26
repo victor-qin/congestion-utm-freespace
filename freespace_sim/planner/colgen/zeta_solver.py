@@ -419,6 +419,11 @@ def _solve_zeta(
     # graph definitions, so pool workers and serial pricing share the same caps.
     options = tighten_zeta_options(options, params.zeta_search_memory_bytes)
     model = cost_model(cfg, params)
+    if params.cell_capacity > 1 and cfg.n_levels != 1:
+        raise ValueError(
+            "cell_capacity > 1 requires a single nominal flight level "
+            "(len(cfg.flight_levels_m) == 1)"
+        )
     catalog = _terminal_catalog(ordered, static_terms, cfg)
     row_index = RowIndex(
         cell_capacity=params.cell_capacity,
@@ -436,8 +441,16 @@ def _solve_zeta(
     dual_rule = "min_norm" if use_min_norm else None
     _check_dual_rule_backend(dual_rule, master.backend_name)
     forbidden = frozenset(row for row, load in fixed_loads.items() if load >= row_index.cap(row))
-    use_ground_pad_rows = any(req.return_to_origin for req in ordered) or any(
-        row[0] == "cell" and row[3] == -1 for row in fixed_loads
+    use_ground_pad_rows = (
+        params.cell_capacity > 1
+        or params.ground_pad_capacity > 1
+        or any(
+            req.return_to_origin
+            or req.parked_since_s is not None
+            or req.pad_hold_after_s > 0.0
+            for req in ordered
+        )
+        or any(row[0] == "cell" and row[3] == -1 for row in fixed_loads)
     )
     graphs: dict[int, ZetaGraph] = {}
     infeasible: dict[int, str] = {}
@@ -938,6 +951,8 @@ def _solve_zeta(
             else _relative_cost_gap(cost, ip_cost_lower)
         )
     )
+    sector_diagnostics = _sector_capacity_diagnostics(incumbent, fixed_loads, params)
+    total_elapsed_s = time.monotonic() - started
     stats: dict[str, Any] = {
         "termination_reason": termination,
         "pricing_search_complete": complete,
@@ -1036,7 +1051,7 @@ def _solve_zeta(
         "insertion_wall_s": insertion_s,
         "final_ip_wall_s": final_ip_s,
         "audit_wall_s": audit_s,
-        "elapsed_s": time.monotonic() - started,
+        "elapsed_s": total_elapsed_s,
         "ip_status": master.last_ip_status,
         "ip_optimal": master.last_ip_optimal,
         "ip_setup_s": master.last_ip_setup_s,
@@ -1045,7 +1060,7 @@ def _solve_zeta(
         "restricted_ip_cost_lower_bound": ip_cost_lower,
         "collision_pair": conflict,
         "violated_rows": 0,
-        **_sector_capacity_diagnostics(incumbent, fixed_loads, params),
+        **sector_diagnostics,
         "seed_rule": "all base-step lane-pair shortest variants; primary departure ladder",
         "timing_rule": ("nearest speed-feasible arrival grid; nominal fallback"
                         if options.arrival_snap_s else "nominal-speed horizontal segments"),

@@ -781,6 +781,6 @@ class ColGenParams:
                 cap_val = operator.index(value)
             except TypeError as exc:
                 raise TypeError(f"{name} must be an integer") from exc
-            if cap_val < 1:
-                raise ValueError(f"{name} must be positive")
+            if cap_val < 1 or cap_val > 2_147_483_647:
+                raise ValueError(f"{name} must be in [1, 2147483647], got {cap_val}")
             object.__setattr__(self, name, cap_val)

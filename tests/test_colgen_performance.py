@@ -110,8 +110,7 @@ def test_repeated_pricing_stops_touching_the_arc_oracle_entirely():
     assert second == first
     assert second_stats == first_stats
     assert first_stats["cache_hits"] > 0, "the first call never consulted the oracle"
-    assert prepared is not None, "the compiled path did not run, so this proves nothing"
-    assert graph._search_cache.prepared is prepared
+    assert 0 in prepared and graph._search_cache.prepared[0] is prepared[0]
 
 
 def test_canonical_claim_cache_is_strictly_bounded():

@@ -28,7 +28,7 @@ import numpy as np
 from ...config import SimConfig
 from ...ledger import ReservationLedger
 from ...types import FlightRequest, OperationalIntent, as_terminal
-from .objective import DELAY_MODEL, CostModel, cost_model, level_altitude_s
+from .objective import DELAY_MODEL, CostModel, cost_model, evaluate_cost, level_altitude_s
 from .network import (
     FlightGraph,
     FlightGraphInfeasible,
@@ -388,7 +388,8 @@ def _retime_column(
     delay_s = (
         0.0
         if ret_step is not None
-        else model.evaluate(
+        else evaluate_cost(
+            model,
             ground_s=(departure_step - graph.base_step) * cfg.dt_s,
             air_hold_s=air_hold_s,
             air_detour_s=air_detour_s,
@@ -1022,7 +1023,11 @@ def _has_clique(
     target: int,
     budget: int = 5000,
 ) -> bool:
-    """Search ``core_nodes`` for a clique of size ``target`` using a bounded stack."""
+    """Search ``core_nodes`` for a clique of size ``target`` within ``budget`` steps.
+
+    Returns ``False`` both when no such clique exists and when ``budget`` is exhausted;
+    exact colorability is still determined by :func:`_color_component_dsatur`.
+    """
     if target <= 1:
         return len(core_nodes) >= target
     if len(core_nodes) < target:
@@ -1080,18 +1085,12 @@ def _color_component_dsatur(
       ``colorable`` is ``True`` (proven exact coloring found), ``False`` (proven impossible),
       or ``None`` (search hit ``node_budget``).
     """
-    core_set = set(core_nodes)
     colors: dict[int, int] = {v: -1 for v in core_nodes}
     ordered = sorted(core_nodes, key=lambda v: (-len(core_adj[v]), v))
     u0 = ordered[0]
-    if k == 1:
-        return (False if core_adj[u0] else True), {u0: 0} if not core_adj[u0] else {}
     u1 = max(core_adj[u0], key=lambda v: (len(core_adj[v]), -v))
     colors[u0] = 0
     colors[u1] = 1
-    used_counts = [0] * k
-    used_counts[0] = 1
-    used_counts[1] = 1
     nbr_color_counts: dict[int, list[int]] = {v: [0] * k for v in core_nodes}
     for v in core_adj[u0]:
         nbr_color_counts[v][0] += 1
@@ -1099,7 +1098,7 @@ def _color_component_dsatur(
         nbr_color_counts[v][1] += 1
 
     # Stack stores undo frames for exact iterative DSATUR backtracking.
-    uncolored = set(core_set) - {u0, u1}
+    uncolored = set(core_nodes) - {u0, u1}
     nodes_visited = 0
 
     def _pick_next() -> tuple[int, list[int]]:
@@ -1132,14 +1131,12 @@ def _color_component_dsatur(
             if colors[v] >= 0:
                 old_c = colors[v]
                 colors[v] = -1
-                used_counts[old_c] -= 1
                 uncolored.add(v)
                 for w in core_adj[v]:
                     nbr_color_counts[w][old_c] -= 1
             continue
         if colors[v] >= 0:
             old_c = colors[v]
-            used_counts[old_c] -= 1
             for w in core_adj[v]:
                 nbr_color_counts[w][old_c] -= 1
             colors[v] = -1
@@ -1151,7 +1148,6 @@ def _color_component_dsatur(
             budget_hit = True
             break
         colors[v] = c
-        used_counts[c] += 1
         uncolored.remove(v)
         for w in core_adj[v]:
             nbr_color_counts[w][c] += 1
@@ -1164,7 +1160,6 @@ def _color_component_dsatur(
         if not nopts:
             # Immediate backtrack without pushing a dead frame.
             colors[v] = -1
-            used_counts[c] -= 1
             uncolored.add(v)
             for w in core_adj[v]:
                 nbr_color_counts[w][c] -= 1
@@ -1245,12 +1240,30 @@ def _sector_capacity_diagnostics(
     loads: Counter[RowKey] = Counter(fixed_loads)
     ordered_fids = sorted(selection)
     n_flights = len(ordered_fids)
+    # Track first claimant lazily so unit-capacity solves never allocate 1-element lists.
+    first_holder: dict[RowKey, int] = {}
     row_holders: dict[RowKey, list[int]] = {}
+    pad_triples: list[set[tuple[int, int, int]]] = [set() for _ in range(n_flights)]
+    shared_with_fixed = False
     for v, fid in enumerate(ordered_fids):
         for row in selection[fid].claims:
             loads[row] += 1
-            if row[0] == "cell" and row[3] >= 0:
-                row_holders.setdefault(row, []).append(v)
+            if row[0] != "cell":
+                continue
+            if row[3] < 0:
+                pad_triples[v].add((row[1], row[2], row[4]))
+                continue
+            if fixed_loads.get(row, 0) > 0:
+                shared_with_fixed = True
+            prev = first_holder.get(row)
+            if prev is None:
+                first_holder[row] = v
+            else:
+                holders = row_holders.get(row)
+                if holders is None:
+                    row_holders[row] = [prev, v]
+                else:
+                    holders.append(v)
 
     cell_hist: Counter[int] = Counter()
     ground_peak = 0
@@ -1265,20 +1278,23 @@ def _sector_capacity_diagnostics(
     cell_peak = max(cell_hist, default=0)
 
     adj: list[set[int]] = [set() for _ in range(n_flights)]
-    max_clique_lb = 0 if n_flights == 0 else 1
-    for holders in row_holders.values():
+    cyl_overflight_pairs: set[tuple[int, int]] = set()
+    max_clique_lb = 0 if n_flights == 0 else max(1, cell_peak)
+    for row, holders in row_holders.items():
         m = len(holders)
-        if m < 2:
-            continue
         if m > max_clique_lb:
             max_clique_lb = m
+        triple = (row[1], row[2], row[4])
         for i in range(m):
             u = holders[i]
             au = adj[u]
+            u_pad = triple in pad_triples[u]
             for j in range(i + 1, m):
                 w = holders[j]
                 au.add(w)
                 adj[w].add(u)
+                if u_pad or triple in pad_triples[w]:
+                    cyl_overflight_pairs.add((u, w) if u < w else (w, u))
 
     conflict_edges = sum(len(nbrs) for nbrs in adj) // 2
     conflict_flights = sum(1 for nbrs in adj if nbrs)
@@ -1369,12 +1385,13 @@ def _sector_capacity_diagnostics(
         for w in adj[u]
         if w > u
     )
-    if any(v is False for v in comp_verdicts):
-        overall_colorable: bool | None = False
-    elif any(v is None for v in comp_verdicts):
-        overall_colorable = None
+    if cell_peak > cell_cap or any(v is False for v in comp_verdicts):
+        claim_graph_colorable: bool | None = False
+    elif shared_with_fixed or any(v is None for v in comp_verdicts):
+        claim_graph_colorable = None
     else:
-        overall_colorable = True
+        claim_graph_colorable = True
+    overall_colorable: bool | None = False if cyl_overflight_pairs else claim_graph_colorable
     level_counts = Counter(c for c in colors if c >= 0)
     static_assigned = sum(level_counts.values())
     return {
@@ -1393,6 +1410,8 @@ def _sector_capacity_diagnostics(
             "conflict_flights": int(conflict_flights),
             "max_clique_lower_bound": int(max_clique_lb),
             "colorable": overall_colorable,
+            "cell_claim_graph_colorable": claim_graph_colorable,
+            "customer_cylinder_overflight_pairs": int(len(cyl_overflight_pairs)),
             "static_level_flights": int(static_assigned),
             "dynamic_level_change_flights": int(n_flights - static_assigned),
             "level_assignment_counts": {
@@ -1496,6 +1515,7 @@ def _pre_master_timeout_result(
     time_to_master_s: float = 0.0,
     seedless_flight_ids: Sequence[int] = (),
     graph_infeasible_flight_ids: Sequence[int] = (),
+    fixed_loads: Mapping[RowKey, int] | None = None,
 ) -> ColGenResult:
     """Return an explicit compute-cap verdict before a usable master exists.
 
@@ -1657,7 +1677,7 @@ def _pre_master_timeout_result(
             "real_dual_lp_status": "not_run",
             "real_dual_lp_s": 0.0,
             "real_dual_lp_objective": None,
-            **_sector_capacity_diagnostics({}, {}, params),
+            **_sector_capacity_diagnostics({}, fixed_loads or {}, params),
             "time_limit_overrun_s": max(0.0, elapsed_s - params.time_limit_s),
             "elapsed_s": elapsed_s,
         },
@@ -1825,9 +1845,15 @@ class ColGenSolver:
         flight_ids = tuple(request.flight_id for request in ordered_requests)
         if len(set(flight_ids)) != len(flight_ids):
             raise ValueError("colgen requests must have unique flight_id values")
+        if params.cell_capacity > 1 and cfg.n_levels != 1:
+            raise ValueError(
+                "cell_capacity > 1 requires a single nominal flight level "
+                "(len(cfg.flight_levels_m) == 1)"
+            )
         if params.initial_routes == "astar" and seed_columns:
             raise ValueError("initial_routes='astar' cannot combine with seed_columns")
 
+        committed_loads = _fixed_loads(fixed_claims)
         if not ordered_requests:
             return ColGenResult(
                 columns={},
@@ -1941,7 +1967,7 @@ class ColGenSolver:
                     "real_dual_lp_status": "not_run",
                     "real_dual_lp_s": 0.0,
                     "real_dual_lp_objective": None,
-                    **_sector_capacity_diagnostics({}, {}, params),
+                    **_sector_capacity_diagnostics({}, committed_loads, params),
                     "time_limit_overrun_s": 0.0,
                     "elapsed_s": time.monotonic() - started,
                 },
@@ -1962,9 +1988,10 @@ class ColGenSolver:
             raise NotImplementedError(
                 "GPU colgen pricing does not yet support round-trip itineraries; use pricing_device='cpu'"
             )
-        committed_loads = _fixed_loads(fixed_claims)
         use_ground_pad_rows = bool(
-            any(row.kind == "cell" and row.level == -1 for row in committed_loads)
+            params.cell_capacity > 1
+            or params.ground_pad_capacity > 1
+            or any(row.kind == "cell" and row.level == -1 for row in committed_loads)
             or any(
                 request.return_to_origin
                 or request.parked_since_s is not None
@@ -1988,6 +2015,7 @@ class ColGenSolver:
                     catalog=static_catalog,
                     graph_build_elapsed_s=time.monotonic() - graph_build_started,
                     graph_infeasible_flight_ids=tuple(graph_infeasible),
+                    fixed_loads=committed_loads,
                 )
             try:
                 graphs[request.flight_id] = build_flight_graph(
@@ -2011,6 +2039,7 @@ class ColGenSolver:
                 catalog=static_catalog,
                 graph_build_elapsed_s=graph_build_elapsed_s,
                 graph_infeasible_flight_ids=tuple(graph_infeasible),
+                fixed_loads=committed_loads,
             )
 
         # One objective for the whole solve, threaded into seeding, the greedy
@@ -2073,6 +2102,7 @@ class ColGenSolver:
                     seed_elapsed_s=time.monotonic() - seed_started, master=master,
                     time_to_master_s=time_to_master_s,
                     graph_infeasible_flight_ids=tuple(graph_infeasible),
+                    fixed_loads=committed_loads,
                 )
                 result.stats.update(astar_stats)
                 return result
@@ -2083,7 +2113,12 @@ class ColGenSolver:
             None
             if params.pricing_device == "gpu" or params.n_pricing_workers == 0 or not graphs
             else PricingPool(
-                pricing_requests, cfg, params, static_catalog, forbidden_rows=forbidden_rows
+                pricing_requests,
+                cfg,
+                params,
+                static_catalog,
+                forbidden_rows=forbidden_rows,
+                ground_pad_rows=use_ground_pad_rows,
             )
         )
         if sweep_pool is not None:
@@ -2165,6 +2200,7 @@ class ColGenSolver:
                     time_to_master_s=time_to_master_s,
                     seedless_flight_ids=tuple(seedless_flights),
                     graph_infeasible_flight_ids=tuple(graph_infeasible),
+                    fixed_loads=committed_loads,
                 )
                 result.stats.update(astar_stats)
                 result.stats["astar_nominal_fallback_routes"] = astar_fallbacks
@@ -3242,6 +3278,7 @@ class ColGenSolver:
             real_dual_lp_started = time.monotonic()
             real_dual_lp, real_dual_lp_status = _real_dual_lp(master, deadline)
             real_dual_lp_s = time.monotonic() - real_dual_lp_started
+        sector_diagnostics = _sector_capacity_diagnostics(incumbent, committed_loads, params)
         elapsed_s = time.monotonic() - started
         arc_stats: Counter[str] = Counter()
         for graph in graphs.values():
@@ -3472,7 +3509,7 @@ class ColGenSolver:
             "real_dual_lp_objective": (
                 None if real_dual_lp is None else real_dual_lp.objective
             ),
-            **_sector_capacity_diagnostics(incumbent, committed_loads, params),
+            **sector_diagnostics,
             "time_limit_overrun_s": max(0.0, elapsed_s - params.time_limit_s),
             "elapsed_s": elapsed_s,
         }

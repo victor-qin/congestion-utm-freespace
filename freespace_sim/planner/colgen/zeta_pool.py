@@ -32,7 +32,7 @@ from types import TracebackType
 from typing import Any
 
 from .network import RowKey
-from .objective import cost_model, level_altitude_s
+from .objective import cost_model, evaluate_cost, level_altitude_s
 from .params import ColGenParams
 from .pricing_pool import _worker_assignment
 from .translate import Column
@@ -398,7 +398,8 @@ def _build_seed_columns_internal(
                 if departure < base_step or departure > latest_step:
                     continue
                 shifted_claims = shift_claims_fast(primary_col.claims, delta_steps)
-                delay_s = model.evaluate(
+                delay_s = evaluate_cost(
+                    model,
                     ground_s=(departure - base_step) * dt,
                     air_hold_s=air_hold_s,
                     air_detour_s=air_detour_s,

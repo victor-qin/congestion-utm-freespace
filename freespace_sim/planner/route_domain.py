@@ -528,6 +528,9 @@ class RowIndex:
     asking for such a row's capacity.
     """
 
+    _cell_capacity: int = 1
+    _ground_pad_capacity: int = 1
+
     def __init__(
         self,
         terminal_capacities: Mapping[Hashable, int] | None = None,
@@ -559,8 +562,8 @@ class RowIndex:
                 cap = operator.index(raw_cap)
             except TypeError as exc:
                 raise TypeError(f"{name} must be an integer") from exc
-            if cap < 1:
-                raise ValueError(f"{name} must be positive, got {cap}")
+            if cap < 1 or cap > 2_147_483_647:
+                raise ValueError(f"{name} must be in [1, 2147483647], got {cap}")
             setattr(self, f"_{name}", cap)
         self._key_to_index: dict[RowKey, int] = {}
         self._index_to_key: list[RowKey] = []
@@ -568,9 +571,22 @@ class RowIndex:
         for terminal_id, capacity in (terminal_capacities or {}).items():
             self.register_terminal(terminal_id, capacity)
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restore unpickled state, defaulting pre-multi-capacity archives to unit cell capacity."""
-        self.__dict__.update(state)
+    def __setstate__(self, state: Any) -> None:
+        """Restore unpickled state, supporting slotted subclasses and legacy archives."""
+        dict_state: Any = state
+        slot_state: Any = None
+        if (
+            isinstance(state, tuple)
+            and len(state) == 2
+            and (state[0] is None or isinstance(state[0], dict))
+            and (state[1] is None or isinstance(state[1], dict))
+        ):
+            dict_state, slot_state = state
+        if isinstance(dict_state, dict):
+            self.__dict__.update(dict_state)
+        if isinstance(slot_state, dict):
+            for key, value in slot_state.items():
+                setattr(self, key, value)
         self.__dict__.setdefault("_cell_capacity", 1)
         self.__dict__.setdefault("_ground_pad_capacity", 1)
 
@@ -923,6 +939,7 @@ class _FlightSearchCache:
         "seed_delay_certified",
         "seed_by_forbidden",
         "out_leg_seed",
+        "per_level_seeds",
         "seed_model",
         "seed_search_complete",
         "route_geometry",
@@ -977,10 +994,11 @@ class _FlightSearchCache:
             tuple[Any, frozenset[Any]], tuple[tuple[Any, ...], bool]
         ] = OrderedDict()
         self.out_leg_seed: tuple[Any, Any, bool, float] | None = None
-        # `pricing._RouteGeometry`: per-graph constants of canonical certification (reference
-        # distance, endpoint-cylinder wall verdict, whether the hop oracle's verdicts are exact,
-        # whether translation and graph agree on the endpoints), keyed by the config.
-        self.route_geometry: Any | None = None
+        self.per_level_seeds: dict[Any, Any] = {}
+        # `{level: pricing._RouteGeometry}`: per-level constants of canonical certification
+        # (reference distance, endpoint-cylinder wall verdict, whether the hop oracle's
+        # verdicts are exact, whether translation and graph agree on the endpoints).
+        self.route_geometry: dict[int, Any] = {}
 
     def __reduce__(self):
         # A transported graph starts with a cold cache: the lock cannot be pickled and the
@@ -2238,6 +2256,8 @@ def build_flight_graph(
     )
     ground_pad_rows = bool(
         _ground_pad_rows
+        or getattr(params, "cell_capacity", 1) > 1
+        or getattr(params, "ground_pad_capacity", 1) > 1
         or req.return_to_origin
         or req.parked_since_s is not None
         or req.pad_hold_after_s > 0.0

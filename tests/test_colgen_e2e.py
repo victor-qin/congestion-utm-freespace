@@ -2250,10 +2250,98 @@ def test_multi_level_dp_and_zeta_parity_and_e2e_solves():
     assert res_rt_exact.complete and res_rt_exact.column is not None
     assert res_rt_exact.column.level > 0
 
+    # Round-trip early_return with unsearched higher levels must return a valid upper_bound
+    # dominating exhaustive pricing under identical duals.
+    res_rt_bound = price_zeta(zg_rt, all_lv0_duals, 0.0, params, known_columns=(lv0_rt_seed,))
+    assert res_rt_bound.upper_bound >= res_rt_exact.reduced_cost - 1e-7
+
+    # Round-trip DP with a static wall only on level 0 must not falsely certify level 0's seed.
+    from freespace_sim.geometry import BoxSpec
+    from freespace_sim.volumes import Volume4D
+    from freespace_sim.planner.route_domain import (
+        FlightGraph as _FG,
+        _LazyForbiddenHops,
+        _WallSpatialIndex,
+    )
+
+    lv0_wall = Volume4D(
+        shape=BoxSpec(
+            center=(240.0, 0.0, cfg.flight_levels_m[0]),
+            extents=(120.0, 120.0, 10.0),
+            rot=(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+        ),
+        t_start=0.0,
+        t_end=1e9,
+    )
+    fg_rt_wall = build_flight_graph(cases[3][1], cfg, statics[:1], params)
+
+    def _with_wall(g: _FG, wall: Volume4D) -> _FG:
+        wi = _WallSpatialIndex((wall,), max(256.0, 4.0 * cfg.corridor_width_m))
+        fh = _LazyForbiddenHops(
+            g.corridor_cells, (wall,), g.request, g.origin_terminal, g.dest_terminal,
+            g.origin_lanes, g.dest_lanes, cfg, wi,
+        )
+        return replace(g, static_walls=(wall,), _wall_index=wi, forbidden_hops=fh)
+
+    fg_rt_walled = replace(
+        _with_wall(fg_rt_wall, lv0_wall),
+        return_graph=_with_wall(fg_rt_wall.return_graph, lv0_wall),
+    )
+    rc_walled, col_walled = price_flight(fg_rt_walled, {}, 0.0, cfg, params, require_improving=False)
+    assert col_walled is not None and col_walled.level == 1 and math.isfinite(rc_walled)
+
+    # Round-trip bootstrap with compiled kernel unavailable must not crash on single-leg dummy.
+    from freespace_sim.planner.colgen import pricing as _pricing_mod
+
+    orig_dp_kernel = _pricing_mod._dp_kernel
+    _pricing_mod._dp_kernel = lambda: None
+    try:
+        rt_boot_params = replace(params, bootstrap_roots=1, bootstrap_method="dp")
+        rc_boot, col_boot = price_flight(fg_rt, lv0_rt_duals, 0.0, cfg, rt_boot_params, require_improving=False)
+        assert col_boot is not None and math.isfinite(rc_boot)
+    finally:
+        _pricing_mod._dp_kernel = orig_dp_kernel
+
+    # Off-grid round-trip departure must match translated intent cost.
+    off_grid_req = FlightRequest(
+        5, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 1.0, origin_terminal=hub_a, return_to_origin=True
+    )
+    fg_off = build_flight_graph(off_grid_req, cfg, statics[:1], params)
+    off_duals = {
+        RowKey.cell(c[0], c[1], 0, s): 50.0
+        for c in fg_off.corridor_cells
+        if c not in (fg_off.origin_cell, fg_off.dest_cell)
+        for s in range(fg_off.base_step, fg_off.base_step + 15)
+    }
+    _off_rc, off_col = price_flight(
+        fg_off, off_duals, 0.0, cfg, replace(params, bootstrap_roots=0), require_improving=False
+    )
+    assert off_col is not None
+    off_intent = column_to_intent(off_col, off_grid_req, cfg)
+    assert off_col.delay_s == pytest.approx(cost_model(cfg, params).intent_cost(off_intent, cfg), abs=1e-7)
+
+    # One-way seed_column nominal-departure fallback must compare all levels, not stop on level 0.
+    ow_mid_cfg = replace(cfg, max_detour_factor=2.5)
+    ow_mid_params = replace(params, max_air_overrun_hops=2)
+    ow_mid_req = FlightRequest(6, (0.0, 0.0, 0.0), (720.0, 0.0, 0.0), 0.0)
+    fg_ow_mid = build_flight_graph(ow_mid_req, ow_mid_cfg, (), ow_mid_params)
+    forb_ow = frozenset(
+        RowKey.cell(q, r, 0, s)
+        for (q, r) in ((3, -1), (3, 0), (3, 1))
+        for s in range(fg_ow_mid.base_step, fg_ow_mid.max_step + 2)
+    ) | frozenset(
+        RowKey.cell(3, 0, lv, s)
+        for lv in (1, 2)
+        for s in range(fg_ow_mid.base_step, fg_ow_mid.max_step + 2)
+    )
+    seed_fb = seed_column(
+        fg_ow_mid, ow_mid_cfg, forbidden_rows=forb_ow, model=cost_model(ow_mid_cfg, ow_mid_params)
+    )
+    assert seed_fb.level == 1
+
 
 def test_solve_zeta_unified_2d_cap3_one_way_and_round_trip_ground_pad():
     """Unified 2D cap=3 lets 3 crossing flights share 80 m while keeping customer ground pads cap=1."""
-    from freespace_sim.planner.colgen.batch import run_batch
     from freespace_sim.planner.colgen.solver import _static_wall_conflict
     from freespace_sim.planner.colgen.zeta import ZetaOptions
     from freespace_sim.planner.colgen.zeta_solver import solve_zeta
@@ -2341,4 +2429,23 @@ def test_solve_zeta_unified_2d_cap3_one_way_and_round_trip_ground_pad():
     assert rt_res.master.row_index.cap(next(iter(pad_sets[0]))) == 1
     air_row = next(r for r in rt_res.columns[1].claims if r.kind == "cell" and r.level == 0)
     assert rt_res.master.row_index.cap(air_row) == 3
-    del run_batch
+
+    # 3. Identical one-way customer flights must serialize on level=-1 even under cell_capacity=3.
+    same_ow = [
+        FlightRequest(1, _point((0, 0), cfg), _point((4, 0), cfg), 0.0),
+        FlightRequest(2, _point((0, 0), cfg), _point((4, 0), cfg), 0.0),
+    ]
+    same_res = solve_zeta(same_ow, cfg, (), params, options=opts)
+    assert same_res.stats["served"] == 2 and same_res.stats["denied"] == 0
+    assert same_res.stats["ground_pad_peak_occupancy"] == 1
+    assert same_res.stats["objective_cost"] > 0.0
+
+    # 4. Multiple flight levels with cell_capacity > 1 must be rejected.
+    with pytest.raises(ValueError, match="single nominal flight level"):
+        solve_zeta(
+            same_ow,
+            replace(cfg, flight_levels_m=(80.0, 95.0)),
+            (),
+            params,
+            options=opts,
+        )

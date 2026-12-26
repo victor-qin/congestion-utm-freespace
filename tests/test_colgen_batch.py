@@ -614,3 +614,28 @@ def test_run_batch_plans_round_trip_warm_start_and_rejects_air_hold():
             None,
             params=ColGenParams(pricing_device="gpu", pricing_gpu_backend="metal"),
         )
+
+    # Request-only hub terminal must be visible to A* warm start so earlier flights route around it.
+    from freespace_sim.planner import hexgrid as hg
+
+    sim_module = importlib.import_module("freespace_sim.sim")
+    rad = hg.circumradius(cfg)
+
+    def _pt(q: int, r: int):
+        x, y = hg.hex_center(q, r, rad)
+        return vec(x, y, 0.0)
+
+    ws_hub = Terminal("ws_hub", capacity=2, radius=180.0)
+    ws_reqs = [
+        FlightRequest(1, _pt(-5, 0), _pt(5, 0), 0.0),
+        FlightRequest(2, _pt(0, 0), _pt(5, 0), 300.0, origin_terminal=ws_hub),
+    ]
+    ws_res = sim_module.run(
+        cfg,
+        requests=ws_reqs,
+        planner_name="colgen",
+        planner_params=ColGenParams(solver="highs", warm_start_planner="astar"),
+        static_terminals=[],
+        progress=False,
+    )
+    assert ws_res.verified and len(ws_res.accepted) == 2

@@ -380,7 +380,6 @@ def _audit_lp_vertex_cdf(
     flight_ids = master_obj.flight_ids
     n_flights = len(flight_ids)
     eps = 1e-6
-    columns = tuple(master_obj.columns)
     fid_to_idx = {fid: idx for idx, fid in enumerate(flight_ids)}
     col_group = np.fromiter(
         (fid_to_idx[col.flight_id] for col in columns),

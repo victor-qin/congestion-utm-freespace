@@ -119,12 +119,15 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
     from freespace_sim.planner.colgen.network import (
         FlightGraphInfeasible,
         RowIndex,
-        StaticTerminalCatalog,
         build_flight_graph,
+        terminal_catalog,
     )
     from freespace_sim.planner.colgen.objective import cost_model
 
     started = time.monotonic()
+    # Merge request-only terminals with `static_terms` the same way `ColGenSolver.solve` does,
+    # so A* sees every permanent wall enforced during translation and pricing.
+    catalog = terminal_catalog(requests, static_terms, cfg)
     # `static_terminals` is handed over rather than left to `sim.run` to re-derive, and this
     # is a correctness requirement.  That derivation is not a function of the requests: from
     # a demand model it is every PLACED hub, from a bare request list only the hubs a flight
@@ -137,7 +140,7 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
         requests=list(requests),
         planner_name=planner,
         progress=False,
-        static_terminals=list(static_terms),
+        static_terminals=list(catalog.entries),
     )
     accepted = {
         intent.request.flight_id: intent for intent in seeded.intents if intent.accepted
@@ -146,7 +149,6 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
         raise RuntimeError(
             f"warm_start_planner={planner!r} accepted no flights; there is nothing to seed"
         )
-    catalog = StaticTerminalCatalog(list(static_terms), cfg)
     graphs = {}
     for request in requests:
         if request.flight_id not in accepted:

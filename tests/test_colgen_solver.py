@@ -3847,6 +3847,26 @@ def test_colgen_solver_unified_2d_cap3_and_k4_coloring_diagnostic() -> None:
         fixed_claims=[frozenset({fixed_air}), frozenset({fixed_air})],
     )
     assert empty_two.stats["static_level_coloring"]["max_clique_lower_bound"] == 2
+    from freespace_sim.planner.colgen.network import StaticTerminalCatalog
+
+    prebuilt_cat = StaticTerminalCatalog([((ox, oy, 0.0), req_wall_a)], cfg)
+    term_row = RowKey.term("req_wall_A", 0)
+    empty_cat_ok = ColGenSolver().solve(
+        [],
+        cfg,
+        prebuilt_cat,
+        _params(solver="highs", cell_capacity=3),
+        fixed_claims=[frozenset({term_row})] * 2,
+    )
+    assert empty_cat_ok.stats["selected_flights"] == 0
+    with pytest.raises(ValueError, match="fixed claims already exceed capacity"):
+        ColGenSolver().solve(
+            [],
+            cfg,
+            prebuilt_cat,
+            _params(solver="highs", cell_capacity=3),
+            fixed_claims=[frozenset({term_row})] * 3,
+        )
     over_pad = RowKey.cell(0, 0, -1, 0)
     with pytest.raises(ValueError, match="fixed claims already exceed capacity"):
         ColGenSolver().solve(

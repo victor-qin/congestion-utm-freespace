@@ -2415,6 +2415,81 @@ def test_multi_level_dp_and_zeta_parity_and_e2e_solves():
     }
     assert hold_rows_col and hold_rows_col.issubset(hold_ep)
 
+    # Non-dyadic dt_s round-trip synthetic return release must not round above its integer base step.
+    nd_cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(30.0, 70.0),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        dt_s=3.7,
+        nominal_speed_mps=30.0,
+        max_ground_delay_s=0.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    nd_params = ColGenParams(solver="highs", objective="total_cost", max_air_overrun_hops=0)
+    nd_req = FlightRequest(10, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 12.0, return_to_origin=True)
+    fg_nd = build_flight_graph(nd_req, nd_cfg, (), nd_params)
+    zg_nd = ZetaGraph(fg_nd, nd_cfg, RowIndex(), replace(z_opts, early_return=False))
+    nd_seeds = zg_nd.seed_columns(nd_params)
+    assert {c.level for c in nd_seeds} == {0, 1}
+    nd_res = price_zeta(zg_nd, {}, 0.0, nd_params)
+    assert nd_res.column is not None and nd_res.complete
+
+    # Switching CostModel on an uncertified nominal seed must not inherit prior seed_search_complete.
+    model_a = cost_model(det_cfg, det_params)
+    model_b = cost_model(det_cfg, replace(det_params, objective="total_delay"))
+    fg_sw = build_flight_graph(ow_det_req, det_cfg, (), det_params)
+    col_a = seed_column(fg_sw, det_cfg, model=model_a)
+    assert fg_sw._search_cache.seed_search_complete is True
+    orig_single_leg = _pricing_mod._shortest_single_leg_seed
+    try:
+        _pricing_mod._shortest_single_leg_seed = lambda *_a, **_kw: (col_a, False, 0.0)
+        _pricing_mod._shortest_seed_columns(fg_sw, det_cfg, model=model_b)
+        assert fg_sw._search_cache.seed_search_complete is False
+    finally:
+        _pricing_mod._shortest_single_leg_seed = orig_single_leg
+    col_b = seed_column(fg_sw, det_cfg, model=model_b)
+    assert col_b.level == 0 and fg_sw._search_cache.seed_search_complete is True
+
+    # Round-trip bootstrap diagnostics must aggregate outbound + return sub-searches and timing.
+    _pricing_mod.clear_search_record()
+    rc_hb, col_hb = price_flight(
+        fg_rt,
+        lv0_rt_duals,
+        0.0,
+        cfg,
+        replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+        heuristic_only=True,
+        require_improving=False,
+    )
+    assert col_hb is not None and math.isfinite(rc_hb)
+    rec_hb = _pricing_mod.last_search_record()
+    if _pricing_mod._dp_kernel() is not None:
+        assert rec_hb["attempts"] >= 2
+        assert rec_hb["n_labels"] > 50
+        assert rec_hb["compiled_s"] > 0.0
+
+    orig_dp_kernel_diag = _pricing_mod._dp_kernel
+    _pricing_mod._dp_kernel = lambda: None
+    try:
+        _pricing_mod.clear_search_record()
+        rc_hbf, col_hbf = price_flight(
+            fg_rt,
+            lv0_rt_duals,
+            0.0,
+            cfg,
+            replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+            heuristic_only=True,
+            require_improving=False,
+        )
+        assert col_hbf is not None and math.isfinite(rc_hbf)
+        rec_hbf = _pricing_mod.last_search_record()
+        assert rec_hbf["declined"] is True
+        assert rec_hbf["fallback_s"] > 0.0
+    finally:
+        _pricing_mod._dp_kernel = orig_dp_kernel_diag
+
 
 def test_solve_zeta_unified_2d_cap3_one_way_and_round_trip_ground_pad():
     """Unified 2D cap=3 lets 3 crossing flights share 80 m while keeping customer ground pads cap=1."""

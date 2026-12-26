@@ -1233,6 +1233,7 @@ def _bootstrap_incumbent(
     deadline: float | None = None,
     preparation: dp_prepare.PricingPreparation | None = None,
     level: int = 0,
+    _diag: dict[str, Any] | None = None,
 ) -> tuple[float, Column] | None:
     """Find an achievable reduced-cost cutoff over a few ranked start options.
 
@@ -1349,7 +1350,11 @@ def _bootstrap_incumbent(
         )
         goal_labels = int(_LAST_SEARCH.get("n_labels", 0))
         goal_s = time.perf_counter() - goal_started
+        if _diag is not None:
+            _diag["n_labels"] += goal_labels
     _LAST_SEARCH["n_labels"] = 0
+    if _diag is not None:
+        _reset_last_search_kernel_fields()
     outcome = _best_column_compiled(
         fg,
         dual_view,
@@ -1365,23 +1370,51 @@ def _bootstrap_incumbent(
         preparation=preparation,
         level=lv,
     )
+    if _diag is not None:
+        _absorb_last_search_kernel_fields(_diag)
     if isinstance(outcome, Declined):
         # `roots` roots rather than the whole window, so the reference is affordable here in
         # a way it is not for the main search.
-        outcome = _best_column(
-            fg,
-            dual_view,
-            pi_f,
-            cfg,
-            benefit,
-            forbidden_rows,
-            seed=False,
-            incumbent=incumbent,
-            deadline=deadline,
-            model=model,
-            keep_roots=keep,
-            level=lv,
-        )
+        if _diag is not None:
+            _KERNEL_STATS["fell_back"] += 1
+            _KERNEL_STATS[f"declined_{outcome.value}"] += 1
+            _diag["declined"] = True
+            _diag["declined_reason"] = outcome.value
+            if outcome == Declined.DEADLINE:
+                _check_deadline(deadline)
+            _fb_boot_started = time.perf_counter()
+            try:
+                outcome = _best_column(
+                    fg,
+                    dual_view,
+                    pi_f,
+                    cfg,
+                    benefit,
+                    forbidden_rows,
+                    seed=False,
+                    incumbent=incumbent,
+                    deadline=deadline,
+                    model=model,
+                    keep_roots=keep,
+                    level=lv,
+                )
+            finally:
+                _diag["fallback_s"] += time.perf_counter() - _fb_boot_started
+        else:
+            outcome = _best_column(
+                fg,
+                dual_view,
+                pi_f,
+                cfg,
+                benefit,
+                forbidden_rows,
+                seed=False,
+                incumbent=incumbent,
+                deadline=deadline,
+                model=model,
+                keep_roots=keep,
+                level=lv,
+            )
     _LAST_SEARCH.update(bootstrap_goal_labels=goal_labels, bootstrap_goal_s=goal_s)
     score, column = outcome
     if column is None:
@@ -2568,8 +2601,7 @@ def _store_cached_seed(
         cache.seed_columns = columns
         cache.seed_model = model
         cache.seed_delay_certified = bool(delay_certified)
-        if complete:
-            cache.seed_search_complete = True
+        cache.seed_search_complete = complete
     else:
         key = (model, forbidden_key)
         cache.seed_by_forbidden[key] = (columns, bool(delay_certified), complete)
@@ -5331,6 +5363,7 @@ def _round_trip_bootstrap(
     boot_max_labels: int,
     deadline: float | None,
     level: int = 0,
+    _diag: dict[str, Any] | None = None,
 ) -> tuple[float, Column] | None:
     """Construct a fast 2-leg reduced-cost incumbent from ``eff_roots`` ranked starts.
 
@@ -5391,6 +5424,7 @@ def _round_trip_bootstrap(
         max_labels=boot_max_labels,
         deadline=deadline,
         level=lv,
+        _diag=_diag,
     )
     if boot_out_pair is None or boot_out_pair[1] is None or boot_out_pair[1] == dummy_out_b:
         return incumbent
@@ -5435,24 +5469,49 @@ def _round_trip_bootstrap(
         forbidden_rows=forbidden,
         level=lv,
     )
+    if _diag is not None:
+        _reset_last_search_kernel_fields()
     ret_pair_b, keep_rb = _bootstrap_return(
         prep_rb, chosen_d2_b, None, roots=eff_roots, ranking=boot_ranking,
         max_labels=boot_max_labels if boot_method == "astar" else None, deadline=deadline,
     )
+    if _diag is not None:
+        _absorb_last_search_kernel_fields(_diag)
     if not keep_rb:
         return incumbent
+    if _diag is not None:
+        _reset_last_search_kernel_fields()
     comp_rb = _best_column_compiled(
         ret_fg, view, 0.0, cfg, benefit, forbidden,
         incumbent=ret_pair_b, deadline=deadline, model=model, keep_roots=keep_rb,
         record_budget=False, preparation=prep_rb, _departure_steps=(chosen_d2_b,),
         level=lv,
     )
+    if _diag is not None:
+        _absorb_last_search_kernel_fields(_diag)
     if isinstance(comp_rb, Declined):
-        comp_rb = _best_column(
-            ret_fg, view, 0.0, cfg, benefit, forbidden, seed=False,
-            incumbent=ret_pair_b, deadline=deadline, model=model, keep_roots=keep_rb,
-            level=lv,
-        )
+        if _diag is not None:
+            _KERNEL_STATS["fell_back"] += 1
+            _KERNEL_STATS[f"declined_{comp_rb.value}"] += 1
+            _diag["declined"] = True
+            _diag["declined_reason"] = comp_rb.value
+            if comp_rb == Declined.DEADLINE:
+                _check_deadline(deadline)
+            _fb_rb_started = time.perf_counter()
+            try:
+                comp_rb = _best_column(
+                    ret_fg, view, 0.0, cfg, benefit, forbidden, seed=False,
+                    incumbent=ret_pair_b, deadline=deadline, model=model, keep_roots=keep_rb,
+                    level=lv,
+                )
+            finally:
+                _diag["fallback_s"] += time.perf_counter() - _fb_rb_started
+        else:
+            comp_rb = _best_column(
+                ret_fg, view, 0.0, cfg, benefit, forbidden, seed=False,
+                incumbent=ret_pair_b, deadline=deadline, model=model, keep_roots=keep_rb,
+                level=lv,
+            )
     ret_b = comp_rb[1]
     if ret_b is None and ret_pair_b is not None:
         ret_b = ret_pair_b[1]
@@ -6676,10 +6735,13 @@ def _price_round_trip_level(
         "status": None,
         "declined": False,
         "declined_reason": None,
+        "compiled_s": 0.0,
         "fallback_s": 0.0,
     }
     _compiled_started: float | None = None
+    _fb_before_main = 0.0
     unproved_overlap = False
+    pre_boot_rc = float("-inf") if incumbent is None else float(incumbent[0])
 
     if (
         (_use_seed or _boot_roots_override is not None)
@@ -6691,33 +6753,45 @@ def _price_round_trip_level(
             or (optimistic_rc_ub - incumbent[0] > boot_rc_threshold)
         )
     ):
-        _reset_last_search_kernel_fields()
-        incumbent = _round_trip_bootstrap(
-            fg,
-            ret_fg,
-            view,
-            pi_value,
-            cfg,
-            benefit,
-            forbidden,
-            model,
-            incumbent=incumbent,
-            ret_min_air_lb=ret_min_air_lb,
-            eff_roots=max(1, boot_roots) if heuristic_only else boot_roots,
-            boot_ranking=boot_ranking,
-            boot_method=boot_method,
-            boot_max_labels=boot_max_labels,
-            deadline=deadline,
-            level=lv,
-        )
-        _absorb_last_search_kernel_fields(rt_diag)
+        _boot_started = time.perf_counter()
+        _fb_before_boot = rt_diag["fallback_s"]
+        try:
+            incumbent = _round_trip_bootstrap(
+                fg,
+                ret_fg,
+                view,
+                pi_value,
+                cfg,
+                benefit,
+                forbidden,
+                model,
+                incumbent=incumbent,
+                ret_min_air_lb=ret_min_air_lb,
+                eff_roots=max(1, boot_roots) if heuristic_only else boot_roots,
+                boot_ranking=boot_ranking,
+                boot_method=boot_method,
+                boot_max_labels=boot_max_labels,
+                deadline=deadline,
+                level=lv,
+                _diag=rt_diag,
+            )
+        finally:
+            rt_diag["compiled_s"] += max(
+                0.0,
+                (time.perf_counter() - _boot_started)
+                - (rt_diag["fallback_s"] - _fb_before_boot),
+            )
 
     if heuristic_only:
         reduced_cost, column = incumbent if incumbent is not None else (-math.inf, None)
         _record_rt_early_exit(
-            fg, reduced_cost, reduced_cost, heuristic_only=True, count_flight=_count_flight
+            fg, pre_boot_rc, reduced_cost, heuristic_only=True, count_flight=_count_flight
         )
         _LAST_SEARCH.update(
+            compiled_s=rt_diag["compiled_s"],
+            fallback_s=rt_diag["fallback_s"],
+            declined=rt_diag["declined"],
+            declined_reason=rt_diag["declined_reason"],
             n_labels=rt_diag["n_labels"],
             attempts=rt_diag["attempts"],
             turn_rejected=rt_diag["turn_rejected"],
@@ -6735,8 +6809,12 @@ def _price_round_trip_level(
     entry_rc = float("-inf") if incumbent is None else float(incumbent[0])
 
     def _finish_early() -> tuple[float, Column | None]:
-        elapsed_compiled = (
-            max(0.0, (time.perf_counter() - _compiled_started) - rt_diag["fallback_s"])
+        elapsed_compiled = rt_diag["compiled_s"] + (
+            max(
+                0.0,
+                (time.perf_counter() - _compiled_started)
+                - (rt_diag["fallback_s"] - _fb_before_main),
+            )
             if _compiled_started is not None
             else 0.0
         )
@@ -6810,6 +6888,7 @@ def _price_round_trip_level(
         else (0.0 if require_improving else None)
     )
     _compiled_started = time.perf_counter()
+    _fb_before_main = rt_diag["fallback_s"]
     best_ret_by_dep, unproved_overlap = _round_trip_stage1_returns(
         ret_fg,
         view,
@@ -7160,18 +7239,26 @@ def _price_round_trip_level(
                     (int(variants.departure_step[i]), int(variants.lane_idx[i])) for i in order
                 )
                 _reset_last_search_kernel_fields()
-                boot, _ = _outbound_dag(
+                boot, boot_status = _outbound_dag(
                     outbound, arr_offset, incumbent, deadline, keep, _compose_sink,
                     record_budget=False,
                 )
                 _absorb_last_search_kernel_fields(rt_diag)
                 if boot is None:
-                    score, column = _best_column(
-                        fg, view, pi_value, cfg, benefit, forbidden,
-                        seed=False, incumbent=incumbent, deadline=deadline, model=model,
-                        keep_roots=keep, _arrival_cost_offset=arr_offset, _rt_sink_hook=_compose_sink,
-                        level=lv,
-                    )
+                    _KERNEL_STATS["fell_back"] += 1
+                    _KERNEL_STATS[f"declined_{boot_status}"] += 1
+                    rt_diag["declined"] = True
+                    rt_diag["declined_reason"] = boot_status
+                    _fb_s3_started = time.perf_counter()
+                    try:
+                        score, column = _best_column(
+                            fg, view, pi_value, cfg, benefit, forbidden,
+                            seed=False, incumbent=incumbent, deadline=deadline, model=model,
+                            keep_roots=keep, _arrival_cost_offset=arr_offset, _rt_sink_hook=_compose_sink,
+                            level=lv,
+                        )
+                    finally:
+                        rt_diag["fallback_s"] += time.perf_counter() - _fb_s3_started
                     if column is not None and (incumbent is None or score > incumbent[0] + _SCORE_EPS):
                         incumbent = score, column
                 elif boot.incumbent is not None:
@@ -7226,7 +7313,11 @@ def _price_round_trip_level(
                 best_final = replayed
                 replay_cutoff = (best_final[0] - _RECOMPUTE_EPS, best_final[1])
 
-    compiled_s = max(0.0, (time.perf_counter() - _compiled_started) - rt_diag["fallback_s"])
+    compiled_s = rt_diag["compiled_s"] + max(
+        0.0,
+        (time.perf_counter() - _compiled_started)
+        - (rt_diag["fallback_s"] - _fb_before_main),
+    )
     fallback_s = rt_diag["fallback_s"]
     if result is None:
         _KERNEL_STATS["fell_back"] += 1

@@ -1930,7 +1930,7 @@ class ColGenSolver:
                     cell_capacity=params.cell_capacity,
                     ground_pad_capacity=params.ground_pad_capacity,
                 )
-                for _center, raw_terminal in StaticTerminalCatalog(static_terms, cfg).entries:
+                for _center, raw_terminal in terminal_catalog((), static_terms, cfg).entries:
                     terminal = as_terminal(raw_terminal)
                     if terminal is not None:
                         empty_ri.register_terminal(terminal)

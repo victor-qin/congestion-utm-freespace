@@ -28,7 +28,7 @@ from ...volumes import (
 from .. import hexgrid as hg
 from ..reservation_windows import terminal_claim_steps
 from ..route_domain import FlightGraph, RowIndex, RowKey
-from ..route_cost import CostModel, level_altitude_s
+from ..route_cost import CostModel, evaluate_cost, level_altitude_s
 from .model import SearchSettings
 from ..route_geometry import _fold_leg_s, _terminal_fold_leg_s
 from .model import Route
@@ -1556,7 +1556,7 @@ def _search(
         if price_floor(ground_only, 0.0, negative, price_error, tol) >= limit:
             break
         for lv in graph.active_levels:
-            base_cost = model.evaluate(ground_s=ground_s, altitude_s=level_altitude_s(cfg, lv))
+            base_cost = evaluate_cost(model, ground_s=ground_s, altitude_s=level_altitude_s(cfg, lv))
             if price_floor(base_cost, 0.0, negative, price_error, tol) >= limit:
                 continue
             endpoint = graph.endpoint(True, dep * cfg.dt_s, lv)

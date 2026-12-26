@@ -691,6 +691,27 @@ def test_config_overrides_forward_and_audit_multi_level_lp_vertex(tmp_path, monk
         for k in ("ground_cost", "hold_cost", "detour_cost", "altitude_cost", "denial_cost")
     ) == pytest.approx(rt_audit["objective_cost_recomputed"])
 
+    # _audit_lp_vertex_cdf must fail cleanly without calling solve_lp when materialize exhausts timeout_s.
+    import time
+
+    solve_calls = []
+
+    class _ExhaustedMaster:
+        columns = (object(),)
+        backend_name = "stub"
+        backend = type("_B", (), {"time_limit_s": 60.0})()
+
+        def materialize_bindable_rows(self):
+            time.sleep(0.05)
+
+        def solve_lp(self):
+            solve_calls.append(1)
+            raise AssertionError("solve_lp should not be called after timeout")
+
+    cdf_err = cohort._audit_lp_vertex_cdf(_ExhaustedMaster(), timeout_s=0.01)
+    assert cdf_err is not None and cdf_err["error"].startswith("TimeoutError:")
+    assert not solve_calls
+
 
 def test_colgen_full_cohort_cell_capacity_3_audit_and_sequence_forwarding(tmp_path, monkeypatch):
     """--cell-capacity validates, forwards in run_sequence, and audits unified 2D cap=3 solves."""
@@ -938,4 +959,128 @@ def test_colgen_full_cohort_cell_capacity_3_audit_and_sequence_forwarding(tmp_pa
         "ground_pad": 0,
         "customer_endpoint_cell": 0,
         "enroute_cell": 1,
+    }
+
+    # Request-only terminal wall conflict must fail cohort.main's audit under --cell-capacity 3.
+    wall_payload = {
+        **payload,
+        "static_terminals": [],
+        "requests": [
+            {
+                "flight_id": 1,
+                "origin": pt(0, 0),
+                "dest": pt(4, 0),
+                "t_request": 0.0,
+                "t_departure": 0.0,
+                "origin_terminal": ["req_wall_A", 2, 180.0, None],
+                "dest_terminal": None,
+                "uss_id": "u0",
+            },
+            {
+                "flight_id": 2,
+                "origin": pt(0, 0),
+                "dest": pt(4, 0),
+                "t_request": 0.0,
+                "t_departure": 0.0,
+                "origin_terminal": None,
+                "dest_terminal": None,
+                "uss_id": "u0",
+            },
+        ],
+    }
+    wall_inp = tmp_path / "req_wall_cap3.json"
+    wall_inp.write_text(json.dumps(wall_payload))
+    wall_out = tmp_path / "req_wall_cap3_out.json"
+    wall_cfg, wall_reqs, wall_terms, _ = cohort.load_input(wall_inp.read_bytes(), None)
+    colliding_col = seed_column(
+        build_flight_graph(wall_reqs[1], wall_cfg, wall_terms, ColGenParams(solver="highs")),
+        wall_cfg,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ColGenSolver, "solve",
+            lambda self, reqs, c, t, p, on_iteration=None: ColGenResult(
+                columns={2: colliding_col},
+                stats={"termination_reason": "optimal", "selected_flights": 1},
+            ),
+        )
+        with pytest.raises(SystemExit, match="audit failed"):
+            cohort.main([
+                "--input", str(wall_inp),
+                "--out", str(wall_out),
+                "--pricing", "dp",
+                "--workers", "0",
+                "--cell-capacity", "3",
+            ])
+
+    # Zeta LP binding attribution must use filed-volume arrival times (diagonal hex12 route).
+    from freespace_sim.geometry import CylinderSpec
+    from freespace_sim.planner.colgen.network import RowIndex
+    from freespace_sim.planner.colgen.zeta import ZetaGraph
+    from freespace_sim.planner.zeta.geometry import anyangle_to_intent, volume_claims
+
+    diag_opts = ZetaOptions(
+        connection_mode="hex12",
+        forward_cruise=True,
+        arrival_snap_s=1.0,
+        speed_fraction=0.05,
+        compiled_loop=False,
+        compiled_history=False,
+        compiled_route_coverage=False,
+        native_state_index=False,
+    )
+    diag_params = ColGenParams(solver="highs", max_air_overrun_hops=4, cell_capacity=1)
+    diag_req = FlightRequest(10, tuple(pt(0, 0)), tuple(pt(8, 8)), 0.0)
+    diag_ri = RowIndex(cell_capacity=1, ground_pad_capacity=1)
+    diag_fg = build_flight_graph(diag_req, cfg, (), diag_params)
+    diag_zg = ZetaGraph(diag_fg, cfg, diag_ri, diag_opts)
+    diag_col = diag_zg.seed_columns(diag_params)[0]
+    diag_intent = anyangle_to_intent(
+        diag_col, diag_req, cfg, arrival_snap_s=diag_opts.arrival_snap_s, speed_fraction=diag_opts.speed_fraction
+    )
+    dest_cyl = next(
+        v for v in reversed(diag_intent.volumes)
+        if isinstance(v.shape, CylinderSpec) and v.terminal_id is None
+    )
+    dest_rows = sorted(
+        r for r in volume_claims(dest_cyl, cfg, row_index=diag_ri, ground_pad_rows=False)
+        if r.kind == "cell" and r.level >= 0
+    )
+    late_dest_row = dest_rows[-1]
+    assert late_dest_row in diag_col.claims
+
+    class _ZetaAttrMaster:
+        flight_ids = (10,)
+        columns = (diag_col, diag_col)
+        bindable_rows = frozenset({late_dest_row})
+        row_index = diag_ri
+        backend_name = "stub"
+        params = diag_params
+        backend = SimpleNamespace(time_limit_s=10.0)
+
+        def materialize_bindable_rows(self):
+            return 1
+
+        def solve_lp(self):
+            return 19999.0, {}, [0.5, 0.5]
+
+        def add_violated_rows(self, _x):
+            return 0
+
+        def fractional_loads(self, _x):
+            return {late_dest_row: 1.0}
+
+    zeta_attr = cohort._audit_lp_vertex_cdf(
+        _ZetaAttrMaster(),
+        requests=[diag_req],
+        cfg=cfg,
+        pricing="zeta",
+        zeta_options=diag_opts,
+    )
+    assert zeta_attr is not None
+    assert zeta_attr["fractional_binding_rows"] == {
+        "terminal": 0,
+        "ground_pad": 0,
+        "customer_endpoint_cell": 1,
+        "enroute_cell": 0,
     }

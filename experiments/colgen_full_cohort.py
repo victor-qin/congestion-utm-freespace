@@ -292,6 +292,8 @@ def _audit_lp_vertex_cdf(
     *,
     requests: Any = None,
     cfg: Any = None,
+    pricing: str = "dp",
+    zeta_options: Any = None,
     timeout_s: float = 180.0,
 ) -> dict[str, Any] | None:
     """Re-solve the final restricted master LP to a basic vertex and summarize max x per flight.
@@ -307,6 +309,8 @@ def _audit_lp_vertex_cdf(
     - requests (Sequence[FlightRequest] | None): optional requests used to tag bindable tight
       customer-endpoint cell rows separately from en-route cell rows.
     - cfg (SimConfig | None): optional simulation config matching ``requests``.
+    - pricing (str): ``"dp"`` or ``"zeta"``; selects lattice-clock vs filed-volume endpoint rows.
+    - zeta_options (ZetaOptions | None): snapping/speed options used when ``pricing == "zeta"``.
     - timeout_s (float): total wall-clock budget in seconds across the vertex LP and lazy rows.
 
     Return
@@ -314,22 +318,33 @@ def _audit_lp_vertex_cdf(
     - output (dict[str, Any] | None): summary integrality metrics plus ``sorted_flight_max_x``,
       or ``{"error": ..., "lp_vertex_solve_s": ...}`` if the diagnostic LP solve fails.
     """
-    if master_obj is None or not getattr(master_obj, "columns", ()):
+    columns = tuple(getattr(master_obj, "columns", ()) or ()) if master_obj is not None else ()
+    if not columns:
         return None
     import numpy as np
 
     lp_started = time.monotonic()
-    deadline = lp_started + max(1.0, float(timeout_s))
+    budget_s = float(timeout_s)
+    deadline = lp_started + budget_s
     prev_method = os.environ.get("COLGEN_GUROBI_LP_METHOD")
     prev_crossover = os.environ.get("COLGEN_GUROBI_CROSSOVER")
     prev_limit = getattr(master_obj.backend, "time_limit_s", None)
     has_limit_attr = hasattr(master_obj.backend, "time_limit_s")
     try:
+        if budget_s <= 0.0:
+            raise TimeoutError(
+                f"lp_vertex_integrality exceeded {timeout_s:.1f}s crossover budget"
+            )
         master_obj.materialize_bindable_rows()
+        remaining_s = deadline - time.monotonic()
+        if remaining_s <= 0.0:
+            raise TimeoutError(
+                f"lp_vertex_integrality exceeded {timeout_s:.1f}s crossover budget before LP solve"
+            )
         os.environ["COLGEN_GUROBI_LP_METHOD"] = "2"
         os.environ["COLGEN_GUROBI_CROSSOVER"] = "1"
         if has_limit_attr:
-            master_obj.backend.time_limit_s = max(1.0, deadline - time.monotonic())
+            master_obj.backend.time_limit_s = remaining_s
         lp_obj, _, x_vertex = master_obj.solve_lp()
         while master_obj.add_violated_rows(x_vertex) > 0:
             remaining_s = deadline - time.monotonic()
@@ -340,6 +355,10 @@ def _audit_lp_vertex_cdf(
             if has_limit_attr:
                 master_obj.backend.time_limit_s = remaining_s
             lp_obj, _, x_vertex = master_obj.solve_lp()
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"lp_vertex_integrality exceeded {timeout_s:.1f}s crossover budget"
+            )
     except Exception as exc:
         return {
             "backend": getattr(master_obj, "backend_name", "unknown"),
@@ -397,63 +416,130 @@ def _audit_lp_vertex_cdf(
         customer_endpoint_rows: set[Any] = set()
         if requests is not None and cfg is not None:
             req_by_id = {req.flight_id: req for req in requests}
-            radius_m = cfg.effective_hover_radius_m
-            dt_s = float(cfg.dt_s)
-            levels = cfg.flight_levels_m
-            cells_cache: dict[tuple[float, float], tuple[tuple[int, int], ...]] = {}
-
-            def _cust_cells(pt: Any) -> tuple[tuple[int, int], ...]:
-                key = (float(pt[0]), float(pt[1]))
-                cached = cells_cache.get(key)
-                if cached is None:
-                    cached = tuple(endpoint_claim_cells(pt, radius_m, cfg))
-                    cells_cache[key] = cached
-                return cached
-
-            def _add_cust_window(
-                pt: Any, start_s: float, level: int, timing_steps: int
-            ) -> None:
-                dwell_s = column_dwell_s(pt, None, cfg, float(levels[level]))
-                steps = endpoint_claim_steps(
-                    start_s, start_s + cfg.hover_time_s + dwell_s, cfg, timing_steps=timing_steps
+            if pricing == "zeta":
+                from freespace_sim.geometry import CylinderSpec
+                from freespace_sim.planner.colgen.translate import (
+                    _outbound_request,
+                    _return_request,
                 )
-                cells = _cust_cells(pt)
-                for q, r in cells:
-                    for lv in range(len(levels)):
-                        for step in steps:
-                            customer_endpoint_rows.add(RowKey.cell(q, r, lv, step))
+                from freespace_sim.planner.colgen.zeta import ZetaOptions
+                from freespace_sim.planner.colgen.zeta_round_trip import (
+                    _out_route_from_column,
+                    _ret_route_from_column,
+                )
+                from freespace_sim.planner.zeta.geometry import (
+                    anyangle_to_intent,
+                    volume_claims,
+                )
 
-            for ci in np.flatnonzero(x_clean > eps).tolist():
-                col = columns[ci]
-                req = req_by_id.get(col.flight_id)
-                if req is None or not hasattr(col, "departure_step"):
-                    continue
-                orig_term = as_terminal(req.origin_terminal)
-                dest_term = as_terminal(req.dest_terminal)
-                lv = int(col.level)
-                dep_step = int(col.departure_step)
-                hops = len(col.cell_path) - 1
-                orig_lane_steps = 0
-                if orig_term is not None and col.origin_lane_idx is not None:
-                    lanes = hg.terminal_lanes(req.origin, orig_term, cfg)
-                    orig_lane_steps = lanes[col.origin_lane_idx].steps
-                arr_step = dep_step + cfg.climb_steps_to(levels[lv]) + orig_lane_steps + hops
-                if orig_term is None:
-                    _add_cust_window(req.origin, dep_step * dt_s, lv, 0)
-                if dest_term is None:
-                    _add_cust_window(req.dest, arr_step * dt_s, lv, hops)
-                if getattr(col, "is_round_trip", False) and col.return_departure_step is not None:
-                    ret_dep = int(col.return_departure_step)
-                    ret_hops = len(col.return_cell_path) - 1
-                    ret_lane_steps = 0
-                    if dest_term is not None and col.return_origin_lane_idx is not None:
-                        lanes = hg.terminal_lanes(req.dest, dest_term, cfg)
-                        ret_lane_steps = lanes[col.return_origin_lane_idx].steps
-                    ret_arr = ret_dep + cfg.climb_steps_to(levels[lv]) + ret_lane_steps + ret_hops
-                    if dest_term is None:
-                        _add_cust_window(req.dest, ret_dep * dt_s, lv, 0)
+                z_opts = ZetaOptions() if zeta_options is None else zeta_options
+                snap_s = float(z_opts.arrival_snap_s)
+                sf = float(z_opts.speed_fraction)
+                ri = master_obj.row_index
+                for ci in np.flatnonzero(x_clean > eps).tolist():
+                    col = columns[ci]
+                    req = req_by_id.get(col.flight_id)
+                    if req is None or not hasattr(col, "departure_step"):
+                        continue
+                    if (
+                        as_terminal(req.origin_terminal) is not None
+                        and as_terminal(req.dest_terminal) is not None
+                    ):
+                        continue
+                    is_rt = bool(getattr(col, "is_round_trip", False))
+                    out_req = _outbound_request(req) if is_rt else req
+                    out_intent = anyangle_to_intent(
+                        _out_route_from_column(col),
+                        out_req,
+                        cfg,
+                        arrival_snap_s=snap_s,
+                        speed_fraction=sf,
+                    )
+                    for vol in out_intent.volumes or ():
+                        if isinstance(vol.shape, CylinderSpec) and vol.terminal_id is None:
+                            customer_endpoint_rows.update(
+                                volume_claims(vol, cfg, row_index=ri, ground_pad_rows=False)
+                            )
+                    if (
+                        is_rt
+                        and col.return_departure_step is not None
+                        and out_intent.accepted
+                        and out_intent.volumes
+                    ):
+                        landed_s = float(max(v.t_end for v in out_intent.volumes))
+                        turnaround_s = float(
+                            cfg.turnaround_s if req.turnaround_s is None else req.turnaround_s
+                        )
+                        back_intent = anyangle_to_intent(
+                            _ret_route_from_column(col),
+                            _return_request(req, landed_s, landed_s + turnaround_s),
+                            cfg,
+                            arrival_snap_s=snap_s,
+                            speed_fraction=sf,
+                        )
+                        for vol in back_intent.volumes or ():
+                            if isinstance(vol.shape, CylinderSpec) and vol.terminal_id is None:
+                                customer_endpoint_rows.update(
+                                    volume_claims(vol, cfg, row_index=ri, ground_pad_rows=False)
+                                )
+            else:
+                radius_m = cfg.effective_hover_radius_m
+                dt_s = float(cfg.dt_s)
+                levels = cfg.flight_levels_m
+                cells_cache: dict[tuple[float, float], tuple[tuple[int, int], ...]] = {}
+
+                def _cust_cells(pt: Any) -> tuple[tuple[int, int], ...]:
+                    key = (float(pt[0]), float(pt[1]))
+                    cached = cells_cache.get(key)
+                    if cached is None:
+                        cached = tuple(endpoint_claim_cells(pt, radius_m, cfg))
+                        cells_cache[key] = cached
+                    return cached
+
+                def _add_cust_window(
+                    pt: Any, start_s: float, level: int, timing_steps: int
+                ) -> None:
+                    dwell_s = column_dwell_s(pt, None, cfg, float(levels[level]))
+                    steps = endpoint_claim_steps(
+                        start_s, start_s + cfg.hover_time_s + dwell_s, cfg, timing_steps=timing_steps
+                    )
+                    cells = _cust_cells(pt)
+                    for q, r in cells:
+                        for lv in range(len(levels)):
+                            for step in steps:
+                                customer_endpoint_rows.add(RowKey.cell(q, r, lv, step))
+
+                for ci in np.flatnonzero(x_clean > eps).tolist():
+                    col = columns[ci]
+                    req = req_by_id.get(col.flight_id)
+                    if req is None or not hasattr(col, "departure_step"):
+                        continue
+                    orig_term = as_terminal(req.origin_terminal)
+                    dest_term = as_terminal(req.dest_terminal)
+                    lv = int(col.level)
+                    dep_step = int(col.departure_step)
+                    hops = len(col.cell_path) - 1
+                    orig_lane_steps = 0
+                    if orig_term is not None and col.origin_lane_idx is not None:
+                        lanes = hg.terminal_lanes(req.origin, orig_term, cfg)
+                        orig_lane_steps = lanes[col.origin_lane_idx].steps
+                    arr_step = dep_step + cfg.climb_steps_to(levels[lv]) + orig_lane_steps + hops
                     if orig_term is None:
-                        _add_cust_window(req.origin, ret_arr * dt_s, lv, ret_hops)
+                        _add_cust_window(req.origin, dep_step * dt_s, lv, 0)
+                    if dest_term is None:
+                        _add_cust_window(req.dest, arr_step * dt_s, lv, hops)
+                    if getattr(col, "is_round_trip", False) and col.return_departure_step is not None:
+                        ret_dep = int(col.return_departure_step)
+                        ret_hops = len(col.return_cell_path) - 1
+                        ret_lane_steps = 0
+                        if dest_term is not None and col.return_origin_lane_idx is not None:
+                            lanes = hg.terminal_lanes(req.dest, dest_term, cfg)
+                            ret_lane_steps = lanes[col.return_origin_lane_idx].steps
+                        ret_arr = ret_dep + cfg.climb_steps_to(levels[lv]) + ret_lane_steps + ret_hops
+                        if dest_term is None:
+                            _add_cust_window(req.dest, ret_dep * dt_s, lv, 0)
+                        if orig_term is None:
+                            _add_cust_window(req.origin, ret_arr * dt_s, lv, ret_hops)
 
         loads = master_obj.fractional_loads(x_clean)
         bindable_rows = master_obj.bindable_rows
@@ -1136,6 +1222,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     input_bytes = args.input.read_bytes()
     _mark("input_read")
 
+    from freespace_sim.planner.colgen.network import terminal_catalog
     from freespace_sim.planner.colgen.objective import cost_model, level_altitude_s
     from freespace_sim.planner.colgen.params import ColGenParams
     from freespace_sim.planner.colgen.solver import (
@@ -1307,11 +1394,13 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
                {fid: column_to_intent(column, by_id[fid], cfg)
                 for fid, column in result.columns.items()})
     selected_cols = getattr(result, "columns", {}) or {}
+    audit_catalog = terminal_catalog(requests, terms, cfg)
+    audit_terms = audit_catalog.entries
     use_2d_audit = effective_params.cell_capacity > 1 or effective_params.ground_pad_capacity > 1
     conflict = (
-        _static_wall_conflict(list(intents.values()), cfg, terms)
+        _static_wall_conflict(list(intents.values()), cfg, audit_terms)
         if use_2d_audit
-        else find_interflight_conflict(list(intents.values()), cfg, terms)
+        else find_interflight_conflict(list(intents.values()), cfg, audit_terms)
     )
     model = cost_model(cfg, params)
     physical = math.fsum(model.intent_cost(intent, cfg) for intent in intents.values())
@@ -1333,19 +1422,13 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         violated_rows = len(master_obj.violated_claim_rows(selected_cols))
     else:
         from freespace_sim.planner.colgen.network import RowIndex
-        from freespace_sim.types import as_terminal
 
         audit_ri = RowIndex(
             cell_capacity=effective_params.cell_capacity,
             ground_pad_capacity=effective_params.ground_pad_capacity,
         )
-        for _pt, term in terms:
+        for _pt, term in audit_terms:
             audit_ri.register_terminal(term)
-        for req in requests:
-            for raw_term in (req.origin_terminal, req.dest_terminal):
-                term = as_terminal(raw_term)
-                if term is not None:
-                    audit_ri.register_terminal(term)
         loads = Counter(row for col in selected_cols.values() for row in col.claims)
         violated_rows = sum(1 for row, load in loads.items() if load > audit_ri.cap(row))
     stats_src = result.stats
@@ -1364,11 +1447,18 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
             selected_cols,
             getattr(master_obj, "fixed_loads", {}) if master_obj is not None else {},
             effective_params,
+            n_levels=cfg.n_levels,
         )
     primary_audit_s = time.monotonic() - audit_started
     primary_entry_to_audit_s = time.monotonic() - entry_started
     primary_peak_rss = peak_rss_bytes()
-    lp_vertex_integrality = _audit_lp_vertex_cdf(master_obj, requests=requests, cfg=cfg)
+    lp_vertex_integrality = _audit_lp_vertex_cdf(
+        master_obj,
+        requests=requests,
+        cfg=cfg,
+        pricing=args.pricing,
+        zeta_options=options,
+    )
     audit = {"served": len(intents), "denied": len(requests) - len(intents),
              "objective_cost_recomputed": physical + (len(requests) - len(intents)) * params.M,
              "cost_components": {
@@ -1426,7 +1516,8 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     _mark("report_written", size=len(data))
     print(json.dumps({"event": "done", "solve_s": solve_s, "served": audit["served"],
                       "termination": report["termination_reason"],
-                      "collision": conflict is not None}), flush=True)
+                      "collision": conflict is not None,
+                      "violated_rows": violated_rows}), flush=True)
     if conflict is not None or violated_rows > 0 or not audit["all_intents_accepted"]:
         raise SystemExit(
             "audit failed: selected schedule collides, violates row capacity, "

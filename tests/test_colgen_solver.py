@@ -3802,3 +3802,80 @@ def test_colgen_solver_unified_2d_cap3_and_k4_coloring_diagnostic() -> None:
     assert par_part.stats["selected_flights"] == 1
     assert ser_part.stats["ground_pad_peak_occupancy"] == 2
     assert par_part.stats["ground_pad_peak_occupancy"] == 2
+
+    # Request-only terminal wall conflict under cell_capacity=3 must be enforced by DP.
+    req_wall_a = Terminal("req_wall_A", 2, 180.0)
+    ox, oy = _point((0, 0), cfg)[:2]
+    dx, dy = _point((4, 0), cfg)[:2]
+    wall_reqs = [
+        FlightRequest(1, (ox, oy, 0.0), (dx, dy, 0.0), 0.0, origin_terminal=req_wall_a),
+        FlightRequest(2, (ox, oy, 0.0), (dx, dy, 0.0), 0.0),
+    ]
+    wall_res = ColGenSolver().solve(
+        wall_reqs,
+        replace(cfg, max_ground_delay_s=0.0),
+        (),
+        _params(solver="highs", cell_capacity=3, ground_pad_capacity=1, max_air_overrun_hops=0),
+    )
+    assert wall_res.stats["selected_flights"] == 1
+    assert set(wall_res.columns) == {1}
+
+    # Multi-level physical solve (cell_capacity=1) reports static coloring inapplicable.
+    ml_phys_reqs = [
+        _request(1, (-3, 0), (3, 0), multi_cfg),
+        _request(2, (0, -3), (0, 3), multi_cfg),
+    ]
+    ml_phys_res = ColGenSolver().solve(
+        ml_phys_reqs,
+        replace(multi_cfg, max_ground_delay_s=0.0),
+        (),
+        _params(solver="highs", cell_capacity=1, ground_pad_capacity=1, max_air_overrun_hops=0),
+    )
+    ml_col = ml_phys_res.stats["static_level_coloring"]
+    assert ml_phys_res.stats["selected_flights"] == 2
+    assert ml_col["applicable"] is False
+    assert ml_col["colorable"] is None
+    assert ml_col["k_levels"] == 2
+    assert ml_col["level_assignment_counts"] == {0: 1, 1: 1}
+
+    # Fixed-only empty diagnostics report max_clique_lower_bound >= cell_peak; overcapacity raises.
+    empty_two = ColGenSolver().solve(
+        [],
+        cfg,
+        (),
+        _params(solver="highs", cell_capacity=3),
+        fixed_claims=[frozenset({fixed_air}), frozenset({fixed_air})],
+    )
+    assert empty_two.stats["static_level_coloring"]["max_clique_lower_bound"] == 2
+    over_pad = RowKey.cell(0, 0, -1, 0)
+    with pytest.raises(ValueError, match="fixed claims already exceed capacity"):
+        ColGenSolver().solve(
+            [],
+            cfg,
+            (),
+            _params(solver="highs", cell_capacity=3, ground_pad_capacity=2),
+            fixed_claims=[frozenset({over_pad})] * 3,
+        )
+    with pytest.raises(ValueError, match="fixed claims already exceed capacity"):
+        ColGenSolver().solve(
+            same_ow,
+            cfg,
+            (),
+            _params(solver="highs", cell_capacity=3, ground_pad_capacity=2, time_limit_s=1e-6),
+            fixed_claims=[frozenset({over_pad})] * 3,
+        )
+
+    # Extended single-leg pad_hold_after_s must be priced/excluded identically to column_claims.
+    hold_ow = [
+        FlightRequest(1, (ox, oy, 0.0), (dx, dy, 0.0), 0.0, pad_hold_after_s=80.0),
+        FlightRequest(2, (ox, oy, 0.0), (dx, dy, 0.0), 0.0, pad_hold_after_s=80.0),
+    ]
+    hold_res = ColGenSolver().solve(
+        hold_ow,
+        replace(cfg, max_ground_delay_s=0.0),
+        (),
+        _params(solver="highs", cell_capacity=3, ground_pad_capacity=2, max_air_overrun_hops=0),
+        fixed_claims=[frozenset({RowKey.cell(4, 0, -1, 25)})],
+    )
+    assert hold_res.stats["selected_flights"] == 1
+    assert hold_res.stats["ground_pad_peak_occupancy"] == 2

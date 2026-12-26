@@ -258,6 +258,56 @@ class StaticTerminalCatalog:
         return type(self), (self._entries, self._cfg)
 
 
+def terminal_catalog(
+    requests: Any,
+    static_terms: Any,
+    cfg: SimConfig,
+) -> StaticTerminalCatalog:
+    """Build a complete permanent-terminal catalog merging static and request endpoint metadata.
+
+    Parameters
+    ------------
+    - requests (Sequence[FlightRequest]): flights whose endpoint metadata is authoritative.
+    - static_terms (StaticTerminalCatalog | Iterable[tuple[Sequence[float], Terminal]]):
+      additional permanent terminals or an existing catalog built for ``cfg``.
+    - cfg (SimConfig): geometry shared with route builders and post-solve audits.
+
+    Return
+    --------
+    - output (StaticTerminalCatalog): frozen complete permanent-terminal catalog.
+    """
+    if isinstance(static_terms, StaticTerminalCatalog):
+        if static_terms._cfg != cfg:
+            raise ValueError("static terminal catalog was built for a different SimConfig")
+        supplied = list(static_terms.entries)
+    else:
+        supplied = list(static_terms)
+    for request in requests:
+        for point, raw in (
+            (request.origin, request.origin_terminal),
+            (request.dest, request.dest_terminal),
+        ):
+            terminal = as_terminal(raw)
+            if terminal is not None:
+                supplied.append((point, terminal))
+    entries: dict[Hashable, tuple[tuple[float, ...], Terminal]] = {}
+    for point, raw in supplied:
+        terminal = as_terminal(raw)
+        if terminal is None:
+            raise ValueError("permanent terminal metadata cannot be None")
+        xyz = tuple(float(v) for v in point)
+        if len(xyz) not in {2, 3}:
+            raise ValueError("static terminal centers must have two or three coordinates")
+        if len(xyz) == 2:
+            xyz = (*xyz, float(cfg.ground_level_m))
+        entry = (xyz, terminal)
+        previous = entries.get(terminal.id)
+        if previous is not None and previous != entry:
+            raise ValueError(f"inconsistent geometry or metadata for terminal {terminal.id!r}")
+        entries[terminal.id] = entry
+    return StaticTerminalCatalog(entries.values(), cfg)
+
+
 class _ForeignTerminalCells(AbstractSet[Cell]):
     """Per-flight view over shared terminal-cell membership by terminal id."""
 
@@ -943,6 +993,7 @@ class _FlightSearchCache:
         "seed_model",
         "seed_search_complete",
         "route_geometry",
+        "outbound_graph",
     )
 
     def __init__(self) -> None:
@@ -991,7 +1042,7 @@ class _FlightSearchCache:
         self.seed_model: Any | None = None
         self.seed_search_complete = False
         self.seed_by_forbidden: OrderedDict[
-            tuple[Any, frozenset[Any]], tuple[tuple[Any, ...], bool]
+            tuple[Any, frozenset[Any]], tuple[tuple[Any, ...], bool, bool]
         ] = OrderedDict()
         self.out_leg_seed: tuple[Any, Any, bool, float] | None = None
         self.per_level_seeds: dict[Any, Any] = {}
@@ -999,6 +1050,7 @@ class _FlightSearchCache:
         # (reference distance, endpoint-cylinder wall verdict, whether the hop oracle's
         # verdicts are exact, whether translation and graph agree on the endpoints).
         self.route_geometry: dict[int, Any] = {}
+        self.outbound_graph: Any | None = None
 
     def __reduce__(self):
         # A transported graph starts with a cold cache: the lock cannot be pickled and the

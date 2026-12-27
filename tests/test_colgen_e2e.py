@@ -3054,3 +3054,165 @@ def test_solve_zeta_unified_2d_cap3_one_way_and_round_trip_ground_pad():
             params,
             options=opts,
         )
+
+
+@pytest.mark.parametrize("k", [2, 3, 4, 5])
+def test_solve_zeta_unified_2d_lifted_3d_across_2_to_5_levels(k: int):
+    """solve_zeta unified 2D cap=k lifts crossing and round-trip flights cleanly across k=2..5."""
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+    from freespace_sim.verify import find_interflight_conflict
+
+    levels = tuple(80.0 + 15.0 * j for j in range(k))
+    cfg = SimConfig(
+        planner="zeta",
+        flight_levels_m=levels,
+        airspace_ceiling_m=max(125.0, levels[-1] + 20.0),
+        corridor_height_m=14.0,
+        max_ground_delay_s=240.0,
+        max_detour_factor=2.5,
+        cost_altitude_change_per_s=2.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+        region_size_m=(12_000.0, 12_000.0),
+    )
+    opts = ZetaOptions(
+        connection_mode="hex12",
+        forward_cruise=True,
+        compiled_loop=False,
+        compiled_history=False,
+        compiled_route_coverage=False,
+        native_state_index=False,
+    )
+    params = ColGenParams(
+        solver="highs",
+        max_air_overrun_hops=4,
+        seed_ladder_steps=10,
+        time_limit_s=30.0,
+        ip_time_limit_s=5.0,
+        ip_reserve_s=3.0,
+        cell_capacity=k,
+        ground_pad_capacity=1,
+    )
+    cross_paths = [
+        ((-3, 0), (3, 0)),
+        ((0, -3), (0, 3)),
+        ((-3, 3), (3, -3)),
+        ((3, 0), (-3, 0)),
+        ((0, 3), (0, -3)),
+    ]
+    ow_reqs = [
+        FlightRequest(i + 1, _point(o, cfg), _point(d, cfg), 0.0)
+        for i, (o, d) in enumerate(cross_paths[:k])
+    ]
+    ow_res = solve_zeta(ow_reqs, cfg, (), params, options=opts)
+    assert ow_res.stats["served"] == k and ow_res.stats["denied"] == 0
+    assert ow_res.stats["collision_audit_mode"] == "unified_2d_lifted_3d"
+    assert ow_res.stats["lift_3d"]["k_levels"] == k
+    assert ow_res.stats["collision_pair"] is None
+    assert find_interflight_conflict(list(ow_res.intents.values()), cfg, ()) is None
+
+    if k in (2, 3):
+        # Round-trip unified 3D lift preserves customer ground-pad cap=1 and full 3D feasibility.
+        hub = Terminal("hub", 4, 180.0)
+        statics = ((_point((0, 0), cfg), hub),)
+        rt_reqs = [
+            FlightRequest(
+                1, _point((0, 0), cfg), _point((4, 0), cfg), 0.0,
+                origin_terminal=hub, return_to_origin=True, turnaround_s=20.0,
+            ),
+            FlightRequest(
+                2, _point((0, 0), cfg), _point((4, 0), cfg), 0.0,
+                origin_terminal=hub, return_to_origin=True, turnaround_s=20.0,
+            ),
+        ]
+        rt_res = solve_zeta(rt_reqs, cfg, statics, params, options=opts)
+        assert rt_res.stats["served"] == 2
+        assert rt_res.stats["ground_pad_peak_occupancy"] == 1
+        assert rt_res.stats["collision_audit_mode"] == "unified_2d_lifted_3d"
+        assert find_interflight_conflict(list(rt_res.intents.values()), cfg, statics) is None
+
+
+def test_lift_3d_k2_triangle_mid_switch_and_zeta_downward_nudge():
+    """At k=2, a 3-flight odd cycle uses a mid-flight switch at 0 delay and nudges down with headroom."""
+    from freespace_sim.planner.colgen.lift_3d import lift_2d_schedule_to_3d
+    from freespace_sim.planner.colgen.network import terminal_catalog
+    from freespace_sim.planner.colgen.translate import Column
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.verify import find_interflight_conflict
+
+    cfg = SimConfig(
+        planner="zeta",
+        flight_levels_m=(80.0, 95.0),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        max_ground_delay_s=64.0,
+        max_detour_factor=2.5,
+        cost_altitude_change_per_s=2.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+        region_size_m=(12_000.0, 12_000.0),
+    )
+    opts = ZetaOptions(
+        connection_mode="hex12",
+        forward_cruise=True,
+        compiled_loop=False,
+        compiled_history=False,
+        compiled_route_coverage=False,
+        native_state_index=False,
+    )
+    # Geodesic hex-parallelogram K3 triangle with 6 distinct endpoints and max cell-step load 2:
+    # A=(0, 0) at hover_end+12s (F1 vs F2), B=(0, 4) at hover_end+28s (F2 vs F3),
+    # C=(4, 4) at hover_end+44s (F1 vs F3). F3 has t_request=16s (base_step=4) so delay=0.
+    reqs = [
+        FlightRequest(1, _point((-3, 0), cfg), _point((4, 7), cfg), 0.0),
+        FlightRequest(2, _point((0, -3), cfg), _point((0, 7), cfg), 0.0),
+        FlightRequest(3, _point((-3, 4), cfg), _point((7, 4), cfg), 16.0),
+    ]
+    sel = {
+        1: Column(
+            1, 0, 0, None, None,
+            tuple((q, 0) for q in range(-3, 5)) + tuple((4, r) for r in range(1, 8)),
+            0.0,
+        ),
+        2: Column(2, 0, 0, None, None, tuple((0, r) for r in range(-3, 8)), 0.0),
+        3: Column(3, 4, 0, None, None, tuple((q, 4) for q in range(-3, 8)), 0.0),
+    }
+    catalog = terminal_catalog(reqs, (), cfg)
+    cfg_2d = replace(cfg, flight_levels_m=(80.0,))
+    cat_2d = terminal_catalog(reqs, (), cfg_2d)
+    claim_params = ColGenParams(cell_capacity=2, ground_pad_capacity=1, max_air_overrun_hops=4)
+    from freespace_sim.planner.colgen.network import build_flight_graph, column_claims
+
+    sel = {
+        fid: replace(
+            col,
+            claims=column_claims(
+                col,
+                build_flight_graph(reqs[fid - 1], cfg_2d, cat_2d, claim_params, _ground_pad_rows=True),
+                cfg_2d,
+            ),
+        )
+        for fid, col in sel.items()
+    }
+    # At max_ground_delay_s=0, Stage 0 must resolve the triangle via mid-flight switch with 0 conflicts.
+    cfg_tight = replace(cfg, max_ground_delay_s=0.0)
+    params_tight = ColGenParams(solver="highs", cell_capacity=2, ground_pad_capacity=1, max_air_overrun_hops=0)
+    res_tight = lift_2d_schedule_to_3d(
+        sel, list(sel.values()), reqs, cfg_tight, catalog, params_tight,
+        pricing_mode="zeta", zeta_options=opts,
+    )
+    assert len(res_tight.intents) == 3
+    assert find_interflight_conflict(list(res_tight.intents.values()), cfg_tight, ()) is None
+    assert res_tight.diagnostics["coloring_methods"].get("milp_oct", 0) >= 1
+    assert res_tight.diagnostics["stage0"]["level_counts"].get("mid", 0) >= 1
+
+    # With ground-delay headroom, Stage 2 Zeta* downward nudge cuts total 3D cost strictly below Stage 0.
+    params_flex = ColGenParams(solver="highs", cell_capacity=2, ground_pad_capacity=1, max_air_overrun_hops=4)
+    res_flex = lift_2d_schedule_to_3d(
+        sel, list(sel.values()), reqs, cfg, catalog, params_flex,
+        pricing_mode="zeta", zeta_options=opts,
+    )
+    assert len(res_flex.intents) == 3
+    assert find_interflight_conflict(list(res_flex.intents.values()), cfg, ()) is None
+    assert res_flex.diagnostics["final"]["total_3d_cost"] < res_flex.diagnostics["stage0"]["total_3d_cost"]

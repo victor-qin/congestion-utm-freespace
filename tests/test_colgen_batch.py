@@ -643,3 +643,54 @@ def test_run_batch_plans_round_trip_warm_start_and_rejects_air_hold():
         progress=False,
     )
     assert ws_res.verified and len(ws_res.accepted) == 2
+
+
+@pytest.mark.parametrize("k", [2, 3, 4])
+def test_run_batch_unified_2d_lifted_3d_across_levels(k: int) -> None:
+    """sim.run files verified 3D intents from unified 2D cap=k solves when n_levels == k."""
+    from dataclasses import replace
+
+    from freespace_sim.planner import hexgrid as hg
+
+    sim_module = importlib.import_module("freespace_sim.sim")
+    levels = tuple(80.0 + 15.0 * j for j in range(k))
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=levels,
+        airspace_ceiling_m=max(125.0, levels[-1] + 20.0),
+        corridor_height_m=14.0,
+        max_ground_delay_s=32.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    rad = hg.circumradius(cfg)
+
+    def _pt(q: int, r: int):
+        x, y = hg.hex_center(q, r, rad)
+        return vec(x, y, 0.0)
+
+    cross_paths = [((-3, 0), (3, 0)), ((0, -3), (0, 3)), ((-3, 3), (3, -3)), ((3, 0), (-3, 0))]
+    reqs = [FlightRequest(i + 1, _pt(o[0], o[1]), _pt(d[0], d[1]), 0.0) for i, (o, d) in enumerate(cross_paths[:k])]
+    params = ColGenParams(
+        solver="highs",
+        cell_capacity=k,
+        ground_pad_capacity=1,
+        max_air_overrun_hops=2,
+        warm_start_planner="astar" if k == 3 else None,
+    )
+    res = sim_module.run(cfg, requests=reqs, planner_name="colgen", planner_params=params, progress=False)
+    assert res.verified and len(res.accepted) == k
+    assert res.planner_stats is not None
+    assert res.planner_stats["collision_audit_mode"] == "unified_2d_lifted_3d"
+    assert res.planner_stats["lift_3d"]["k_levels"] == k
+
+    # Pure 2D mode (len(flight_levels_m) == 1 with cell_capacity > 1) stays rejected in sim.run.
+    if k == 3:
+        with pytest.raises(NotImplementedError, match="requires cell_capacity=1"):
+            sim_module.run(
+                replace(cfg, flight_levels_m=(80.0,)),
+                requests=reqs,
+                planner_name="colgen",
+                planner_params=params,
+                progress=False,
+            )

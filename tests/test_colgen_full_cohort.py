@@ -1084,3 +1084,83 @@ def test_colgen_full_cohort_cell_capacity_3_audit_and_sequence_forwarding(tmp_pa
         "customer_endpoint_cell": 1,
         "enroute_cell": 0,
     }
+
+
+def test_full_cohort_unified_2d_lifted_3d_dp_and_zeta(tmp_path: Path) -> None:
+    """colgen_full_cohort runs unified 2D cap=3 + 3-level 3D lift on dp and zeta with full 3D audit."""
+    from freespace_sim.planner import hexgrid as hg
+
+    cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(80.0, 95.0, 110.0),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        max_ground_delay_s=64.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    radius = hg.circumradius(cfg)
+
+    def pt(q: int, r: int) -> list[float]:
+        x, y = hg.hex_center(q, r, radius)
+        return [x, y, 0.0]
+
+    payload = {
+        "config": {
+            "planner": "colgen",
+            "flight_levels_m": [80.0, 95.0, 110.0],
+            "airspace_ceiling_m": 125.0,
+            "corridor_height_m": 14.0,
+            "cost_altitude_change_per_s": 2.0,
+            "region_center_latlon": [32.9, -97.04],
+            "region_size_m": [12000.0, 12000.0],
+            "max_ground_delay_s": 64.0,
+            "terminal_airspace_always_active": True,
+            "fixed_exit_lanes": True,
+        },
+        "static_terminals": [],
+        "params": {
+            "solver": "highs",
+            "time_limit_s": 20.0,
+            "ip_time_limit_s": 3.0,
+            "ip_reserve_s": 2.0,
+        },
+        "requests": [
+            {"flight_id": 1, "origin": pt(-3, 0), "dest": pt(3, 0), "t_request": 0.0, "t_departure": 0.0, "origin_terminal": None, "dest_terminal": None, "uss_id": "u0"},
+            {"flight_id": 2, "origin": pt(0, -3), "dest": pt(0, 3), "t_request": 0.0, "t_departure": 0.0, "origin_terminal": None, "dest_terminal": None, "uss_id": "u0"},
+            {"flight_id": 3, "origin": pt(-3, 3), "dest": pt(3, -3), "t_request": 0.0, "t_departure": 0.0, "origin_terminal": None, "dest_terminal": None, "uss_id": "u0"},
+        ],
+    }
+    inp = tmp_path / "cross3_lift.json"
+    inp.write_text(json.dumps(payload))
+    for arm in ("dp", "zeta"):
+        out = tmp_path / f"cross3_lift_{arm}.json"
+        argv = [
+            "--input", str(inp),
+            "--out", str(out),
+            "--pricing", arm,
+            "--workers", "0",
+            "--memory-limit-gib", "16",
+            "--cell-capacity", "3",
+            "--config", "flight_levels_m=[80.0,95.0,110.0]",
+            "--param", "solver=highs",
+            "--param", "max_air_overrun_hops=4",
+        ]
+        if arm == "zeta":
+            argv.extend([
+                "--zeta-option", "compiled_loop=False",
+                "--zeta-option", "compiled_history=False",
+                "--zeta-option", "compiled_route_coverage=False",
+                "--zeta-option", "native_state_index=False",
+            ])
+        cohort.main(argv)
+        report = json.loads(out.read_text())
+        audit = report["audit"]
+        assert audit["served"] == 3 and audit["denied"] == 0
+        assert audit["collision_audit_mode"] == "unified_2d_lifted_3d"
+        assert audit["violated_rows"] == 0
+        assert audit["collision_pair"] is None
+        assert audit["sector_2d_diagnostics"]["lift_3d"]["k_levels"] == 3
+        cc = audit["cost_components"]
+        recomp = cc["ground_cost"] + cc["hold_cost"] + cc["detour_cost"] + cc["altitude_cost"] + cc["denial_cost"]
+        assert audit["objective_cost_recomputed"] == pytest.approx(recomp, abs=1e-6)

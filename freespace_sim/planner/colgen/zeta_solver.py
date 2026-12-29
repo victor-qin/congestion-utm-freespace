@@ -393,12 +393,19 @@ def _solve_zeta(
     # The memory cap only ever tightens a caller's limits; options travel with the
     # graph definitions, so pool workers and serial pricing share the same caps.
     options = tighten_zeta_options(options, params.zeta_search_memory_bytes)
+    from .lift_3d import (
+        is_unified_3d_lift,
+        lift_2d_schedule_to_3d,
+        project_fixed_claims_to_2d,
+    )
+
+    cfg_full = cfg
+    fixed_claims_full = tuple(frozenset(claims) for claims in fixed_claims)
+    unified_3d = is_unified_3d_lift(cfg_full, params)
+    if unified_3d:
+        cfg = replace(cfg_full, flight_levels_m=(cfg_full.flight_levels_m[0],))
+        fixed_claims = project_fixed_claims_to_2d(fixed_claims_full, cfg_full.n_levels)
     model = cost_model(cfg, params)
-    if params.cell_capacity > 1 and cfg.n_levels != 1:
-        raise ValueError(
-            "cell_capacity > 1 requires a single nominal flight level "
-            "(len(cfg.flight_levels_m) == 1)"
-        )
     catalog = _terminal_catalog(ordered, static_terms, cfg)
     row_index = RowIndex(
         cell_capacity=params.cell_capacity,
@@ -888,15 +895,61 @@ def _solve_zeta(
     audit_started = time.monotonic()
     if not master.is_claim_feasible(incumbent):
         raise RuntimeError("selected Zeta schedule overloads a reservation row")
-    intents = {flight_id: graphs[flight_id].intent(column) for flight_id, column in incumbent.items()}
-    if any(not intent.accepted for intent in intents.values()):
-        raise RuntimeError("selected Zeta route failed final translation")
-    use_2d_audit = params.cell_capacity > 1 or params.ground_pad_capacity > 1
-    conflict = (
-        _static_wall_conflict(list(intents.values()), cfg, catalog.entries)
-        if use_2d_audit
-        else find_interflight_conflict(list(intents.values()), cfg, catalog.entries)
+    sector_diagnostics = _sector_capacity_diagnostics(
+        incumbent, fixed_loads, params, n_levels=cfg_full.n_levels
     )
+    ip_bound = master.last_ip_bound
+    ip_cost_lower = (
+        None if ip_bound is None or not math.isfinite(ip_bound)
+        else len(flight_ids) * params.M - ip_bound
+    )
+    restricted_ip_gap = (
+        None if ip_bound is None or not math.isfinite(ip_bound)
+        else (
+            _relative_revenue_gap(ip_bound, master.objective_of(incumbent))
+            if params.gap_metric == "revenue"
+            else _relative_cost_gap(
+                len(flight_ids) * params.M - master.objective_of(incumbent), ip_cost_lower
+            )
+        )
+    )
+    use_2d_audit = (not unified_3d) and (
+        params.cell_capacity > 1 or params.ground_pad_capacity > 1
+    )
+    if unified_3d:
+        lift_res = lift_2d_schedule_to_3d(
+            incumbent,
+            master.columns,
+            ordered,
+            cfg_full,
+            catalog,
+            params,
+            pricing_mode="zeta",
+            zeta_options=options,
+            fixed_claims_3d=fixed_claims_full,
+            deadline=deadline,
+        )
+        incumbent = lift_res.columns
+        intents = lift_res.intents
+        sector_diagnostics["collision_audit_mode"] = "unified_2d_lifted_3d"
+        sector_diagnostics["lift_3d"] = lift_res.diagnostics
+        conflict = find_interflight_conflict(list(intents.values()), cfg_full, catalog.entries)
+        cost = (
+            math.fsum(col.delay_s for col in incumbent.values())
+            + (len(flight_ids) - len(incumbent)) * params.M
+        )
+        final_master_obj = len(flight_ids) * params.M - cost
+    else:
+        intents = {flight_id: graphs[flight_id].intent(column) for flight_id, column in incumbent.items()}
+        if any(not intent.accepted for intent in intents.values()):
+            raise RuntimeError("selected Zeta route failed final translation")
+        conflict = (
+            _static_wall_conflict(list(intents.values()), cfg, catalog.entries)
+            if use_2d_audit
+            else find_interflight_conflict(list(intents.values()), cfg, catalog.entries)
+        )
+        final_master_obj = master.objective_of(incumbent)
+        cost = len(flight_ids) * params.M - final_master_obj
     if conflict is not None:
         raise RuntimeError(f"selected Zeta reservations collide: {conflict}")
     audit_s = time.monotonic() - audit_started
@@ -910,26 +963,9 @@ def _solve_zeta(
         real_dual_lp_s = time.monotonic() - diagnostic_started
         if real_dual_lp is not None:
             lp_objective = real_dual_lp.objective
-    cost = len(flight_ids) * params.M - master.objective_of(incumbent)
     lower = max(0.0, len(flight_ids) * params.M - global_upper)
     if lower > cost + 1e-5:
         raise RuntimeError("global pricing bound exceeds the feasible schedule cost")
-    ip_bound = master.last_ip_bound
-    ip_cost_lower = (
-        None if ip_bound is None or not math.isfinite(ip_bound)
-        else len(flight_ids) * params.M - ip_bound
-    )
-    restricted_ip_gap = (
-        None if ip_bound is None or not math.isfinite(ip_bound)
-        else (
-            _relative_revenue_gap(ip_bound, master.objective_of(incumbent))
-            if params.gap_metric == "revenue"
-            else _relative_cost_gap(cost, ip_cost_lower)
-        )
-    )
-    sector_diagnostics = _sector_capacity_diagnostics(
-        incumbent, fixed_loads, params, n_levels=cfg.n_levels
-    )
     total_elapsed_s = time.monotonic() - started
     stats: dict[str, Any] = {
         "termination_reason": termination,
@@ -945,11 +981,11 @@ def _solve_zeta(
         "global_bound_valid": True,
         "global_cost_lower_bound": lower,
         "global_integer_gap": (
-            _relative_revenue_gap(global_upper, master.objective_of(incumbent))
+            _relative_revenue_gap(global_upper, final_master_obj)
             if params.gap_metric == "revenue" else _relative_cost_gap(cost, lower)
         ),
         "global_integer_gap_cost": _relative_cost_gap(cost, lower),
-        "global_integer_gap_revenue": _relative_revenue_gap(global_upper, master.objective_of(incumbent)),
+        "global_integer_gap_revenue": _relative_revenue_gap(global_upper, final_master_obj),
         "gap_metric": params.gap_metric,
         "lp_cost": None if lp_objective is None else len(flight_ids) * params.M - lp_objective,
         "objective_cost": cost,
@@ -1073,7 +1109,11 @@ def _solve_zeta(
              "full configured radius" if options.connection_mode == "full" else
              "restricted connection graph only") +
             (
-                f"; 2D sector row capacity (cell_capacity={params.cell_capacity}, "
+                f"; unified 2D sector capacity (cell_capacity={params.cell_capacity}, "
+                f"ground_pad_capacity={params.ground_pad_capacity}) lifted to "
+                f"{cfg_full.n_levels}-level 3D"
+                if unified_3d
+                else f"; 2D sector row capacity (cell_capacity={params.cell_capacity}, "
                 f"ground_pad_capacity={params.ground_pad_capacity}, height assignment deferred)"
                 if use_2d_audit
                 else ""

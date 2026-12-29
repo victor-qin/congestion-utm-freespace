@@ -251,6 +251,10 @@ class ColGenResult:
     # final IP and repair) and returned with its own, unselected duals (see `_real_dual_lp`).
     # ``None`` with the rule off, when no budget remained, or when that LP failed.
     real_dual_lp: BackendLpResult | None = None
+    # Lifted 3D OperationalIntents when unified 2D + post-hoc 3D lift runs
+    # (``cell_capacity > 1`` and ``len(cfg.flight_levels_m) == cell_capacity``).
+    # ``None`` on standard 3D or pure 2D sector solves.
+    intents: dict[int, OperationalIntent] | None = None
 
 
 def _fixed_loads(fixed_claims: Sequence[frozenset[RowKey]]) -> dict[RowKey, int]:
@@ -1220,6 +1224,132 @@ def _greedy_dsatur_with_unspill(
     return colors
 
 
+def _color_component_bipartite_bfs(
+    core_nodes: list[int],
+    core_adj: dict[int, set[int]],
+) -> tuple[bool, dict[int, int]]:
+    """Test exact 2-colorability (bipartiteness) on ``core_nodes`` in ``O(|V| + |E|)`` via BFS.
+
+    Each bipartite component is oriented so the larger side takes color ``0`` (more flights
+    on the lowest cruise level).
+
+    Parameters
+    ------------
+    - core_nodes (list[int]): vertices in the component to test.
+    - core_adj (dict[int, set[int]]): induced undirected adjacency lists over ``core_nodes``.
+
+    Return
+    --------
+    - output (tuple[bool, dict[int, int]]): ``(is_bipartite, colors)``; ``colors`` is empty
+      when an odd cycle is found.
+    """
+    colors: dict[int, int] = {}
+    for start in sorted(core_nodes):
+        if start in colors:
+            continue
+        side_0: list[int] = [start]
+        side_1: list[int] = []
+        colors[start] = 0
+        queue = collections.deque((start,))
+        while queue:
+            u = queue.popleft()
+            next_c = 1 - colors[u]
+            for w in core_adj[u]:
+                existing = colors.get(w)
+                if existing is None:
+                    colors[w] = next_c
+                    (side_0 if next_c == 0 else side_1).append(w)
+                    queue.append(w)
+                elif existing != next_c:
+                    return False, {}
+        if len(side_1) > len(side_0):
+            for v in side_0:
+                colors[v] = 1
+            for v in side_1:
+                colors[v] = 0
+    return True, colors
+
+
+def _odd_cycle_transversal_colors(
+    core_nodes: list[int],
+    core_adj: dict[int, set[int]],
+    *,
+    max_nodes: int = 200,
+    time_limit_s: float = 1.0,
+) -> dict[int, int] | None:
+    """Compute a minimum-spill partial 2-coloring via exact Odd Cycle Transversal MILP.
+
+    Parameters
+    ------------
+    - core_nodes (list[int]): vertices of an unbipartite component.
+    - core_adj (dict[int, set[int]]): induced undirected adjacency lists over ``core_nodes``.
+    - max_nodes (int): upper cap on component size before falling back to greedy unspill.
+    - time_limit_s (float): solver wall-clock cap passed to HiGHS.
+
+    Return
+    --------
+    - output (dict[int, int] | None): partial coloring mapping vertices to ``{0, 1, -1}``
+      (``-1`` marks spilled flights), or ``None`` when capped or no incumbent is found.
+    """
+    n = len(core_nodes)
+    if n == 0 or n > max_nodes:
+        return None
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import csc_matrix
+
+    pos = {v: i for i, v in enumerate(core_nodes)}
+    edges = [(pos[u], pos[w]) for u in core_nodes for w in core_adj[u] if w > u]
+    n_vars = 3 * n
+    # Variable layout: [x_{i,0} (0..n-1), x_{i,1} (n..2n-1), y_i (2n..3n-1)].
+    c_obj = np.zeros(n_vars, dtype=float)
+    spill_penalty = float(n + 1)
+    c_obj[n : 2 * n] = 1.0
+    c_obj[2 * n :] = spill_penalty
+
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+    lb: list[float] = []
+    ub: list[float] = []
+    r_idx = 0
+    for i in range(n):
+        rows.extend((r_idx, r_idx, r_idx))
+        cols.extend((i, n + i, 2 * n + i))
+        vals.extend((1.0, 1.0, 1.0))
+        lb.append(1.0)
+        ub.append(1.0)
+        r_idx += 1
+    for i, j in edges:
+        for color in (0, 1):
+            offset = color * n
+            rows.extend((r_idx, r_idx))
+            cols.extend((offset + i, offset + j))
+            vals.extend((1.0, 1.0))
+            lb.append(-np.inf)
+            ub.append(1.0)
+            r_idx += 1
+    mat = csc_matrix((vals, (rows, cols)), shape=(r_idx, n_vars))
+    res = milp(
+        c=c_obj,
+        integrality=np.ones(n_vars, dtype=np.uint8),
+        bounds=Bounds(0.0, 1.0),
+        constraints=LinearConstraint(mat, np.asarray(lb), np.asarray(ub)),
+        options={"disp": False, "presolve": True, "time_limit": time_limit_s},
+    )
+    if res.x is None or not np.all(np.isfinite(res.x)):
+        return None
+    sol = np.rint(np.clip(res.x, 0.0, 1.0))
+    colors: dict[int, int] = {}
+    for i, v in enumerate(core_nodes):
+        if sol[2 * n + i] > 0.5:
+            colors[v] = -1
+        elif sol[i] > 0.5:
+            colors[v] = 0
+        else:
+            colors[v] = 1
+    return colors
+
+
 def _sector_capacity_diagnostics(
     selection: Mapping[int, Column],
     fixed_loads: Mapping[RowKey, int],
@@ -1295,6 +1425,7 @@ def _sector_capacity_diagnostics(
                     int(lv): int(cnt) for lv, cnt in sorted(level_counts.items())
                 },
             },
+            "lift_3d": None,
         }
 
     # Track first claimant lazily so single-occupant rows never allocate 1-element lists.
@@ -1415,6 +1546,21 @@ def _sector_capacity_diagnostics(
             if k == 1:
                 comp_verdicts.append(False)
                 core_colors = _greedy_dsatur_with_unspill(core, core_adj, k)
+            elif k == 2:
+                bipartite, bip_colors = _color_component_bipartite_bfs(core, core_adj)
+                if bipartite:
+                    comp_verdicts.append(True)
+                    core_colors = bip_colors
+                else:
+                    if 3 > max_clique_lb and _has_clique(core, core_adj, 3):
+                        max_clique_lb = 3
+                    comp_verdicts.append(False)
+                    oct_colors = _odd_cycle_transversal_colors(core, core_adj)
+                    core_colors = (
+                        oct_colors
+                        if oct_colors is not None
+                        else _greedy_dsatur_with_unspill(core, core_adj, k)
+                    )
             elif _has_clique(core, core_adj, k + 1):
                 if k + 1 > max_clique_lb:
                     max_clique_lb = k + 1
@@ -1479,6 +1625,7 @@ def _sector_capacity_diagnostics(
                 int(lv): int(cnt) for lv, cnt in sorted(level_counts.items())
             },
         },
+        "lift_3d": None,
     }
 
 
@@ -1907,11 +2054,18 @@ class ColGenSolver:
         flight_ids = tuple(request.flight_id for request in ordered_requests)
         if len(set(flight_ids)) != len(flight_ids):
             raise ValueError("colgen requests must have unique flight_id values")
-        if params.cell_capacity > 1 and cfg.n_levels != 1:
-            raise ValueError(
-                "cell_capacity > 1 requires a single nominal flight level "
-                "(len(cfg.flight_levels_m) == 1)"
-            )
+        from .lift_3d import (
+            is_unified_3d_lift,
+            lift_2d_schedule_to_3d,
+            project_fixed_claims_to_2d,
+        )
+
+        cfg_full = cfg
+        fixed_claims_full = tuple(frozenset(claims) for claims in fixed_claims)
+        unified_3d = is_unified_3d_lift(cfg_full, params)
+        if unified_3d:
+            cfg = replace(cfg_full, flight_levels_m=(cfg_full.flight_levels_m[0],))
+            fixed_claims = project_fixed_claims_to_2d(fixed_claims_full, cfg_full.n_levels)
         if params.initial_routes == "astar" and seed_columns:
             raise ValueError("initial_routes='astar' cannot combine with seed_columns")
 
@@ -3345,6 +3499,32 @@ class ColGenSolver:
 
         incumbent = dict(sorted(incumbent.items()))
         _assert_claim_feasible(incumbent, committed_loads, row_index)
+        sector_diagnostics = _sector_capacity_diagnostics(
+            incumbent, committed_loads, params, n_levels=cfg_full.n_levels
+        )
+        lifted_intents: dict[int, OperationalIntent] | None = None
+        if unified_3d and incumbent:
+            lift_res = lift_2d_schedule_to_3d(
+                incumbent,
+                master.columns,
+                ordered_requests,
+                cfg_full,
+                static_catalog,
+                params,
+                pricing_mode="dp",
+                fixed_claims_3d=fixed_claims_full,
+                deadline=deadline,
+            )
+            incumbent = lift_res.columns
+            lifted_intents = lift_res.intents
+            sector_diagnostics["collision_audit_mode"] = "unified_2d_lifted_3d"
+            sector_diagnostics["lift_3d"] = lift_res.diagnostics
+            unplaced_3d = set(lift_res.diagnostics.get("unplaced_flight_ids", ()))
+            if unplaced_3d:
+                search_exhausted_flights.update(unplaced_3d)
+        elif unified_3d:
+            lifted_intents = {}
+            sector_diagnostics["collision_audit_mode"] = "unified_2d_lifted_3d"
         denied = tuple(flight_id for flight_id in flight_ids if flight_id not in incumbent)
         # Every truncated exit, by whatever mechanism: a flight the solve did not place is
         # then a compute-cap artifact, not the optimizer's verdict that no plan exists.
@@ -3380,9 +3560,6 @@ class ColGenSolver:
             real_dual_lp_started = time.monotonic()
             real_dual_lp, real_dual_lp_status = _real_dual_lp(master, deadline)
             real_dual_lp_s = time.monotonic() - real_dual_lp_started
-        sector_diagnostics = _sector_capacity_diagnostics(
-            incumbent, committed_loads, params, n_levels=cfg.n_levels
-        )
         elapsed_s = time.monotonic() - started
         arc_stats: Counter[str] = Counter()
         for graph in graphs.values():
@@ -3617,7 +3794,12 @@ class ColGenSolver:
             "time_limit_overrun_s": max(0.0, elapsed_s - params.time_limit_s),
             "elapsed_s": elapsed_s,
         }
-        return ColGenResult(columns=incumbent, stats=stats, real_dual_lp=real_dual_lp)
+        return ColGenResult(
+            columns=incumbent,
+            stats=stats,
+            real_dual_lp=real_dual_lp,
+            intents=lifted_intents,
+        )
 
 
 __all__ = ["ColGenResult", "ColGenSolver"]

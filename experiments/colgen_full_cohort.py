@@ -1202,11 +1202,21 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     if (
         param_overrides.get("cell_capacity", 1) > 1
         and "flight_levels_m" in config_overrides
-        and len(config_overrides["flight_levels_m"]) != 1
+        and len(config_overrides["flight_levels_m"]) not in (1, param_overrides["cell_capacity"])
     ):
         raise SystemExit(
             "cell_capacity > 1 requires a single nominal flight level "
-            "(len(cfg.flight_levels_m) == 1)"
+            "(len(cfg.flight_levels_m) == 1) or len(cfg.flight_levels_m) == cell_capacity"
+        )
+    if (
+        param_overrides.get("cell_capacity", 1) > 1
+        and "flight_levels_m" in config_overrides
+        and len(config_overrides["flight_levels_m"]) == param_overrides["cell_capacity"]
+        and param_overrides.get("ground_pad_capacity", 1) != 1
+    ):
+        raise SystemExit(
+            "unified 2D + 3D lift (len(cfg.flight_levels_m) == cell_capacity) "
+            "requires ground_pad_capacity=1"
         )
     _mark("option_imports_resolved")
     if len(arms) > 1:
@@ -1249,10 +1259,19 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         raise SystemExit(
             "--zeta-seed zeta_fcfs requires cell_capacity=1 and ground_pad_capacity=1"
         )
-    if params.cell_capacity > 1 and cfg.n_levels != 1:
+    if params.cell_capacity > 1 and cfg.n_levels not in (1, params.cell_capacity):
         raise SystemExit(
             "cell_capacity > 1 requires a single nominal flight level "
-            "(len(cfg.flight_levels_m) == 1)"
+            "(len(cfg.flight_levels_m) == 1) or len(cfg.flight_levels_m) == cell_capacity"
+        )
+    if (
+        params.cell_capacity > 1
+        and cfg.n_levels == params.cell_capacity
+        and params.ground_pad_capacity != 1
+    ):
+        raise SystemExit(
+            "unified 2D + 3D lift (len(cfg.flight_levels_m) == cell_capacity) "
+            "requires ground_pad_capacity=1"
         )
     # The Zeta solver requires both flags to agree; the ColGenParams one is the single knob.
     options = (ZetaOptions(**{**ZETA_DEFAULTS, **zeta_overrides,
@@ -1389,13 +1408,19 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
 
     audit_started = time.monotonic()
     by_id = {request.flight_id: request for request in requests}
-    intents = (dict(result.intents) if args.pricing == "zeta" else
+    result_intents = getattr(result, "intents", None)
+    intents = (dict(result_intents) if result_intents is not None else
                {fid: column_to_intent(column, by_id[fid], cfg)
                 for fid, column in result.columns.items()})
     selected_cols = getattr(result, "columns", {}) or {}
     audit_catalog = terminal_catalog(requests, terms, cfg)
     audit_terms = audit_catalog.entries
-    use_2d_audit = effective_params.cell_capacity > 1 or effective_params.ground_pad_capacity > 1
+    use_lifted_3d = (
+        effective_params.cell_capacity > 1 and cfg.n_levels == effective_params.cell_capacity
+    )
+    use_2d_audit = (not use_lifted_3d) and (
+        effective_params.cell_capacity > 1 or effective_params.ground_pad_capacity > 1
+    )
     conflict = (
         _static_wall_conflict(list(intents.values()), cfg, audit_terms)
         if use_2d_audit
@@ -1408,14 +1433,22 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     detour_s = math.fsum(intent.air_detour_m / cfg.nominal_speed_mps for intent in intents.values())
     from freespace_sim.planner.route_cost import evaluate_cost
 
-    altitude_s = math.fsum(
-        level_altitude_s(cfg, col.level, legs=2 if col.is_round_trip else 1)
-        for col in selected_cols.values()
-    )
-    level_counts = {
-        str(cfg.flight_levels_m[lvl]): int(cnt)
-        for lvl, cnt in sorted(Counter(col.level for col in selected_cols.values()).items())
-    }
+    if use_lifted_3d:
+        from freespace_sim.planner.colgen.lift_3d import _intent_excess_alt_s, _intent_level_info
+
+        altitude_s = math.fsum(_intent_excess_alt_s(intent, cfg) for intent in intents.values())
+        lbl_counts = Counter(_intent_level_info(intent, cfg)[0] for intent in intents.values())
+        ordered_lbls = [f"{lz:g}m" for lz in cfg.flight_levels_m] + ["mid"]
+        level_counts = {lbl: int(lbl_counts[lbl]) for lbl in ordered_lbls if lbl_counts[lbl]}
+    else:
+        altitude_s = math.fsum(
+            level_altitude_s(cfg, col.level, legs=2 if col.is_round_trip else 1)
+            for col in selected_cols.values()
+        )
+        level_counts = {
+            str(cfg.flight_levels_m[lvl]): int(cnt)
+            for lvl, cnt in sorted(Counter(col.level for col in selected_cols.values()).items())
+        }
     master_obj = getattr(result, "master", None) if args.pricing == "zeta" else dp_last_master
     if master_obj is not None:
         violated_rows = len(master_obj.violated_claim_rows(selected_cols))
@@ -1440,6 +1473,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
             "cell_row_occupancy_histogram": stats_src["cell_row_occupancy_histogram"],
             "ground_pad_peak_occupancy": stats_src["ground_pad_peak_occupancy"],
             "static_level_coloring": stats_src["static_level_coloring"],
+            "lift_3d": stats_src.get("lift_3d"),
         }
     else:
         sector_2d = _sector_capacity_diagnostics(
@@ -1451,10 +1485,11 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     primary_audit_s = time.monotonic() - audit_started
     primary_entry_to_audit_s = time.monotonic() - entry_started
     primary_peak_rss = peak_rss_bytes()
+    cfg_lp_audit = replace(cfg, flight_levels_m=(cfg.flight_levels_m[0],)) if use_lifted_3d else cfg
     lp_vertex_integrality = _audit_lp_vertex_cdf(
         master_obj,
         requests=requests,
-        cfg=cfg,
+        cfg=cfg_lp_audit,
         pricing=args.pricing,
         zeta_options=options,
     )

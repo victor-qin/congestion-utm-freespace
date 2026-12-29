@@ -3899,3 +3899,149 @@ def test_colgen_solver_unified_2d_cap3_and_k4_coloring_diagnostic() -> None:
     )
     assert hold_res.stats["selected_flights"] == 1
     assert hold_res.stats["ground_pad_peak_occupancy"] == 2
+
+
+@pytest.mark.parametrize("k", [2, 3, 4, 5])
+def test_unified_2d_lifted_3d_and_k_coloring_diagnostics(k: int) -> None:
+    """Unified 2D cap=k lifts cleanly to k-level 3D intents; k=2 uses exact BFS/OCT diagnostics."""
+    from freespace_sim.geometry import CylinderSpec
+    from freespace_sim.verify import find_interflight_conflict
+
+    if k == 2:
+        # Bipartite C4 is 2-colorable (0 spill); odd C5 with row peak 2 needs exact 1-flight OCT spill.
+        c4_rows = [(1, 2, 1), (2, 3, 2), (3, 4, 3), (4, 1, 4)]
+        c4_claims: dict[int, set[RowKey]] = {i: set() for i in range(1, 5)}
+        for u, v, st in c4_rows:
+            rk = RowKey.cell(0, 0, 0, st)
+            c4_claims[u].add(rk)
+            c4_claims[v].add(rk)
+        c4_diag = solver_module._sector_capacity_diagnostics(
+            {i: _synthetic_column(i, 0.0, frozenset(c4_claims[i])) for i in range(1, 5)},
+            {},
+            _params(cell_capacity=2),
+        )
+        assert c4_diag["static_level_coloring"]["cell_claim_graph_colorable"] is True
+        assert c4_diag["static_level_coloring"]["dynamic_level_change_flights"] == 0
+
+        c5_rows = [(1, 2, 1), (2, 3, 2), (3, 4, 3), (4, 5, 4), (5, 1, 5)]
+        c5_claims: dict[int, set[RowKey]] = {i: set() for i in range(1, 6)}
+        for u, v, st in c5_rows:
+            rk = RowKey.cell(0, 0, 0, st)
+            c5_claims[u].add(rk)
+            c5_claims[v].add(rk)
+        c5_diag = solver_module._sector_capacity_diagnostics(
+            {i: _synthetic_column(i, 0.0, frozenset(c5_claims[i])) for i in range(1, 6)},
+            {},
+            _params(cell_capacity=2),
+        )
+        assert c5_diag["cell_row_peak_occupancy"] == 2
+        assert c5_diag["static_level_coloring"]["cell_claim_graph_colorable"] is False
+        assert c5_diag["static_level_coloring"]["static_level_flights"] == 4
+        assert c5_diag["static_level_coloring"]["dynamic_level_change_flights"] == 1
+
+    # K_{k+1} clique diagnostic where every row has peak load 2 <= k.
+    clique_claims: dict[int, set[RowKey]] = {i: set() for i in range(1, k + 2)}
+    step = 1
+    for i in range(1, k + 2):
+        for j in range(i + 1, k + 2):
+            rk = RowKey.cell(0, 0, 0, step)
+            clique_claims[i].add(rk)
+            clique_claims[j].add(rk)
+            step += 1
+    k_diag = solver_module._sector_capacity_diagnostics(
+        {i: _synthetic_column(i, 0.0, frozenset(clique_claims[i])) for i in range(1, k + 2)},
+        {},
+        _params(cell_capacity=k),
+    )
+    sc = k_diag["static_level_coloring"]
+    assert sc["k_levels"] == k
+    assert sc["cell_claim_graph_colorable"] is False
+    assert sc["max_clique_lower_bound"] == k + 1
+    assert sc["dynamic_level_change_flights"] == 1
+
+    # Unified 2D cap=k + post-hoc k-level 3D lift on crossing flights + customer pad overflight.
+    levels = tuple(80.0 + 15.0 * j for j in range(k))
+    cfg = _cfg(
+        flight_levels_m=levels,
+        airspace_ceiling_m=max(125.0, levels[-1] + 20.0),
+        corridor_height_m=14.0,
+        max_ground_delay_s=32.0,
+        cost_altitude_change_per_s=2.0,
+        hover_radius_m=10.0,
+        hover_time_s=16.0,
+    )
+    cross_paths = [
+        ((-3, 0), (3, 0)),
+        ((0, -3), (0, 3)),
+        ((-3, 3), (3, -3)),
+        ((3, 0), (-3, 0)),
+        ((0, 3), (0, -3)),
+    ]
+    reqs = [_request(i + 1, o, d, cfg) for i, (o, d) in enumerate(cross_paths[:k])]
+    res = ColGenSolver().solve(
+        reqs,
+        cfg,
+        (),
+        _params(solver="highs", cell_capacity=k, ground_pad_capacity=1, max_air_overrun_hops=2),
+    )
+    assert res.stats["selected_flights"] == k
+    assert res.stats["collision_audit_mode"] == "unified_2d_lifted_3d"
+    assert res.stats["lift_3d"] is not None
+    assert res.stats["lift_3d"]["k_levels"] == k
+    assert res.stats["lift_3d"]["customer_hover_capped"] is True
+    assert res.intents is not None and len(res.intents) == k
+    assert find_interflight_conflict(list(res.intents.values()), cfg, ()) is None
+    # Every untagged customer takeoff cylinder must be capped at z_endpoint + corridor_height_m / 2.
+    for intent in res.intents.values():
+        assert intent.volumes and isinstance(intent.volumes[0].shape, CylinderSpec)
+        z0 = float(intent.centerline[0][0][2])
+        assert intent.volumes[0].shape.z_hi == pytest.approx(z0 + cfg.corridor_height_m / 2.0)
+
+    # ground_pad_capacity > 1 must be rejected for unified 3D lift.
+    with pytest.raises(ValueError, match="ground_pad_capacity=1"):
+        ColGenSolver().solve(
+            reqs,
+            cfg,
+            (),
+            _params(solver="highs", cell_capacity=k, ground_pad_capacity=2),
+        )
+
+
+def test_unified_2d_lifted_3d_handles_customer_overflight_and_fixed_level_claims() -> None:
+    """Overflights climb above capped customer pads, and fixed 3D claims keep multiplicity."""
+    from freespace_sim.planner.colgen.lift_3d import project_fixed_claims_to_2d
+    from freespace_sim.verify import find_interflight_conflict
+
+    cfg = _cfg(
+        flight_levels_m=(80.0, 95.0),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        max_ground_delay_s=0.0,
+        cost_altitude_change_per_s=2.0,
+        hover_radius_m=10.0,
+        hover_time_s=16.0,
+    )
+    # Flight 1 departs customer pad (0, 0); Flight 2 crosses directly overhead at t=0.
+    reqs = [
+        _request(1, (0, 0), (4, 0), cfg),
+        _request(2, (-2, 0), (2, 0), cfg),
+    ]
+    res = ColGenSolver().solve(
+        reqs,
+        cfg,
+        (),
+        _params(solver="highs", cell_capacity=2, ground_pad_capacity=1, max_air_overrun_hops=0),
+    )
+    assert res.stats["selected_flights"] == 2
+    assert res.intents is not None
+    assert find_interflight_conflict(list(res.intents.values()), cfg, ()) is None
+    assert res.columns[1].level == 0
+    assert res.columns[2].level == 1
+
+    # Projecting two distinct levels at the same (q, r, step) preserves multiplicity 2.
+    proj = project_fixed_claims_to_2d(
+        [frozenset({RowKey.cell(0, 0, 0, 5), RowKey.cell(0, 0, 1, 5)})], n_levels=2
+    )
+    assert sum(1 for s in proj for r in s if r == RowKey.cell(0, 0, 0, 5)) == 2
+    with pytest.raises(ValueError, match="outside"):
+        project_fixed_claims_to_2d([frozenset({RowKey.cell(0, 0, 2, 5)})], n_levels=2)

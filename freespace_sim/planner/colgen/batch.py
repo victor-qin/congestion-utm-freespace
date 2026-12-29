@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import logging
 import time
 
@@ -125,9 +126,14 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
     from freespace_sim.planner.colgen.objective import cost_model
 
     started = time.monotonic()
+    cfg_ws = (
+        replace(cfg, flight_levels_m=(cfg.flight_levels_m[0],))
+        if params.cell_capacity > 1 and cfg.n_levels == params.cell_capacity
+        else cfg
+    )
     # Merge request-only terminals with `static_terms` the same way `ColGenSolver.solve` does,
     # so A* sees every permanent wall enforced during translation and pricing.
-    catalog = terminal_catalog(requests, static_terms, cfg)
+    catalog = terminal_catalog(requests, static_terms, cfg_ws)
     # `static_terminals` is handed over rather than left to `sim.run` to re-derive, and this
     # is a correctness requirement.  That derivation is not a function of the requests: from
     # a demand model it is every PLACED hub, from a bare request list only the hubs a flight
@@ -136,7 +142,7 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
     # pass seeding it -- A* then routes through walls colgen enforces, and the columns
     # carrying those routes are rejected in translation and counted as drops.
     seeded = sim.run(
-        cfg,
+        cfg_ws,
         requests=list(requests),
         planner_name=planner,
         progress=False,
@@ -154,7 +160,7 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
         if request.flight_id not in accepted:
             continue
         try:
-            graphs[request.flight_id] = build_flight_graph(request, cfg, catalog, params)
+            graphs[request.flight_id] = build_flight_graph(request, cfg_ws, catalog, params)
         except FlightGraphInfeasible:
             # The main solve reports this request's denial; other seeds remain useful.
             continue
@@ -179,7 +185,7 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
         for terminal_id, capacity in graph.terminal_capacities.items():
             row_index.register_terminal(terminal_id, capacity)
     seed_columns, stats = warm_start_module.build(
-        accepted, graphs, cfg, cost_model(cfg, params), row_index,
+        accepted, graphs, cfg_ws, cost_model(cfg_ws, params), row_index,
         max_shift=params.warm_start_max_shift_steps,
         require_joint_feasibility=(params.seed_nominal_routes
                                    or params.warm_start_max_shift_steps > 0),
@@ -310,11 +316,15 @@ def run_batch(
             )
 
     batch_params = params if params is not None else ColGenParams()
-    if batch_params.cell_capacity > 1 or batch_params.ground_pad_capacity > 1:
+    if batch_params.ground_pad_capacity > 1 or (
+        batch_params.cell_capacity > 1 and cfg.n_levels != batch_params.cell_capacity
+    ):
         raise NotImplementedError(
-            "sim.run colgen batch filing commits single-level 3D volumes to DSS and requires "
-            "cell_capacity=1 and ground_pad_capacity=1; call ColGenSolver.solve, solve_zeta, or "
-            "experiments.colgen_full_cohort for 2D multi-capacity sectors"
+            "sim.run colgen batch filing commits 3D volumes to DSS and requires "
+            "cell_capacity=1 and ground_pad_capacity=1 (or unified 2D + 3D lift with "
+            "len(cfg.flight_levels_m) == cell_capacity and ground_pad_capacity=1); call "
+            "ColGenSolver.solve, solve_zeta, or experiments.colgen_full_cohort for pure 2D "
+            "multi-capacity sectors"
         )
     if batch_params.pricing_device == "gpu" and cfg.n_levels != 1:
         raise NotImplementedError(
@@ -529,7 +539,12 @@ def run_batch(
                 solve_time_s=solve_share,
             )
         else:
-            intent = column_to_intent(column, request, cfg, solve_share_s=solve_share)
+            lifted = result.intents.get(request.flight_id) if result.intents is not None else None
+            intent = (
+                replace(lifted, solve_time_s=solve_share)
+                if lifted is not None
+                else column_to_intent(column, request, cfg, solve_share_s=solve_share)
+            )
 
         _warn_if_terminal_dropped(request, intent)
         was_accepted = intent.accepted

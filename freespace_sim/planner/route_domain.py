@@ -258,6 +258,56 @@ class StaticTerminalCatalog:
         return type(self), (self._entries, self._cfg)
 
 
+def terminal_catalog(
+    requests: Any,
+    static_terms: Any,
+    cfg: SimConfig,
+) -> StaticTerminalCatalog:
+    """Build a complete permanent-terminal catalog merging static and request endpoint metadata.
+
+    Parameters
+    ------------
+    - requests (Sequence[FlightRequest]): flights whose endpoint metadata is authoritative.
+    - static_terms (StaticTerminalCatalog | Iterable[tuple[Sequence[float], Terminal]]):
+      additional permanent terminals or an existing catalog built for ``cfg``.
+    - cfg (SimConfig): geometry shared with route builders and post-solve audits.
+
+    Return
+    --------
+    - output (StaticTerminalCatalog): frozen complete permanent-terminal catalog.
+    """
+    if isinstance(static_terms, StaticTerminalCatalog):
+        if static_terms._cfg != cfg:
+            raise ValueError("static terminal catalog was built for a different SimConfig")
+        supplied = list(static_terms.entries)
+    else:
+        supplied = list(static_terms)
+    for request in requests:
+        for point, raw in (
+            (request.origin, request.origin_terminal),
+            (request.dest, request.dest_terminal),
+        ):
+            terminal = as_terminal(raw)
+            if terminal is not None:
+                supplied.append((point, terminal))
+    entries: dict[Hashable, tuple[tuple[float, ...], Terminal]] = {}
+    for point, raw in supplied:
+        terminal = as_terminal(raw)
+        if terminal is None:
+            raise ValueError("permanent terminal metadata cannot be None")
+        xyz = tuple(float(v) for v in point)
+        if len(xyz) not in {2, 3}:
+            raise ValueError("static terminal centers must have two or three coordinates")
+        if len(xyz) == 2:
+            xyz = (*xyz, float(cfg.ground_level_m))
+        entry = (xyz, terminal)
+        previous = entries.get(terminal.id)
+        if previous is not None and previous != entry:
+            raise ValueError(f"inconsistent geometry or metadata for terminal {terminal.id!r}")
+        entries[terminal.id] = entry
+    return StaticTerminalCatalog(entries.values(), cfg)
+
+
 class _ForeignTerminalCells(AbstractSet[Cell]):
     """Per-flight view over shared terminal-cell membership by terminal id."""
 
@@ -418,7 +468,9 @@ def _snapshot_request(
 class RowKey(tuple):
     """Tuple-compatible key for one capacity row.
 
-    Cell rows are ``("cell", q, r, level, step)`` and have capacity one.  Terminal
+    Cell rows are ``("cell", q, r, level, step)`` and take ``cell_capacity`` for
+    airspace levels (``level >= 0``) or ``ground_pad_capacity`` for customer ground-pad
+    dwell rows (``level < 0``), both defaulting to one on :class:`RowIndex`.  Terminal
     rows are ``("term", terminal_id, step)`` and take their capacity from a
     :class:`RowIndex` terminal registration.  Subclassing :class:`tuple` deliberately
     preserves equality, hashing, unpacking, and serialization compatibility with the
@@ -518,7 +570,7 @@ class RowKey(tuple):
 
 
 class RowIndex:
-    """Intern row keys to dense integer ids and own terminal row capacities.
+    """Intern row keys to dense integer ids and own cell, ground-pad, and terminal capacities.
 
     Unknown terminal capacity is an error rather than an implicit capacity-one fallback: the
     ledger's pad authority uses ``Terminal.capacity``, and silently substituting one would change
@@ -526,26 +578,77 @@ class RowIndex:
     asking for such a row's capacity.
     """
 
+    _cell_capacity: int = 1
+    _ground_pad_capacity: int = 1
+
     def __init__(
         self,
         terminal_capacities: Mapping[Hashable, int] | None = None,
+        *,
+        cell_capacity: int = 1,
+        ground_pad_capacity: int = 1,
     ) -> None:
-        """Create an empty row-key intern table, pre-registering any terminal capacities.
+        """Create an empty row-key intern table with configurable cell and terminal capacities.
 
         Parameters
         ------------
         - terminal_capacities (Mapping[Hashable, int] | None): terminal id -> pad count to
           register up front, or ``None`` for none.
+        - cell_capacity (int): capacity of airspace cell rows (``level >= 0``); default ``1``.
+        - ground_pad_capacity (int): capacity of customer ground-pad rows (``level < 0``);
+          default ``1``.
 
         Return
         --------
-        - output (None): initializes the intern maps and the terminal-capacity registry.
+        - output (None): initializes the intern maps and capacity settings.
         """
+        for name, raw_cap in (
+            ("cell_capacity", cell_capacity),
+            ("ground_pad_capacity", ground_pad_capacity),
+        ):
+            if isinstance(raw_cap, bool):
+                raise TypeError(f"{name} must be an integer")
+            try:
+                cap = operator.index(raw_cap)
+            except TypeError as exc:
+                raise TypeError(f"{name} must be an integer") from exc
+            if cap < 1 or cap > 2_147_483_647:
+                raise ValueError(f"{name} must be in [1, 2147483647], got {cap}")
+            setattr(self, f"_{name}", cap)
         self._key_to_index: dict[RowKey, int] = {}
         self._index_to_key: list[RowKey] = []
         self._terminal_capacities: dict[Hashable, int] = {}
         for terminal_id, capacity in (terminal_capacities or {}).items():
             self.register_terminal(terminal_id, capacity)
+
+    def __setstate__(self, state: Any) -> None:
+        """Restore unpickled state, supporting slotted subclasses and legacy archives."""
+        dict_state: Any = state
+        slot_state: Any = None
+        if (
+            isinstance(state, tuple)
+            and len(state) == 2
+            and (state[0] is None or isinstance(state[0], dict))
+            and (state[1] is None or isinstance(state[1], dict))
+        ):
+            dict_state, slot_state = state
+        if isinstance(dict_state, dict):
+            self.__dict__.update(dict_state)
+        if isinstance(slot_state, dict):
+            for key, value in slot_state.items():
+                setattr(self, key, value)
+        self.__dict__.setdefault("_cell_capacity", 1)
+        self.__dict__.setdefault("_ground_pad_capacity", 1)
+
+    @property
+    def cell_capacity(self) -> int:
+        """Capacity assigned to airspace cell rows (``level >= 0``)."""
+        return self._cell_capacity
+
+    @property
+    def ground_pad_capacity(self) -> int:
+        """Capacity assigned to customer ground-pad rows (``level < 0``)."""
+        return self._ground_pad_capacity
 
     def register_terminal(
         self,
@@ -649,7 +752,7 @@ class RowIndex:
         return self._index_to_key[dense_id]
 
     def cap(self, key_or_index: RowKey | tuple[Any, ...] | int) -> int:
-        """Return the row's capacity: one for a cell row, the registered pad count for a terminal.
+        """Return the row's capacity: configured cell/ground-pad capacity or terminal pad count.
 
         Parameters
         ------------
@@ -657,8 +760,10 @@ class RowIndex:
 
         Return
         --------
-        - output (int): the capacity; raises ``KeyError`` if a terminal row's capacity was never
-          registered.
+        - output (int): ``cell_capacity`` for airspace cell rows (``level >= 0``),
+          ``ground_pad_capacity`` for customer ground-pad rows (``level < 0``), or the
+          registered pad count for terminal rows. Raises ``KeyError`` if a terminal row's
+          capacity was never registered.
         """
         if isinstance(key_or_index, (RowKey, tuple, list)):
             key = key_or_index if isinstance(key_or_index, RowKey) else RowKey(key_or_index)
@@ -669,7 +774,11 @@ class RowIndex:
                 raise TypeError("capacity expects a row key or integral row index") from exc
             key = self.key(dense_id)
         if key.kind == "cell":
-            return 1
+            return (
+                self._ground_pad_capacity
+                if tuple.__getitem__(key, 3) < 0
+                else self._cell_capacity
+            )
         terminal_id = key.terminal_id
         try:
             return self._terminal_capacities[terminal_id]
@@ -2199,6 +2308,8 @@ def build_flight_graph(
     )
     ground_pad_rows = bool(
         _ground_pad_rows
+        or getattr(params, "cell_capacity", 1) > 1
+        or getattr(params, "ground_pad_capacity", 1) > 1
         or req.return_to_origin
         or req.parked_since_s is not None
         or req.pad_hold_after_s > 0.0

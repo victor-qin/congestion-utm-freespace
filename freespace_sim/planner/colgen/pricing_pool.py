@@ -1692,6 +1692,7 @@ class PricingPool:
     def __init__(
         self, requests, cfg: SimConfig, params: ColGenParams, catalog,
         *, forbidden_rows: AbstractSet[RowKey] = frozenset(),
+        ground_pad_rows: bool = False,
     ) -> None:
         """Assign every request its initial worker and prepare an unstarted pool.
 
@@ -1705,6 +1706,8 @@ class PricingPool:
         - params (ColGenParams): supplies ``n_pricing_workers`` (must be >= 1) and chunksize.
         - catalog (StaticTerminalCatalog): the shared wall catalogue, forwarded to workers.
         - forbidden_rows (AbstractSet[RowKey]): fixed-claim walls saturated for the solve.
+        - ground_pad_rows (bool): force ``level = -1`` customer ground-pad rows on every worker
+          (needed when fixed claims leave a pad partially occupied or capacities differ).
 
         Return
         --------
@@ -1717,7 +1720,10 @@ class PricingPool:
         self._catalog = catalog
         self._forbidden_rows = frozenset(forbidden_rows)
         self._ground_pad_rows = bool(
-            any(row.kind == "cell" and row.level == -1 for row in self._forbidden_rows)
+            ground_pad_rows
+            or params.cell_capacity > 1
+            or params.ground_pad_capacity > 1
+            or any(row.kind == "cell" and row.level == -1 for row in self._forbidden_rows)
             or any(
                 request.return_to_origin
                 or request.parked_since_s is not None

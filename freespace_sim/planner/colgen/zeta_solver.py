@@ -13,7 +13,7 @@ from time import perf_counter as _perf_counter
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Hashable
+from typing import Any
 
 import numpy as np
 
@@ -21,7 +21,14 @@ from ...config import SimConfig
 from ...types import FlightRequest, OperationalIntent, Terminal, as_terminal
 from ...verify import find_interflight_conflict
 from .master import BackendLpResult, BackendTimeout, RestrictedMaster
-from .network import FlightGraphInfeasible, RowIndex, RowKey, StaticTerminalCatalog, build_flight_graph
+from .network import (
+    FlightGraphInfeasible,
+    RowIndex,
+    RowKey,
+    StaticTerminalCatalog,
+    build_flight_graph,
+    terminal_catalog,
+)
 from .objective import cost_model
 from .params import ColGenParams
 from .solver import (
@@ -30,7 +37,9 @@ from .solver import (
     _real_dual_lp,
     _relative_cost_gap,
     _relative_revenue_gap,
+    _sector_capacity_diagnostics,
     _select_pricing_duals,
+    _static_wall_conflict,
 )
 from .translate import Column
 from .worker_hosts import pool_host_counts
@@ -72,40 +81,8 @@ def _terminal_catalog(
     static_terms: Iterable[tuple[Sequence[float], Terminal]],
     cfg: SimConfig,
 ) -> StaticTerminalCatalog:
-    """Include every endpoint terminal in permanent protection, rejecting disagreement.
-
-    Parameters
-    ------------
-    - requests (Sequence[FlightRequest]): flights whose endpoint metadata is authoritative.
-    - static_terms (Iterable[tuple[Sequence[float], Terminal]]): additional permanent terminals.
-    - cfg (SimConfig): geometry shared with the route builders.
-
-    Return
-    --------
-    - output (StaticTerminalCatalog): frozen complete permanent-terminal catalogue.
-    """
-    entries: dict[Hashable, tuple[tuple[float, ...], Terminal]] = {}
-    supplied = list(static_terms)
-    for request in requests:
-        for point, raw in (
-            (request.origin, request.origin_terminal),
-            (request.dest, request.dest_terminal),
-        ):
-            terminal = as_terminal(raw)
-            if terminal is not None:
-                supplied.append((point, terminal))
-    for point, raw in supplied:
-        terminal = as_terminal(raw)
-        if terminal is None:
-            raise ValueError("permanent terminal metadata cannot be None")
-        xyz = tuple(float(v) for v in point)
-        xyz = (*xyz, cfg.ground_level_m) if len(xyz) == 2 else xyz
-        entry = xyz, terminal
-        previous = entries.get(terminal.id)
-        if previous is not None and previous != entry:
-            raise ValueError(f"inconsistent geometry or metadata for terminal {terminal.id!r}")
-        entries[terminal.id] = entry
-    return StaticTerminalCatalog(entries.values(), cfg)
+    """Include every endpoint terminal in permanent protection, rejecting disagreement."""
+    return terminal_catalog(requests, static_terms, cfg)
 
 
 def _keep_incumbent(
@@ -417,11 +394,25 @@ def _solve_zeta(
     # graph definitions, so pool workers and serial pricing share the same caps.
     options = tighten_zeta_options(options, params.zeta_search_memory_bytes)
     model = cost_model(cfg, params)
+    if params.cell_capacity > 1 and cfg.n_levels != 1:
+        raise ValueError(
+            "cell_capacity > 1 requires a single nominal flight level "
+            "(len(cfg.flight_levels_m) == 1)"
+        )
     catalog = _terminal_catalog(ordered, static_terms, cfg)
-    row_index = RowIndex()
+    row_index = RowIndex(
+        cell_capacity=params.cell_capacity,
+        ground_pad_capacity=params.ground_pad_capacity,
+    )
     for _point, terminal in catalog.entries:
         row_index.register_terminal(terminal)
     fixed_loads = Counter(row for claims in fixed_claims for row in frozenset(claims))
+    for row, load in fixed_loads.items():
+        if load > row_index.cap(row):
+            raise ValueError(
+                f"fixed claims already exceed capacity at {tuple(row)!r}: "
+                f"load {load} > capacity {row_index.cap(row)}"
+            )
     master = RestrictedMaster(flight_ids, row_index, params, fixed_loads=fixed_loads)
     use_min_norm = (
         master.backend_name == "gurobi" and not params.min_price_duals
@@ -431,8 +422,11 @@ def _solve_zeta(
     dual_rule = "min_norm" if use_min_norm else None
     _check_dual_rule_backend(dual_rule, master.backend_name)
     forbidden = frozenset(row for row, load in fixed_loads.items() if load >= row_index.cap(row))
-    use_ground_pad_rows = any(req.return_to_origin for req in ordered) or any(
-        row[0] == "cell" and row[3] == -1 for row in fixed_loads
+    use_ground_pad_rows = (
+        params.cell_capacity > 1
+        or params.ground_pad_capacity > 1
+        or any(req.return_to_origin for req in ordered)
+        or any(row[0] == "cell" and row[3] == -1 for row in fixed_loads)
     )
     graphs: dict[int, ZetaGraph] = {}
     infeasible: dict[int, str] = {}
@@ -897,7 +891,12 @@ def _solve_zeta(
     intents = {flight_id: graphs[flight_id].intent(column) for flight_id, column in incumbent.items()}
     if any(not intent.accepted for intent in intents.values()):
         raise RuntimeError("selected Zeta route failed final translation")
-    conflict = find_interflight_conflict(list(intents.values()), cfg, catalog.entries)
+    use_2d_audit = params.cell_capacity > 1 or params.ground_pad_capacity > 1
+    conflict = (
+        _static_wall_conflict(list(intents.values()), cfg, catalog.entries)
+        if use_2d_audit
+        else find_interflight_conflict(list(intents.values()), cfg, catalog.entries)
+    )
     if conflict is not None:
         raise RuntimeError(f"selected Zeta reservations collide: {conflict}")
     audit_s = time.monotonic() - audit_started
@@ -928,6 +927,10 @@ def _solve_zeta(
             else _relative_cost_gap(cost, ip_cost_lower)
         )
     )
+    sector_diagnostics = _sector_capacity_diagnostics(
+        incumbent, fixed_loads, params, n_levels=cfg.n_levels
+    )
+    total_elapsed_s = time.monotonic() - started
     stats: dict[str, Any] = {
         "termination_reason": termination,
         "pricing_search_complete": complete,
@@ -1026,7 +1029,7 @@ def _solve_zeta(
         "insertion_wall_s": insertion_s,
         "final_ip_wall_s": final_ip_s,
         "audit_wall_s": audit_s,
-        "elapsed_s": time.monotonic() - started,
+        "elapsed_s": total_elapsed_s,
         "ip_status": master.last_ip_status,
         "ip_optimal": master.last_ip_optimal,
         "ip_setup_s": master.last_ip_setup_s,
@@ -1035,6 +1038,7 @@ def _solve_zeta(
         "restricted_ip_cost_lower_bound": ip_cost_lower,
         "collision_pair": conflict,
         "violated_rows": 0,
+        **sector_diagnostics,
         "seed_rule": "all base-step lane-pair shortest variants; primary departure ladder",
         "timing_rule": ("nearest speed-feasible arrival grid; nominal fallback"
                         if options.arrival_snap_s else "nominal-speed horizontal segments"),
@@ -1067,7 +1071,13 @@ def _solve_zeta(
             ("configured connection graph union fixed supplied seed pool"
              if options.seed_validation_radius_m is not None else
              "full configured radius" if options.connection_mode == "full" else
-             "restricted connection graph only")
+             "restricted connection graph only") +
+            (
+                f"; 2D sector row capacity (cell_capacity={params.cell_capacity}, "
+                f"ground_pad_capacity={params.ground_pad_capacity}, height assignment deferred)"
+                if use_2d_audit
+                else ""
+            )
         ),
         "seed_validation_radius_m": options.seed_validation_radius_m,
         "pricing_backend": options.backend,

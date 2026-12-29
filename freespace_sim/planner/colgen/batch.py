@@ -119,12 +119,15 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
     from freespace_sim.planner.colgen.network import (
         FlightGraphInfeasible,
         RowIndex,
-        StaticTerminalCatalog,
         build_flight_graph,
+        terminal_catalog,
     )
     from freespace_sim.planner.colgen.objective import cost_model
 
     started = time.monotonic()
+    # Merge request-only terminals with `static_terms` the same way `ColGenSolver.solve` does,
+    # so A* sees every permanent wall enforced during translation and pricing.
+    catalog = terminal_catalog(requests, static_terms, cfg)
     # `static_terminals` is handed over rather than left to `sim.run` to re-derive, and this
     # is a correctness requirement.  That derivation is not a function of the requests: from
     # a demand model it is every PLACED hub, from a bare request list only the hubs a flight
@@ -137,7 +140,7 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
         requests=list(requests),
         planner_name=planner,
         progress=False,
-        static_terminals=list(static_terms),
+        static_terminals=list(catalog.entries),
     )
     accepted = {
         intent.request.flight_id: intent for intent in seeded.intents if intent.accepted
@@ -146,7 +149,6 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
         raise RuntimeError(
             f"warm_start_planner={planner!r} accepted no flights; there is nothing to seed"
         )
-    catalog = StaticTerminalCatalog(list(static_terms), cfg)
     graphs = {}
     for request in requests:
         if request.flight_id not in accepted:
@@ -168,7 +170,11 @@ def _build_warm_start(requests, cfg: SimConfig, static_terms, params: ColGenPara
     # `terminal_airspace_always_active`, which puts every terminal in `static_terms` -- an
     # invariant enforced three frames away.  Registering the graphs' own terminals too costs
     # nothing and removes the dependency on it.
-    row_index = RowIndex({terminal.id: terminal.capacity for _c, terminal in catalog.entries})
+    row_index = RowIndex(
+        {terminal.id: terminal.capacity for _c, terminal in catalog.entries},
+        cell_capacity=params.cell_capacity,
+        ground_pad_capacity=params.ground_pad_capacity,
+    )
     for graph in graphs.values():
         for terminal_id, capacity in graph.terminal_capacities.items():
             row_index.register_terminal(terminal_id, capacity)
@@ -304,6 +310,12 @@ def run_batch(
             )
 
     batch_params = params if params is not None else ColGenParams()
+    if batch_params.cell_capacity > 1 or batch_params.ground_pad_capacity > 1:
+        raise NotImplementedError(
+            "sim.run colgen batch filing commits single-level 3D volumes to DSS and requires "
+            "cell_capacity=1 and ground_pad_capacity=1; call ColGenSolver.solve, solve_zeta, or "
+            "experiments.colgen_full_cohort for 2D multi-capacity sectors"
+        )
     if batch_params.pricing_device == "gpu" and cfg.n_levels != 1:
         raise NotImplementedError(
             "GPU colgen pricing currently supports a single flight level; "

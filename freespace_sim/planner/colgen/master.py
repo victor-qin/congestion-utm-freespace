@@ -1366,11 +1366,12 @@ class RestrictedMaster:
         # one column per flight is ever selected. Tracking that lets the final IP materialize
         # the bindable rows up front instead of discovering them one selection at a time.
         #
-        # NOT `dict[RowKey, set[int]]`: a set per row is prohibitive at pool scale. A cap-1
-        # row only needs the FIRST flight that claimed it -- a second distinct one promotes
-        # it -- and both trackers drop their entry on promotion, so the memory is transient.
+        # NOT `dict[RowKey, set[int]]`: a set per row is prohibitive at pool scale. Store the
+        # FIRST flight in `_row_first_flight` for every `headroom >= 1` row; cap-1 rows promote
+        # on the second distinct flight, and `headroom > 1` rows promote into `_row_flight_sets`
+        # only when a second distinct flight arrives. Both trackers drop their entry on promotion.
         self._row_first_flight: dict[RowKey, int] = {}
-        self._row_flight_sets: dict[RowKey, set[int]] = {}   # cap > 1 rows only (terminals)
+        self._row_flight_sets: dict[RowKey, set[int]] = {}   # headroom > 1 rows with >=2 flights
         self._bindable: set[RowKey] = set()
         # A row whose committed load already fills it binds on its first claimant, and no
         # column-driven update would ever see it, so seed those here.
@@ -1457,20 +1458,23 @@ class RestrictedMaster:
         if column.flight_id not in self.flight_ids:
             raise KeyError(f"column belongs to unknown flight {column.flight_id}")
         claims = column.claims
-        term_caps = (
-            self.row_index._terminal_capacities
-            if (type(self.row_index) is RowIndex and "cap" not in self.row_index.__dict__)
-            else None
-        )
+        fast_row_index = type(self.row_index) is RowIndex and "cap" not in self.row_index.__dict__
+        term_caps = self.row_index._terminal_capacities if fast_row_index else None
+        cell_cap = self.row_index._cell_capacity if fast_row_index else 1
+        ground_pad_cap = self.row_index._ground_pad_capacity if fast_row_index else 1
         capacities: set[int] = set()
         normalized_claims: frozenset[RowKey] | None = None
         if type(claims) is frozenset and term_caps is not None:
             has_cell_cap = False
+            has_ground_cap = False
             for row in claims:
                 if type(row) is not RowKey:
                     break
                 if row[0] == "cell":
-                    has_cell_cap = True
+                    if row[3] < 0:
+                        has_ground_cap = True
+                    else:
+                        has_cell_cap = True
                 elif row[0] == "term":
                     cap = term_caps.get(row[1])
                     if cap is None:
@@ -1481,7 +1485,9 @@ class RestrictedMaster:
             else:
                 normalized_claims = claims
                 if has_cell_cap:
-                    capacities.add(1)
+                    capacities.add(cell_cap)
+                if has_ground_cap:
+                    capacities.add(ground_pad_cap)
         if normalized_claims is None:
             normalized_claims = frozenset(
                 row if isinstance(row, RowKey) else RowKey(row) for row in claims
@@ -1553,8 +1559,14 @@ class RestrictedMaster:
             bucket = columns_by_row.get(row)
             if bucket is None:
                 row_cap = (
-                    (1 if row[0] == "cell" else term_caps[row[1]])
-                    if term_caps is not None and row[0] in ("cell", "term") and (row[0] == "cell" or row[1] in term_caps)
+                    (
+                        (ground_pad_cap if row[3] < 0 else cell_cap)
+                        if row[0] == "cell"
+                        else term_caps[row[1]]
+                    )
+                    if term_caps is not None
+                    and row[0] in ("cell", "term")
+                    and (row[0] == "cell" or row[1] in term_caps)
                     else self.row_index.cap(row)
                 )
                 rid = len(csr_row_caps)
@@ -1582,13 +1594,18 @@ class RestrictedMaster:
                     del row_first_flight[row]
             else:
                 seen = row_flight_sets.get(row)
-                if seen is None:
-                    row_flight_sets[row] = {fid}
-                else:
+                if seen is not None:
                     seen.add(fid)
                     if len(seen) > headroom:
                         bindable.add(row)
                         del row_flight_sets[row]
+                else:
+                    first = row_first_flight.get(row)
+                    if first is None:
+                        row_first_flight[row] = fid
+                    elif first != fid:
+                        del row_first_flight[row]
+                        row_flight_sets[row] = {first, fid}
         self._csr_nnz = write_pos
         self._csr_offsets.append(write_pos)
         self._col_flight_idx.append(self._flight_to_idx[fid])

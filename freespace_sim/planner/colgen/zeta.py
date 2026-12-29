@@ -11,7 +11,7 @@ from ...volumes import column_dwell_s
 from ..zeta.model import Route, SearchSettings
 from ..zeta.search import ZetaGraph as RouteGraph, ZetaOptions as ZetaOptions, search
 from .network import FlightGraph, RowIndex, RowKey
-from .objective import CostModel, cost_model
+from .objective import CostModel, cost_model, evaluate_cost, level_altitude_s
 from .params import ColGenParams
 from .translate import Column
 from .zeta_round_trip import RoundTripZetaState, price_round_trip_zeta
@@ -151,6 +151,7 @@ class ZetaGraph(RouteGraph):
         self.__dict__.update(rt.out_graph.__dict__)
         self._round_trip = rt
         self.fg = fg
+        self.active_levels = tuple(range(len(fg.levels)))
         self.endpoint_validator = endpoint_validator
         self._rt_topology_built = False
 
@@ -329,7 +330,7 @@ def can_shift_column_steps(
     vol_idx = 1
     stamp_exact = True
     for idx in range(n_edges):
-        parts = graph.parts(path[idx], path[idx + 1], idx == 0, idx + 1 == n_edges)
+        parts = graph.parts(path[idx], path[idx + 1], idx == 0, idx + 1 == n_edges, base_col.level)
         if parts is None:
             return False
         nsub = len(parts)
@@ -462,10 +463,12 @@ def synthesize_shifted_columns(
             claims = shift_claims_fast(anchor_col.claims, delta)
             if not claims.isdisjoint(forbidden_rows):
                 continue
-            delay_s = model.evaluate(
+            delay_s = evaluate_cost(
+                model,
                 ground_s=(dep - base_step) * dt,
                 air_hold_s=air_hold_s,
                 air_detour_s=air_detour_s,
+                altitude_s=level_altitude_s(graph.cfg, anchor_col.level),
             )
             col = Column(
                 anchor_col.flight_id,

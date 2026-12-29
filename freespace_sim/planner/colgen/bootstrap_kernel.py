@@ -232,9 +232,11 @@ def goal_directed_bootstrap(
                  else dp_prepare.prepare_forbidden(forbidden_rows, fg, rows, topology))
     if forbidden.n_unmapped:
         return decline("unmapped forbidden rows")
-    destinations = pricing._destination_options(fg)
+    fg_level = fg.for_level(topology.level)
+    destinations = pricing._destination_options(fg_level)
     certify = pricing._sink_certifier(
         fg, duals, pi_f, cfg, benefit, forbidden_rows, model, deadline=deadline,
+        level=topology.level,
     )
     offsets = duals.offsets
     recent_depth = max(2, offsets[1] - offsets[0])
@@ -246,95 +248,106 @@ def goal_directed_bootstrap(
     recent = np.empty(recent_depth, np.int32)
     other = np.empty(recent_depth, np.int32)
     control = np.array([0, 1, 0, 0, 0], np.int64)
-    for root in order:
-        pricing._check_deadline(deadline)
-        if control[0] >= max_labels:
-            break
-        departure = int(variants.departure_step[root])
-        lane_raw = int(variants.lane_idx[root])
-        lane = None if lane_raw < 0 else lane_raw
-        cell_id = int(variants.cell[root])
-        start = int(variants.start_step[root])
-        # Variants already priced these exact endpoint/visit unions. Their paid CSR
-        # omits zero rows; fsum of the retained rows has the same exact value.
-        paid_class = int(variants.paid_class[root])
-        paid_arrays = (
-            variants.paid_start[paid_class:paid_class + 2],
-            variants.paid_cell, variants.paid_step, variants.paid_value,
-        )
-        delay_bounds, _ = envelopes._delay_envelope(departure, lane)
-        delay = np.asarray(delay_bounds, dtype=np.float64)
-        distance = int(topology.hex_remaining[cell_id])
-        destination = np.zeros(len(delay), np.float64)
-        # Triangle inequality gives hops + remaining >= the root's hex distance.
-        # Filling smaller totals would build endpoint claims the oracle never asks for.
-        for total in range(max(1, distance), len(delay)):
+    try:
+        for root in order:
             pricing._check_deadline(deadline)
-            destination[total] = envelopes._destination_cost(start + total, total)
-        initial_paid = float(variants.start_dual_cost[root])
-        if not math.isfinite(initial_paid) or np.isnan(delay).any() or np.isnan(destination).any():
-            return decline("unsupported nonfinite priority arithmetic")
-        total = max(1, distance)
-        bound = (math.inf if total >= len(delay)
-                 else float(delay[total]) + max(initial_paid, destination[total]))
-        frontier = List.empty_list(_QUEUE_ITEM)
-        frontier.append((bound, distance, int(control[2]), 0, False))
-        control[2] += 1
-        control[1] = 1
-        labels[0][0], labels[1][0], labels[2][0] = cell_id, -1, 0
-        labels[3][0], labels[4][0], labels[5][0] = initial_paid, -1, -1
-        states = Dict.empty(types.uint64, types.int64)
-        screen_enabled = incumbent is not None and model.air_weight >= 0.0 and all(
-            math.isfinite(value) for value in
-            (benefit, pi_f, duals.max_negative_credit, incumbent[0], model.air_weight)
-        )
-        max_root_hops = min(fg.max_step - start, fg.max_air_hops)
-        if screen_enabled and len(delay) <= max_root_hops:
-            # A mutable envelope may have frozen its prefix against a stronger cutoff
-            # before being rewound. Revalidate the original delay-only stopping test.
-            # Delay bounds are nondecreasing in total hops (constant when folding is
-            # not exact), so this also covers every later omitted hop.
-            omitted_delay = envelopes.delay_lower_bound(departure, lane, len(delay), 0)
-            omitted_bound = benefit - pi_f - omitted_delay + duals.max_negative_credit
-            screen_enabled = omitted_bound < incumbent[0] - RECOMPUTE_EPS
-        screen = (
-            np.zeros(1, np.int32), np.array([len(delay)], np.int32),
-            np.array([0.0 if incumbent is None else incumbent[0]], np.float64),
-            np.array([int(screen_enabled)], np.int32),
-            np.array([benefit, pi_f, duals.max_negative_credit], np.float64),
-        )
-        limits = (start, fg.max_step, fg.max_air_hops, offsets[1] - offsets[0], recent_depth,
-                  int(bool(fg.static_walls and fg.origin_terminal is not None)),
-                  int(max_labels), offsets[0], offsets[1], int(bool(topology.turn_below_90)))
-        while True:
-            pricing._check_deadline(deadline)
-            status, label = _advance(
-                frontier, states, control, labels,
-                (topology.arc_start, topology.arc_target, topology.arc_roles,
-                 topology.hex_remaining, topology.dest_mask, topology.cell_q, topology.cell_r),
-                (packed.cell_series, packed.series_first, packed.series_start, packed.series_prefix),
-                paid_arrays, (forbidden.bits, rows.n_steps, rows.step0), limits,
-                delay, destination, screen, partials, recent, other,
-            )
-            if status == _DECLINED:
-                return decline("native arithmetic or arena limit")
-            if status == _DONE:
+            if control[0] >= max_labels:
                 break
-            if status == _YIELD:
-                continue
-            path = []
-            cursor = label
-            while cursor >= 0:
-                index = labels[0][cursor]
-                path.append((int(topology.cell_q[index]), int(topology.cell_r[index])))
-                cursor = labels[1][cursor]
-            path = tuple(reversed(path))
-            for dest_lane in destinations[path[-1]]:
-                candidate = certify(incumbent, departure, lane, dest_lane,
-                                    start + int(labels[2][label]), path)
-                if candidate is not None:
-                    return completed(candidate, int(control[0]))
-    return completed(incumbent, int(control[0]))
+            departure = int(variants.departure_step[root])
+            lane_raw = int(variants.lane_idx[root])
+            lane = None if lane_raw < 0 else lane_raw
+            cell_id = int(variants.cell[root])
+            start = int(variants.start_step[root])
+            # Variants already priced these exact endpoint/visit unions. Their paid CSR
+            # omits zero rows; fsum of the retained rows has the same exact value.
+            paid_class = int(variants.paid_class[root])
+            paid_arrays = (
+                variants.paid_start[paid_class:paid_class + 2],
+                variants.paid_cell, variants.paid_step, variants.paid_value,
+            )
+            delay_bounds, _ = envelopes._delay_envelope(departure, lane)
+            delay = np.asarray(delay_bounds, dtype=np.float64)
+            distance = int(topology.hex_remaining[cell_id])
+            destination = np.zeros(len(delay), np.float64)
+            # Triangle inequality gives hops + remaining >= the root's hex distance.
+            # Filling smaller totals would build endpoint claims the oracle never asks for.
+            for total in range(max(1, distance), len(delay)):
+                pricing._check_deadline(deadline)
+                destination[total] = envelopes._destination_cost(start + total, total)
+            initial_paid = float(variants.start_dual_cost[root])
+            if not math.isfinite(initial_paid) or np.isnan(delay).any() or np.isnan(destination).any():
+                return decline("unsupported nonfinite priority arithmetic")
+            total = max(1, distance)
+            bound = (math.inf if total >= len(delay)
+                     else float(delay[total]) + max(initial_paid, destination[total]))
+            frontier = List.empty_list(_QUEUE_ITEM)
+            frontier.append((bound, distance, int(control[2]), 0, False))
+            control[2] += 1
+            control[1] = 1
+            labels[0][0], labels[1][0], labels[2][0] = cell_id, -1, 0
+            labels[3][0], labels[4][0], labels[5][0] = initial_paid, -1, -1
+            states = Dict.empty(types.uint64, types.int64)
+            screen_enabled = incumbent is not None and model.air_weight >= 0.0 and all(
+                math.isfinite(value) for value in
+                (benefit, pi_f, duals.max_negative_credit, incumbent[0], model.air_weight)
+            )
+            max_root_hops = min(fg.max_step - start, fg.max_air_hops)
+            if screen_enabled and len(delay) <= max_root_hops:
+                # A mutable envelope may have frozen its prefix against a stronger cutoff
+                # before being rewound. Revalidate the original delay-only stopping test.
+                # Delay bounds are nondecreasing in total hops (constant when folding is
+                # not exact), so this also covers every later omitted hop.
+                omitted_delay = envelopes.delay_lower_bound(departure, lane, len(delay), 0)
+                omitted_bound = benefit - pi_f - omitted_delay + duals.max_negative_credit
+                screen_enabled = omitted_bound < incumbent[0] - RECOMPUTE_EPS
+            screen = (
+                np.zeros(1, np.int32), np.array([len(delay)], np.int32),
+                np.array([0.0 if incumbent is None else incumbent[0]], np.float64),
+                np.array([int(screen_enabled)], np.int32),
+                np.array([benefit, pi_f, duals.max_negative_credit], np.float64),
+            )
+            limits = (start, fg.max_step, fg.max_air_hops, offsets[1] - offsets[0], recent_depth,
+                      int(bool(fg.static_walls and fg.origin_terminal is not None)),
+                      int(max_labels), offsets[0], offsets[1], int(bool(topology.turn_below_90)))
+            while True:
+                pricing._check_deadline(deadline)
+                status, label = _advance(
+                    frontier, states, control, labels,
+                    (topology.arc_start, topology.arc_target, topology.arc_roles,
+                     topology.hex_remaining, topology.dest_mask, topology.cell_q, topology.cell_r),
+                    (packed.cell_series, packed.series_first, packed.series_start, packed.series_prefix),
+                    paid_arrays, (forbidden.bits, rows.n_steps, rows.step0), limits,
+                    delay, destination, screen, partials, recent, other,
+                )
+                if status == _DECLINED:
+                    return decline("native arithmetic or arena limit")
+                if status == _DONE:
+                    break
+                if status == _YIELD:
+                    continue
+                path = []
+                cursor = label
+                while cursor >= 0:
+                    index = labels[0][cursor]
+                    path.append((int(topology.cell_q[index]), int(topology.cell_r[index])))
+                    cursor = labels[1][cursor]
+                path = tuple(reversed(path))
+                for dest_lane in destinations[path[-1]]:
+                    candidate = certify(incumbent, departure, lane, dest_lane,
+                                        start + int(labels[2][label]), path)
+                    if candidate is not None:
+                        return completed(candidate, int(control[0]))
+        return completed(incumbent, int(control[0]))
+    except pricing.PricingTimeout:
+        if diagnostics is not None:
+            diagnostics.update(
+                native_used=True,
+                expanded=int(control[0]),
+                decline_reason=None,
+                sinks_asked=int(control[3]),
+                sinks_skipped=int(control[4]),
+            )
+        raise
 
 
 def warm_kernel() -> bool:

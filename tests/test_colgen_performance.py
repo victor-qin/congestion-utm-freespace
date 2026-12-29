@@ -103,15 +103,58 @@ def test_repeated_pricing_stops_touching_the_arc_oracle_entirely():
 
     first = price_flight(graph, {credited: -100.0}, 0.0, cfg, params)
     first_stats = dict(graph.arc_cache_stats)
-    prepared = graph._search_cache.prepared
+    prepared_lv0 = graph._search_cache.prepared[0]
     second = price_flight(graph, {credited: -100.0}, 0.0, cfg, params)
     second_stats = dict(graph.arc_cache_stats)
 
     assert second == first
     assert second_stats == first_stats
     assert first_stats["cache_hits"] > 0, "the first call never consulted the oracle"
-    assert prepared is not None, "the compiled path did not run, so this proves nothing"
-    assert graph._search_cache.prepared is prepared
+    assert graph._search_cache.prepared[0] is prepared_lv0
+
+    # Round-trip bootstrap must reuse its cached outbound-only graph across pricing calls.
+    from freespace_sim.planner.colgen import dp_prepare as _dp_prepare
+    from freespace_sim.types import FlightRequest as _FlightRequest, Terminal as _Terminal
+
+    rt_cfg = replace(
+        cfg,
+        flight_levels_m=(30.0, 70.0, 110.0),
+        airspace_ceiling_m=125.0,
+        cost_altitude_change_per_s=0.1,
+    )
+    hub = _Terminal("perf_hub", 4, 180.0)
+    rt_req = _FlightRequest(
+        99, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, origin_terminal=hub, return_to_origin=True
+    )
+    rt_params = replace(params, objective="total_cost", bootstrap_roots=1, bootstrap_method="dp")
+    rt_fg = build_flight_graph(rt_req, rt_cfg, [((0.0, 0.0, 0.0), hub)], rt_params)
+    rt_duals = {
+        RowKey.cell(c[0], c[1], lv_d, s): 50.0
+        for c in rt_fg.corridor_cells
+        if c not in (rt_fg.origin_cell, rt_fg.dest_cell)
+        for lv_d in (0, 1)
+        for s in range(rt_fg.base_step, rt_fg.max_step + 12)
+    }
+    orig_prepare_topology = _dp_prepare.prepare_topology
+    topo_calls: list[int] = []
+
+    def spy_prepare_topology(fg_arg, cfg_arg, *, level=0):
+        if fg_arg is not rt_fg.return_graph:
+            topo_calls.append(int(level))
+        return orig_prepare_topology(fg_arg, cfg_arg, level=level)
+
+    _dp_prepare.prepare_topology = spy_prepare_topology
+    try:
+        r1 = price_flight(rt_fg, rt_duals, 0.0, rt_cfg, rt_params, require_improving=False)
+        first_builds = len(topo_calls)
+        topo_calls.clear()
+        r2 = price_flight(rt_fg, rt_duals, 0.0, rt_cfg, rt_params, require_improving=False)
+        second_builds = len(topo_calls)
+    finally:
+        _dp_prepare.prepare_topology = orig_prepare_topology
+    assert r2 == r1
+    assert first_builds == 3
+    assert second_builds == 0
 
 
 def test_canonical_claim_cache_is_strictly_bounded():

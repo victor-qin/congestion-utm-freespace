@@ -257,25 +257,49 @@ def test_topology_arrays_are_read_only(shape):
             getattr(topo, name)[0] = 0
 
 
-def test_multi_level_is_refused_before_a_graph_can_even_exist():
-    """The level guard lives in ``build_flight_graph``, so nothing downstream sees one.
+def test_multi_level_dp_prepare_separates_cruise_levels_and_keeps_hover_claims():
+    """Per-level DP preparation tags cruise rows by level while keeping full hover cylinders."""
+    from freespace_sim.planner.colgen.dp_prepare import CompletionEnvelopes
+    from freespace_sim.planner.colgen.objective import level_altitude_s
 
-    ``prepare_topology`` carries its own single-level check anyway, mirroring the equally
-    unreachable one in ``pricing._best_column``. Both are defence against a future
-    multi-level graph reaching code written for one level -- the failure would otherwise be
-    a silently wrong answer, since every row here is built at ``level=0``. This test pins
-    where the real refusal happens so the guards are not mistaken for live code paths.
-    """
-
-    cfg = _cfg(flight_levels_m=(30.0, 100.0), airspace_ceiling_m=200.0)
+    cfg = _cfg(
+        flight_levels_m=(30.0, 70.0, 110.0),
+        airspace_ceiling_m=125.0,
+        cost_altitude_change_per_s=0.25,
+    )
     request = FlightRequest(1, _point((0, 0), cfg), _point((4, -1), cfg), 0.0, 0.0)
-    with pytest.raises(NotImplementedError, match="single flight level"):
-        build_flight_graph(request, cfg, (), ColGenParams(solver="highs"))
+    fg = build_flight_graph(request, cfg, (), ColGenParams(solver="highs", max_air_overrun_hops=4))
+    assert fg.levels == (30.0, 70.0, 110.0)
 
-    # And the mirror guard answers rather than raising, so a caller can fall back.
-    fake = object.__new__(type(_plain_graph(_cfg())))
-    object.__setattr__(fake, "levels", (30.0, 100.0))
-    assert not prepare_topology(fake, cfg).ok
+    bounds = []
+    for lv in range(cfg.n_levels):
+        topo = prepare_topology(fg, cfg, level=lv)
+        assert topo.ok and topo.level == lv
+        rows = prepare_rows(fg, cfg, topo, level=lv)
+        assert rows.level == lv
+        # Customer hover endpoints cover every configured cruise level.
+        orig_claims = pricing._endpoint_claims(
+            fg, cfg, origin=True, step=fg.base_step, timing_steps=0, level=lv,
+        )
+        assert {r.level for r in orig_claims if r.kind == "cell" and r.level >= 0} == {0, 1, 2}
+        # prepare_duals maps cruise cell rows strictly for ``rows.level == lv``.
+        topo_cells = list(zip(topo.cell_q.tolist(), topo.cell_r.tolist()))
+        interior = next(c for c in topo_cells if c not in (fg.origin_cell, fg.dest_cell))
+        cell_idx = topo_cells.index(interior)
+        probe_duals = pricing.DualView(
+            {RowKey.cell(*interior, lv_k, fg.base_step + 4): 10.0 * (lv_k + 1) for lv_k in range(cfg.n_levels)},
+            cfg,
+        )
+        prepared_duals = dp_prepare.prepare_duals(probe_duals, fg, topo, rows)
+        row_id = rows.row_of_cell(cell_idx, fg.base_step + 4)
+        assert prepared_duals.row_id.tolist() == [row_id]
+        assert prepared_duals.row_value.tolist() == [pytest.approx(10.0 * (lv + 1))]
+        env = CompletionEnvelopes(
+            fg, cfg, probe_duals, benefit=1000.0, pi_f=0.0, model=DELAY_MODEL, level=lv,
+        )
+        bounds.append(env.delay_lower_bound(fg.base_step, None, 1, 0))
+        assert level_altitude_s(cfg, lv) >= 0.0
+    assert bounds[0] < bounds[1] < bounds[2]
 
 
 # ------------------------------------------------------------------------- rows

@@ -201,7 +201,7 @@ def _relative_windows(
     ret_dep = column.return_departure_step + (dep - column.departure_step)
     ret_col = _return_sub_column(column)
     ret_arr = ret_fg.outbound_arrival_step(
-        ret_dep, ret_col.origin_lane_idx, len(ret_col.cell_path) - 1
+        ret_dep, ret_col.origin_lane_idx, len(ret_col.cell_path) - 1, column.level
     )
     ret_windows = _column_endpoint_steps(ret_col, ret_fg, cfg, ret_arr, departure_step=ret_dep)
     landed_s = fg.outbound_release_s(arrival_step, column.level)
@@ -244,12 +244,64 @@ def shifted_claims_are_exact(column: Column, fg: FlightGraph, cfg: SimConfig, de
         ):
             return False
         ret_arr = ret_fg.outbound_arrival_step(
-            new_ret_dep, column.return_origin_lane_idx, len(column.return_cell_path) - 1
+            new_ret_dep, column.return_origin_lane_idx, len(column.return_cell_path) - 1, column.level
         )
         if not ret_fg.base_step <= new_ret_dep <= ret_fg.latest_departure_step or ret_arr > ret_fg.max_step:
             return False
     return _relative_windows(column, fg, cfg, arrival, departure_step=departure) == _relative_windows(
         column, fg, cfg, old_arrival
+    )
+
+
+def single_leg_hold_claims(
+    fg: FlightGraph,
+    cfg: SimConfig,
+    *,
+    origin: bool,
+    step: int,
+    level: int = 0,
+) -> frozenset[RowKey]:
+    """Return single-leg customer pad-hold rows on ``level == -1`` for one endpoint.
+
+    Shared between canonical claim collection and pricing endpoint claims so both
+    exclude and price extended ground-pad occupancy identically.
+
+    Parameters
+    ------------
+    - fg (FlightGraph): flight graph owning the request and endpoint terminals.
+    - cfg (SimConfig): simulation config supplying clock step and hover radius.
+    - origin (bool): ``True`` for pre-departure ``parked_since_s`` hold, ``False`` for
+      post-landing ``pad_hold_after_s`` hold.
+    - step (int): origin departure step (when ``origin=True``) or destination arrival step.
+    - level (int): discrete flight-level index setting landing release time.
+
+    Return
+    --------
+    - output (frozenset[RowKey]): ``level == -1`` customer ground-pad hold rows, or empty.
+    """
+    if fg.return_graph is not None:
+        return frozenset()
+    if origin:
+        if fg.origin_terminal is not None or fg.request.parked_since_s is None:
+            return frozenset()
+        dep_t = step * cfg.dt_s
+        parked_s = float(fg.request.parked_since_s)
+        if dep_t <= parked_s + 1e-9:
+            return frozenset()
+        cells = endpoint_claim_cells(fg.request.origin, cfg.effective_hover_radius_m, cfg)
+        steps = endpoint_claim_steps(parked_s, dep_t, cfg, timing_steps=0)
+    else:
+        if fg.dest_terminal is not None or fg.request.pad_hold_after_s <= 0.0:
+            return frozenset()
+        release_s = fg.outbound_release_s(step, int(level))
+        cells = endpoint_claim_cells(fg.request.dest, cfg.effective_hover_radius_m, cfg)
+        steps = endpoint_claim_steps(
+            release_s, release_s + float(fg.request.pad_hold_after_s), cfg, timing_steps=0
+        )
+    return frozenset(
+        RowKey.cell(q, r, -1, row_step)
+        for q, r in cells
+        for row_step in steps
     )
 
 
@@ -300,29 +352,17 @@ def _collect_single_leg_claims(
             )
 
     if include_leg_holds:
-        if fg.origin_terminal is None and fg.request.parked_since_s is not None:
-            dep_t = column.departure_step * cfg.dt_s
-            parked_s = float(fg.request.parked_since_s)
-            if dep_t > parked_s + 1e-9:
-                cells = endpoint_claim_cells(fg.request.origin, cfg.effective_hover_radius_m, cfg)
-                steps = endpoint_claim_steps(parked_s, dep_t, cfg, timing_steps=0)
-                claims.update(
-                    RowKey.cell(q, r, -1, row_step)
-                    for q, r in cells
-                    for row_step in steps
-                )
-        if fg.dest_terminal is None and fg.request.pad_hold_after_s > 0.0:
-            arrival_step = corridor_start_step + len(column.cell_path) - 1
-            release_s = fg.outbound_release_s(arrival_step, column.level)
-            cells = endpoint_claim_cells(fg.request.dest, cfg.effective_hover_radius_m, cfg)
-            steps = endpoint_claim_steps(
-                release_s, release_s + float(fg.request.pad_hold_after_s), cfg, timing_steps=0
+        claims.update(
+            single_leg_hold_claims(
+                fg, cfg, origin=True, step=column.departure_step, level=column.level
             )
-            claims.update(
-                RowKey.cell(q, r, -1, row_step)
-                for q, r in cells
-                for row_step in steps
+        )
+        arrival_step = corridor_start_step + len(column.cell_path) - 1
+        claims.update(
+            single_leg_hold_claims(
+                fg, cfg, origin=False, step=arrival_step, level=column.level
             )
+        )
     return claims
 
 
@@ -363,7 +403,7 @@ def _collect_column_claims(
         assert ret_fg is not None and column.return_departure_step is not None
         ret_col = _return_sub_column(column)
         ret_arr = ret_fg.outbound_arrival_step(
-            ret_col.departure_step, ret_col.origin_lane_idx, len(ret_col.cell_path) - 1
+            ret_col.departure_step, ret_col.origin_lane_idx, len(ret_col.cell_path) - 1, column.level
         )
         ret_start = ret_arr - (len(ret_col.cell_path) - 1)
         ret_windows = _column_endpoint_steps(ret_col, ret_fg, cfg, ret_arr)
@@ -518,6 +558,7 @@ def column_claims(
                 column.return_departure_step,
                 column.return_origin_lane_idx,
                 len(column.return_cell_path) - 1,
+                column.level,
             )
             if (
                 not ret_fg.base_step <= column.return_departure_step <= ret_fg.latest_departure_step
@@ -544,10 +585,11 @@ def column_claims(
         if certificate is None and any(cell not in leg_fg.corridor_cells for cell in leg_path):
             invalid = next(cell for cell in leg_path if cell not in leg_fg.corridor_cells)
             raise ValueError(f"{label} cell {invalid} is outside the flight graph corridor")
+        leg_fg_level = leg_fg.for_level(leg_col.level)
         for a, b in (() if certificate is not None else zip(leg_path, leg_path[1:])):
             if hg.hex_distance(a, b) != 1:
                 raise ValueError(f"{label} contains a non-neighbour lateral hop {a} -> {b}")
-            if (a, b) in leg_fg.forbidden_hops:
+            if (a, b) in leg_fg_level.forbidden_hops:
                 raise ValueError(f"{label} hop {a} -> {b} overlaps permanent static terminal airspace")
         if certificate is None and leg_fg.turn_below_90 and not path_turns_valid(leg_path):
             raise ValueError(f"{label} turns by 90 degrees or more at an interior cruise cell")

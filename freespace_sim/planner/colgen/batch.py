@@ -255,7 +255,7 @@ def run_batch(
     ------------
     - scenario (Scenario): the batch to solve; each ``scenario.events`` entry carries one
       :class:`FlightRequest`, and the event order is the FCFS filing order.
-    - cfg (SimConfig): sim config; must have ``n_levels == 1`` (colgen v1 is single-level).
+    - cfg (SimConfig): sim config; multiple ``flight_levels_m`` are supported on CPU pricing.
     - ledger (ReservationLedger): the shared commit ledger; must be the one ``dss`` holds
       and must be empty (pre-existing reservations must be fixed row claims, not dynamic).
     - dss (DSS): files each intent via ``dss.commit`` in FCFS order.
@@ -273,16 +273,6 @@ def run_batch(
     - output (tuple[list[OperationalIntent], dict]): the filed intents (one per event, in
       order) and the solver ``stats`` dict, which alone records whether the solve converged.
     """
-    if cfg.n_levels != 1:
-        # Also guarded inside `build_flight_graph`, but that fires per flight from four frames
-        # down. Selecting a planner is a whole-run decision, so refuse it here where the message
-        # can name the knob -- the shipped default ladder is three levels, which makes this the
-        # first thing anyone pointing colgen at an existing scenario hits.
-        raise NotImplementedError(
-            f"colgen v1 plans on a single flight level, but this run has {cfg.n_levels} "
-            "(flight_levels_m). Pin the scenario to one level (e.g. flight_levels_m=(100.0,)) "
-            "or choose a multi-level planner"
-        )
     if getattr(dss, "ledger", ledger) is not ledger:
         raise ValueError("colgen batch requires dss and run_batch to share one ledger")
     if ledger.n_volumes:
@@ -314,6 +304,11 @@ def run_batch(
             )
 
     batch_params = params if params is not None else ColGenParams()
+    if batch_params.pricing_device == "gpu" and cfg.n_levels != 1:
+        raise NotImplementedError(
+            "GPU colgen pricing currently supports a single flight level; "
+            "use pricing_device='cpu'"
+        )
     if batch_params.pricing_device == "gpu" and any(request.return_to_origin for request in requests):
         raise NotImplementedError(
             "GPU colgen pricing does not yet support round-trip itineraries; use pricing_device='cpu'"

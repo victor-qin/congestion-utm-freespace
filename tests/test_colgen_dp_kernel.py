@@ -1653,12 +1653,7 @@ def test_each_structural_decline_names_its_own_cause(monkeypatch):
     assert pricing._best_column_compiled(*call, model=model) is pricing.Declined.NO_NUMBA
     monkeypatch.undo()
 
-    # Only `len(fg.levels)` is read before this guard returns, so a stand-in is honest here
-    # and building a genuinely multi-level graph would be testing the builder instead.
-    two_level = types.SimpleNamespace(levels=(0, 1))
-    assert pricing._best_column_compiled(
-        two_level, view, 0.0, cfg, 100.0, frozenset(), model=model
-    ) is pricing.Declined.MULTI_LEVEL
+    # Multi-level graphs are supported; only topology/row refusals remain here.
 
     for refused, expected in (
         ("topology", pricing.Declined.TOPOLOGY),
@@ -2131,9 +2126,9 @@ def test_prepared_topology_is_built_once_per_graph():
     calls = []
     real = dp_prepare.prepare_topology
 
-    def counted(fg, config):
+    def counted(fg, config, *, level=0):
         calls.append(fg.request.flight_id)
-        return real(fg, config)
+        return real(fg, config, level=level)
 
     dp_prepare.prepare_topology = counted
     try:
@@ -2146,7 +2141,7 @@ def test_prepared_topology_is_built_once_per_graph():
     assert first[0] is second[0] and first[1] is second[1]
     # A transported graph starts cold: the lock cannot be pickled and the payload is a
     # memo, so `__reduce__` deliberately drops it.
-    assert type(graph._search_cache)().prepared is None
+    assert type(graph._search_cache)().prepared == {}
 
 
 def _random_case(rng, index):

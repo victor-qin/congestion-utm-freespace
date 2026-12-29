@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import asdict, fields, is_dataclass, replace
@@ -162,6 +163,10 @@ def typed_value(name: str, value: Any, annotation: str, label: str) -> Any:
         if base == "str" and isinstance(value, str):
             return value
         if base == "tuple" and isinstance(value, (list, tuple)):
+            if "float" in kind and all(
+                isinstance(item, (int, float)) and not isinstance(item, bool) for item in value
+            ):
+                return tuple(float(item) for item in value)
             return tuple(value)
     if any(kind.split("[", 1)[0] not in ("bool", "int", "float", "str", "tuple") for kind in kinds):
         return value  # An annotation this check does not model; the dataclass validates it.
@@ -261,6 +266,141 @@ def resolve_overrides(args: argparse.Namespace) -> tuple[dict, dict, dict | None
     if "turn_below_90" in zeta:
         raise SystemExit("set the turn limit once, as the params field turn_below_90")
     return params, zeta, record
+
+
+def resolve_config_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    """Validate repeated ``--config NAME=VALUE`` overrides against ``SimConfig`` fields.
+
+    Parameters
+    ------------
+    - args (argparse.Namespace): parsed CLI namespace carrying optional ``config`` list.
+
+    Return
+    --------
+    - output (dict[str, Any]): validated ``SimConfig`` field overrides.
+    """
+    pairs = list(getattr(args, "config", ()))
+    if not pairs:
+        return {}
+    from freespace_sim.config import SimConfig
+
+    return parse_overrides(pairs, SimConfig, "--config")
+
+
+def _audit_lp_vertex_cdf(master_obj: Any, *, timeout_s: float = 180.0) -> dict[str, Any] | None:
+    """Re-solve the final restricted master LP to a basic vertex and summarize max x per flight.
+
+    Forces Gurobi barrier with crossover (``Method=2, Crossover=1``) post-solve without affecting
+    the timed column-generation trajectory or dual regime, matching simplex extreme-point outputs
+    such as Balakrishnan & Chandran (2014).  Failures or timeouts are captured into an ``"error"``
+    payload so a post-solve diagnostic never discards a completed experiment report.
+
+    Parameters
+    ------------
+    - master_obj (Any): final ``RestrictedMaster`` instance, or ``None`` if unavailable.
+    - timeout_s (float): total wall-clock budget in seconds across the vertex LP and lazy rows.
+
+    Return
+    --------
+    - output (dict[str, Any] | None): summary integrality metrics plus ``sorted_flight_max_x``,
+      or ``{"error": ..., "lp_vertex_solve_s": ...}`` if the diagnostic LP solve fails.
+    """
+    columns = tuple(getattr(master_obj, "columns", ()) or ()) if master_obj is not None else ()
+    if not columns:
+        return None
+    import numpy as np
+
+    lp_started = time.monotonic()
+    budget_s = float(timeout_s)
+    deadline = lp_started + budget_s
+    prev_method = os.environ.get("COLGEN_GUROBI_LP_METHOD")
+    prev_crossover = os.environ.get("COLGEN_GUROBI_CROSSOVER")
+    prev_limit = getattr(master_obj.backend, "time_limit_s", None)
+    has_limit_attr = hasattr(master_obj.backend, "time_limit_s")
+    try:
+        if budget_s <= 0.0:
+            raise TimeoutError(
+                f"lp_vertex_integrality exceeded {timeout_s:.1f}s crossover budget"
+            )
+        master_obj.materialize_bindable_rows()
+        remaining_s = deadline - time.monotonic()
+        if remaining_s <= 0.0:
+            raise TimeoutError(
+                f"lp_vertex_integrality exceeded {timeout_s:.1f}s crossover budget before LP solve"
+            )
+        os.environ["COLGEN_GUROBI_LP_METHOD"] = "2"
+        os.environ["COLGEN_GUROBI_CROSSOVER"] = "1"
+        if has_limit_attr:
+            master_obj.backend.time_limit_s = remaining_s
+        lp_obj, _, x_vertex = master_obj.solve_lp()
+        while master_obj.add_violated_rows(x_vertex) > 0:
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0.0:
+                raise TimeoutError(
+                    f"lp_vertex_integrality exceeded {timeout_s:.1f}s lazy-row crossover budget"
+                )
+            if has_limit_attr:
+                master_obj.backend.time_limit_s = remaining_s
+            lp_obj, _, x_vertex = master_obj.solve_lp()
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"lp_vertex_integrality exceeded {timeout_s:.1f}s crossover budget"
+            )
+    except Exception as exc:
+        return {
+            "backend": getattr(master_obj, "backend_name", "unknown"),
+            "lp_vertex_solve_s": time.monotonic() - lp_started,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    finally:
+        if prev_method is None:
+            os.environ.pop("COLGEN_GUROBI_LP_METHOD", None)
+        else:
+            os.environ["COLGEN_GUROBI_LP_METHOD"] = prev_method
+        if prev_crossover is None:
+            os.environ.pop("COLGEN_GUROBI_CROSSOVER", None)
+        else:
+            os.environ["COLGEN_GUROBI_CROSSOVER"] = prev_crossover
+        if has_limit_attr:
+            master_obj.backend.time_limit_s = prev_limit
+
+    flight_ids = master_obj.flight_ids
+    n_flights = len(flight_ids)
+    eps = 1e-6
+    fid_to_idx = {fid: idx for idx, fid in enumerate(flight_ids)}
+    col_group = np.fromiter(
+        (fid_to_idx[col.flight_id] for col in columns),
+        dtype=np.int64,
+        count=len(columns),
+    )
+    x_clean = np.clip(np.asarray(x_vertex, dtype=float), 0.0, 1.0)
+    flight_sum = np.bincount(col_group, weights=x_clean, minlength=n_flights)
+    peak = np.zeros(n_flights, dtype=float)
+    np.maximum.at(peak, col_group, x_clean)
+    peak_snapped = np.where(peak >= 1.0 - eps, 1.0, np.where(peak <= eps, 0.0, peak))
+    split_5pct = np.bincount(col_group[x_clean > 0.05], minlength=n_flights)
+    frac_cols = x_clean[(x_clean > eps) & (x_clean < 1.0 - eps)]
+    return {
+        "backend": master_obj.backend_name,
+        "lp_vertex_solve_s": time.monotonic() - lp_started,
+        "lp_vertex_objective": float(lp_obj),
+        "lp_vertex_cost": float(n_flights * master_obj.params.M - lp_obj),
+        "n_flights": n_flights,
+        "n_columns": int(len(x_clean)),
+        "near_zero_columns": int(np.sum(x_clean <= eps)),
+        "fractional_columns": int(len(frac_cols)),
+        "near_one_columns": int(np.sum(x_clean >= 1.0 - eps)),
+        "min_flight_sum_x": float(np.min(flight_sum)) if n_flights else 0.0,
+        "max_flight_sum_x": float(np.max(flight_sum)) if n_flights else 0.0,
+        "unassigned_lp_mass": float(n_flights - np.sum(x_clean)),
+        "median_flight_max_x": float(np.median(peak_snapped)) if n_flights else 0.0,
+        "mean_flight_max_x": float(np.mean(peak_snapped)) if n_flights else 0.0,
+        "flights_max_ge_99pct": int(np.sum(peak_snapped >= 0.99)),
+        "flights_max_eq_1": int(np.sum(peak_snapped >= 1.0 - eps)),
+        "flights_max_near_half": int(np.sum(np.abs(peak_snapped - 0.5) <= 1e-4)),
+        "flights_split_above_5pct": int(np.sum(split_5pct >= 2)),
+        "sorted_flight_max_x": [round(float(v), 6) for v in np.sort(peak_snapped)],
+    }
 
 
 def load_input(raw_bytes: bytes, count: int | None) -> tuple[Any, list[Any], tuple[Any, ...], dict[str, Any]]:
@@ -745,6 +885,8 @@ def run_sequence(args: argparse.Namespace, arms: list[str]) -> None:
             shared += [flag, str(value)]
     if args.count:
         shared += ["--count", str(args.count)]
+    for pair in getattr(args, "config", ()):
+        shared += ["--config", pair]
     for pair in args.param:
         shared += ["--param", pair]
     if args.flight_records:
@@ -792,6 +934,8 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
                         help="master LP/IP threads; default keeps COLGEN_GUROBI_THREADS or the solver default")
     parser.add_argument("--count", type=int, default=None,
                         help="solve only the first N requests in FCFS order")
+    parser.add_argument("--config", action="append", default=[],
+                        help="SimConfig override NAME=VALUE (repeatable; applies to both arms)")
     parser.add_argument("--param", action="append", default=[],
                         help="ColGenParams override NAME=VALUE (repeatable; applies to both arms)")
     parser.add_argument("--zeta-option", action="append", default=[],
@@ -821,6 +965,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         if not (math.isfinite(args.zeta_fcfs_leg_seconds) and args.zeta_fcfs_leg_seconds > 0):
             raise SystemExit("--zeta-fcfs-leg-seconds must be finite and positive")
     param_overrides, zeta_overrides, options_record = resolve_overrides(args)
+    config_overrides = resolve_config_overrides(args)
     _mark("option_imports_resolved")
     if len(arms) > 1:
         run_sequence(args, arms)
@@ -834,7 +979,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     input_bytes = args.input.read_bytes()
     _mark("input_read")
 
-    from freespace_sim.planner.colgen.objective import cost_model
+    from freespace_sim.planner.colgen.objective import cost_model, level_altitude_s
     from freespace_sim.planner.colgen.params import ColGenParams
     from freespace_sim.planner.colgen.translate import column_to_intent
     from freespace_sim.planner.colgen.zeta import ZetaOptions
@@ -843,6 +988,8 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     _mark("audit_imports_loaded")
     started = time.monotonic()
     cfg, requests, terms, captured = load_input(input_bytes, args.count)
+    if config_overrides:
+        cfg = replace(cfg, **config_overrides)
     names = {field.name for field in fields(ColGenParams) if field.init}
     unknown = sorted(set(captured) - names)
     if unknown:
@@ -900,18 +1047,23 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         from freespace_sim.planner.colgen.solver import ColGenSolver
 
         dp_rounds: list[dict[str, Any]] = []
+        dp_last_master: Any = None
         # Model objects and per-column arrays stay out of the report; per-flight lists only
         # with --flight-records, matching the Zeta history.
         skipped = {"master", "lp_x", "lp_columns", "capacity_duals"}
 
         def record_round(state: dict[str, Any]) -> None:
             """Keep DP's per-round evidence, which it exposes only through this callback."""
+            nonlocal dp_last_master
+            dp_last_master = state.get("master")
             dp_rounds.append({key: value for key, value in state.items() if key not in skipped
                               and (args.flight_records or not isinstance(value, (list, tuple, dict)))})
 
         def solve(reqs: Any, config: Any, statics: Any, solve_params: Any) -> Any:
             """Run the production DP pricing solve, recording each round."""
+            nonlocal dp_last_master
             dp_rounds.clear()
+            dp_last_master = None
             return ColGenSolver().solve(reqs, config, statics, solve_params, on_iteration=record_round)
 
     _mark("solver_imported")
@@ -967,7 +1119,8 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     if args.stop_after:
         setup = {"stopped_after": args.stop_after, "pricing": args.pricing, "flights": len(requests),
                  "zeta_seed": args.zeta_seed if args.pricing == "zeta" else None,
-                 "input_sha256": hashlib.sha256(input_bytes).hexdigest(), "params": asdict(params),
+                 "input_sha256": hashlib.sha256(input_bytes).hexdigest(),
+                 "config_overrides": config_overrides, "params": asdict(params),
                  "zeta_options": asdict(options) if options is not None else None,
                  "entry_to_setup_end_s": time.monotonic() - entry_started,
                  "input_s": input_s, "native_prepare_s": native_prepare_s, "native_artifact": artifact,
@@ -987,20 +1140,41 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
     ground_s = math.fsum(intent.ground_delay_s for intent in intents.values())
     hold_s = math.fsum(intent.air_hold_s for intent in intents.values())
     detour_s = math.fsum(intent.air_detour_m / cfg.nominal_speed_mps for intent in intents.values())
+    from freespace_sim.planner.route_cost import evaluate_cost
+
+    selected_cols = getattr(result, "columns", {}) or {}
+    altitude_s = math.fsum(
+        level_altitude_s(cfg, col.level, legs=2 if col.is_round_trip else 1)
+        for col in selected_cols.values()
+    )
+    level_counts = {
+        str(cfg.flight_levels_m[lvl]): int(cnt)
+        for lvl, cnt in sorted(Counter(col.level for col in selected_cols.values()).items())
+    }
+    master_obj = getattr(result, "master", None) if args.pricing == "zeta" else dp_last_master
+    primary_audit_s = time.monotonic() - audit_started
+    primary_entry_to_audit_s = time.monotonic() - entry_started
+    primary_peak_rss = peak_rss_bytes()
+    lp_vertex_integrality = _audit_lp_vertex_cdf(master_obj)
     audit = {"served": len(intents), "denied": len(requests) - len(intents),
              "objective_cost_recomputed": physical + (len(requests) - len(intents)) * params.M,
              "cost_components": {
                  "ground_delay_s": ground_s, "air_hold_s": hold_s, "air_detour_s": detour_s,
+                 "altitude_s": altitude_s,
                  "ground_cost": model.evaluate(ground_s=ground_s),
                  "hold_cost": model.evaluate(ground_s=0.0, air_hold_s=hold_s),
                  "detour_cost": model.evaluate(ground_s=0.0, air_detour_s=detour_s),
+                 "altitude_cost": evaluate_cost(model, ground_s=0.0, altitude_s=altitude_s),
                  "denial_cost": (len(requests) - len(intents)) * params.M,
              },
+             "flight_levels_m": cfg.flight_levels_m,
+             "level_counts": level_counts,
+             "lp_vertex_integrality": lp_vertex_integrality,
              "collision_pair": conflict,
              "all_intents_accepted": all(intent.accepted for intent in intents.values()),
-             "audit_s": time.monotonic() - audit_started}
+             "audit_s": primary_audit_s}
     _mark("external_audit_end")
-    entry_to_audit_s = time.monotonic() - entry_started
+    entry_to_audit_s = primary_entry_to_audit_s
     stats = dict(result.stats)
     history = stats.pop("history", []) if args.pricing == "zeta" else list(dp_rounds)
     # DP rounds always carry their LP gap; a Zeta solver applies lp_gap only if its rounds do.
@@ -1011,6 +1185,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         "workers": args.workers, "gurobi_threads": os.environ.get("COLGEN_GUROBI_THREADS"),
         "lp_gap_applied": lp_gap_applied,
         "params": asdict(effective_params), "param_overrides": overrides,
+        "config_overrides": config_overrides,
         "zeta_options": None if options is None else asdict(options),
         "zeta_option_overrides": zeta_overrides if options is not None else None,
         "zeta_seed": args.zeta_seed if args.pricing == "zeta" else None,
@@ -1020,7 +1195,7 @@ def main(argv: list[str] | None = None, *, report_imports: Callable[[Path, int],
         "entry_to_audit_s": entry_to_audit_s,
         "input_s": input_s, "native_prepare_s": native_prepare_s, "warmup_s": warmup_s, "solve_s": solve_s,
         "termination_reason": stats.get("termination_reason"),
-        "peak_rss_bytes": peak_rss_bytes(), "audit": audit,
+        "peak_rss_bytes": primary_peak_rss, "audit": audit,
         "history": [{key: value for key, value in row.items()
                      if args.flight_records or key not in ("search_statuses", "flight_pricing")}
                     for row in history if isinstance(row, dict)],

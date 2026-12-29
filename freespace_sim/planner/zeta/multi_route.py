@@ -35,22 +35,22 @@ def corners_spatial_key(cell_path: Sequence[Cell]) -> tuple[Cell, ...]:
     return tuple(corners)
 
 
-def route_spatial_key(route: Route) -> tuple[Cell, ...]:
+def route_spatial_key(route: Route) -> tuple[object, ...]:
     """Reduce a route's waypoint sequence by dropping forward-collinear interior knots.
 
     Parameters
     ------------
-    - route (Route): candidate route whose horizontal waypoints define the trajectory.
+    - route (Route): candidate route whose flight level and waypoints define the trajectory.
 
     Return
     --------
-    - output (tuple[Cell, ...]): corner-only waypoint tuple invariant to collinear splits.
+    - output (tuple[object, ...]): ``(level, *corners)`` invariant to collinear splits.
     """
-    return corners_spatial_key(route.cell_path)
+    return (route.level, *corners_spatial_key(route.cell_path))
 
 
-def route_interior_cells(route: Route) -> frozenset[Cell]:
-    """Extract interior 2D hex cells claimed by a route, excluding endpoint neighborhoods.
+def route_interior_cells(route: Route) -> frozenset[tuple[int, int, int]]:
+    """Extract interior 3D hex cells claimed by a route, excluding endpoint neighborhoods.
 
     Parameters
     ------------
@@ -58,11 +58,15 @@ def route_interior_cells(route: Route) -> frozenset[Cell]:
 
     Return
     --------
-    - output (frozenset[Cell]): interior 2D ``(q, r)`` cells for Jaccard overlap checks.
+    - output (frozenset[tuple[int, int, int]]): interior ``(q, r, level)`` cells for Jaccard overlap checks.
     """
-    all_qr = frozenset((row[1], row[2]) for row in route.claims if row[0] == "cell")
+    lv = int(route.level)
+    all_qr = frozenset(
+        (row[1], row[2]) for row in route.claims if row[0] == "cell" and row[3] == lv
+    )
     if not all_qr:
-        return frozenset(route.cell_path[1:-1]) or frozenset(route.cell_path)
+        base = frozenset(route.cell_path[1:-1]) or frozenset(route.cell_path)
+        return frozenset((q, r, lv) for q, r in base)
     o_cell = route.cell_path[0]
     d_cell = route.cell_path[-1]
     interior = frozenset(
@@ -71,11 +75,12 @@ def route_interior_cells(route: Route) -> frozenset[Cell]:
         if hex_distance(cell, o_cell) > 1 and hex_distance(cell, d_cell) > 1
     )
     if interior:
-        return interior
+        return frozenset((q, r, lv) for q, r in interior)
     if len(route.cell_path) > 2:
-        return frozenset(route.cell_path[1:-1])
+        return frozenset((q, r, lv) for q, r in route.cell_path[1:-1])
     stripped = all_qr - {o_cell, d_cell}
-    return stripped if stripped else all_qr
+    chosen = stripped if stripped else all_qr
+    return frozenset((q, r, lv) for q, r in chosen)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,8 +99,8 @@ class _PoolEntry:
     exact_cost: float
     snapped_cost: float
     route: Route
-    spatial_key: tuple[Cell, ...]
-    interior_cells: frozenset[Cell]
+    spatial_key: tuple[object, ...]
+    interior_cells: frozenset[tuple[int, int, int]]
 
 
 def _entry_sort_key(entry: _PoolEntry) -> tuple[object, ...]:
@@ -107,6 +112,7 @@ def _entry_sort_key(entry: _PoolEntry) -> tuple[object, ...]:
         -1 if entry.route.origin_lane_idx is None else entry.route.origin_lane_idx,
         -1 if entry.route.dest_lane_idx is None else entry.route.dest_lane_idx,
         entry.route.cell_path,
+        entry.route.level,
     )
 
 

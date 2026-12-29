@@ -764,7 +764,7 @@ def test_the_packing_is_built_once_across_two_sweeps(monkeypatch, seed_first):
     assert per_sweep[0] == 1, "the first sweep never built a packing; fixture is inert"
     assert per_sweep[1] == 1, f"the packing was rebuilt: {per_sweep[1]} builds over 2 sweeps"
     graph = pricing_pool._WORKER["graphs"][1]
-    assert graph._search_cache.prepared is not None
+    assert 0 in graph._search_cache.prepared
 
     if seed_first:
         monkeypatch.setattr(pricing, "_shortest_seed", original_shortest)

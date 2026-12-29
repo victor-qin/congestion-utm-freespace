@@ -2096,3 +2096,850 @@ def test_zeta_colgen_round_trip_modes_overflight_walls_and_guards():
     )
     if not pr_t0.complete and pr_t0.merge_error_bound == 0.0 and pr_t0.reason != "improving_column":
         assert pr_t0.reason != "merge_uncertainty"
+
+
+def test_multi_level_dp_and_zeta_parity_and_e2e_solves():
+    """Multi-level compiled/reference DP parity and DP/Zeta CG solves (single-leg and round-trip)."""
+    import math
+
+    pytest.importorskip("numba")
+    pytest.importorskip("Cython")
+    from freespace_sim.planner.colgen.network import RowKey, build_flight_graph
+    from freespace_sim.planner.colgen.objective import cost_model
+    from freespace_sim.planner.colgen.pricing import DualView, _best_column, _best_column_compiled, price_flight
+    from freespace_sim.planner.colgen.solver import ColGenSolver
+    from freespace_sim.planner.colgen.translate import column_to_intent
+    from freespace_sim.planner.colgen.zeta import ZetaOptions
+    from freespace_sim.planner.colgen.zeta_solver import solve_zeta
+
+    hub_a = Terminal("ml_hub_a", capacity=2, radius=180.0)
+    hub_b = Terminal("ml_hub_b", capacity=2, radius=180.0)
+    cfg = SimConfig(
+        planner="colgen",
+        dt_s=4.0,
+        nominal_speed_mps=30.0,
+        flight_levels_m=(30.0, 70.0, 110.0),
+        airspace_ceiling_m=125.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+        turnaround_s=16.0,
+        max_ground_delay_s=32.0,
+        max_detour_factor=2.5,
+        cost_altitude_change_per_s=0.1,
+    )
+    params = ColGenParams(
+        solver="highs",
+        objective="total_cost",
+        max_air_overrun_hops=2,
+        n_pricing_workers=0,
+        max_iterations=40,
+        time_limit_s=60.0,
+    )
+    statics = [((0.0, 0.0, 0.0), hub_a), ((960.0, 0.0, 0.0), hub_b)]
+    cases = [
+        ("cust_cust", FlightRequest(1, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0), ()),
+        ("hub_cust", FlightRequest(2, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, origin_terminal=hub_a), statics[:1]),
+        ("hub_hub", FlightRequest(3, (0.0, 0.0, 0.0), (960.0, 0.0, 0.0), 0.0, origin_terminal=hub_a, dest_terminal=hub_b), statics),
+        ("round_trip", FlightRequest(4, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, origin_terminal=hub_a, return_to_origin=True), statics[:1]),
+    ]
+    for label, req, terms in cases:
+        fg = build_flight_graph(req, cfg, terms, params)
+        # Penalize level 0 heavily on early cruise steps so higher levels participate.
+        duals_map = {
+            (cell[0], cell[1], 0, step): 50.0
+            for cell in fg.corridor_cells
+            if cell not in (fg.origin_cell, fg.dest_cell)
+            for step in range(fg.base_step, fg.base_step + 12)
+        }
+        dv = DualView({RowKey.cell(q, r, lv, s): v for (q, r, lv, s), v in duals_map.items()}, cfg)
+        model = cost_model(cfg, params)
+        if label != "round_trip":
+            for lv in range(cfg.n_levels):
+                ref_rc, ref_col = _best_column(
+                    fg, dv, 0.0, cfg, params.M, frozenset(), seed=False, model=model, level=lv,
+                )
+                cmp_out = _best_column_compiled(
+                    fg, dv, 0.0, cfg, params.M, frozenset(), model=model, level=lv,
+                )
+                assert isinstance(cmp_out, tuple), (label, lv, cmp_out)
+                cmp_rc, cmp_col = cmp_out
+                assert ref_col is not None and cmp_col is not None, (label, lv)
+                assert cmp_rc == pytest.approx(ref_rc, abs=1e-7), (label, lv)
+                assert cmp_col.level == ref_col.level == lv, (label, lv)
+        full_rc, full_col = price_flight(fg, dv, 0.0, cfg, params, require_improving=False)
+        assert full_col is not None and full_col.level > 0 and math.isfinite(full_rc), label
+
+    # End-to-end single-leg DP and Zeta (including n_pricing_workers=2) + round-trip Zeta.
+    sl_reqs = [
+        FlightRequest(1, (-480.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0),
+        FlightRequest(2, (0.0, -480.0, 0.0), (0.0, 480.0, 0.0), 0.0),
+    ]
+    sl_dp = ColGenSolver().solve(sl_reqs, cfg, (), params)
+    assert len(sl_dp.columns) == 2
+    assert len({c.level for c in sl_dp.columns.values()}) == 2
+    assert verify.find_interflight_conflict(
+        [column_to_intent(sl_dp.columns[r.flight_id], r, cfg) for r in sl_reqs], cfg, (),
+    ) is None
+
+    z_opts = ZetaOptions(
+        connection_mode="hex12",
+        forward_cruise=True,
+        backend="compiled",
+        compiled_loop=True,
+        early_return=True,
+        arrival_snap_s=1.0,
+        speed_fraction=0.05,
+    )
+    sl_zeta = solve_zeta(sl_reqs, cfg, (), replace(params, n_pricing_workers=2), options=z_opts)
+    assert sl_zeta.stats["served"] == 2
+    assert len({c.level for c in sl_zeta.columns.values()}) == 2
+    assert verify.find_interflight_conflict(list(sl_zeta.intents.values()), cfg, ()) is None
+
+    rt_reqs = [
+        FlightRequest(1, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, origin_terminal=hub_a, return_to_origin=True),
+        FlightRequest(2, (480.0, -360.0, 0.0), (480.0, 360.0, 0.0), 12.0),
+    ]
+    rt_zeta = solve_zeta(rt_reqs, cfg, statics[:1], params, options=z_opts)
+    assert rt_zeta.stats["served"] == 2
+    assert verify.find_interflight_conflict(list(rt_zeta.intents.values()), cfg, statics[:1]) is None
+
+    # Audit edge cases: zero-dual level-0 certified shortcut must still suppress duplicate
+    # known_column in price_flight, and early_return multi-level round-trip Zeta* must not
+    # stop on a known improving level-0 column before checking level 1 for a new column.
+    from freespace_sim.planner.colgen.network import RowIndex
+    from freespace_sim.planner.colgen.pricing import seed_column
+    from freespace_sim.planner.colgen.zeta import ZetaGraph, price_zeta
+
+    fg_ow = build_flight_graph(cases[0][1], cfg, (), params)
+    lv0_seed = seed_column(fg_ow, cfg, model=cost_model(cfg, params))
+    dup_rc, dup_col = price_flight(
+        fg_ow, {}, 0.0, cfg, params, known_column=lv0_seed, require_improving=True,
+    )
+    assert dup_col is None and math.isfinite(dup_rc)
+
+    fg_rt = build_flight_graph(cases[3][1], cfg, statics[:1], params)
+    ri_rt = RowIndex()
+    ri_rt.register_terminal(hub_a)
+    zg_rt = ZetaGraph(fg_rt, cfg, ri_rt, z_opts)
+    lv0_rt_seed = next(c for c in zg_rt.seed_columns(params) if c.level == 0)
+    lv0_rt_duals = {
+        r: 40.0
+        for r in lv0_rt_seed.claims
+        if r.kind == "cell" and r.level == 0 and r.cell_coord not in (fg_rt.origin_cell, fg_rt.dest_cell)
+    }
+    assert lv0_rt_duals
+    # Loose pi_f keeps lv0_rt_seed improving (rc > epsilon); early_return must still return a
+    # genuinely new column, and exact pricing must pick a higher cruise level.
+    res_rt_new = price_zeta(
+        zg_rt,
+        lv0_rt_duals,
+        0.0,
+        params,
+        known_columns=(lv0_rt_seed,),
+    )
+    assert res_rt_new.column is not None
+    assert res_rt_new.column != lv0_rt_seed
+    zg_rt_exact = ZetaGraph(fg_rt, cfg, ri_rt, replace(z_opts, early_return=False))
+    all_lv0_duals = {
+        RowKey.cell(c[0], c[1], 0, s): 40.0
+        for c in fg_rt.corridor_cells
+        if c not in (fg_rt.origin_cell, fg_rt.dest_cell)
+        for s in range(fg_rt.base_step, fg_rt.max_step + 40)
+    }
+    res_rt_exact = price_zeta(zg_rt_exact, all_lv0_duals, 0.0, params, known_columns=(lv0_rt_seed,))
+    assert res_rt_exact.complete and res_rt_exact.column is not None
+    assert res_rt_exact.column.level > 0
+
+    # Round-trip early_return with unsearched higher levels must return a valid upper_bound
+    # dominating exhaustive pricing under identical duals.
+    res_rt_bound = price_zeta(zg_rt, all_lv0_duals, 0.0, params, known_columns=(lv0_rt_seed,))
+    assert res_rt_bound.upper_bound >= res_rt_exact.reduced_cost - 1e-7
+
+    # Round-trip DP with a static wall only on level 0 must not falsely certify level 0's seed.
+    from freespace_sim.geometry import BoxSpec
+    from freespace_sim.volumes import Volume4D
+    from freespace_sim.planner.route_domain import (
+        FlightGraph as _FG,
+        _LazyForbiddenHops,
+        _WallSpatialIndex,
+    )
+
+    lv0_wall = Volume4D(
+        shape=BoxSpec(
+            center=(240.0, 0.0, cfg.flight_levels_m[0]),
+            extents=(120.0, 120.0, 10.0),
+            rot=(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+        ),
+        t_start=0.0,
+        t_end=1e9,
+    )
+    fg_rt_wall = build_flight_graph(cases[3][1], cfg, statics[:1], params)
+
+    def _with_wall(g: _FG, wall: Volume4D) -> _FG:
+        wi = _WallSpatialIndex((wall,), max(256.0, 4.0 * cfg.corridor_width_m))
+        fh = _LazyForbiddenHops(
+            g.corridor_cells, (wall,), g.request, g.origin_terminal, g.dest_terminal,
+            g.origin_lanes, g.dest_lanes, cfg, wi,
+        )
+        return replace(g, static_walls=(wall,), _wall_index=wi, forbidden_hops=fh)
+
+    fg_rt_walled = replace(
+        _with_wall(fg_rt_wall, lv0_wall),
+        return_graph=_with_wall(fg_rt_wall.return_graph, lv0_wall),
+    )
+    rc_walled, col_walled = price_flight(fg_rt_walled, {}, 0.0, cfg, params, require_improving=False)
+    assert col_walled is not None and col_walled.level == 1 and math.isfinite(rc_walled)
+
+    # Round-trip bootstrap with compiled kernel unavailable must not crash on single-leg dummy.
+    from freespace_sim.planner.colgen import pricing as _pricing_mod
+
+    orig_dp_kernel = _pricing_mod._dp_kernel
+    _pricing_mod._dp_kernel = lambda: None
+    try:
+        rt_boot_params = replace(params, bootstrap_roots=1, bootstrap_method="dp")
+        rc_boot, col_boot = price_flight(fg_rt, lv0_rt_duals, 0.0, cfg, rt_boot_params, require_improving=False)
+        assert col_boot is not None and math.isfinite(rc_boot)
+    finally:
+        _pricing_mod._dp_kernel = orig_dp_kernel
+
+    # Off-grid round-trip departure must match translated intent cost.
+    off_grid_req = FlightRequest(
+        5, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 1.0, origin_terminal=hub_a, return_to_origin=True
+    )
+    fg_off = build_flight_graph(off_grid_req, cfg, statics[:1], params)
+    off_duals = {
+        RowKey.cell(c[0], c[1], 0, s): 50.0
+        for c in fg_off.corridor_cells
+        if c not in (fg_off.origin_cell, fg_off.dest_cell)
+        for s in range(fg_off.base_step, fg_off.base_step + 15)
+    }
+    _off_rc, off_col = price_flight(
+        fg_off, off_duals, 0.0, cfg, replace(params, bootstrap_roots=0), require_improving=False
+    )
+    assert off_col is not None
+    off_intent = column_to_intent(off_col, off_grid_req, cfg)
+    assert off_col.delay_s == pytest.approx(cost_model(cfg, params).intent_cost(off_intent, cfg), abs=1e-7)
+
+    # One-way seed_column nominal-departure fallback must compare all levels, not stop on level 0.
+    ow_mid_cfg = replace(cfg, max_detour_factor=2.5)
+    ow_mid_params = replace(params, max_air_overrun_hops=2)
+    ow_mid_req = FlightRequest(6, (0.0, 0.0, 0.0), (720.0, 0.0, 0.0), 0.0)
+    fg_ow_mid = build_flight_graph(ow_mid_req, ow_mid_cfg, (), ow_mid_params)
+    forb_ow = frozenset(
+        RowKey.cell(q, r, 0, s)
+        for (q, r) in ((3, -1), (3, 0), (3, 1))
+        for s in range(fg_ow_mid.base_step, fg_ow_mid.max_step + 2)
+    ) | frozenset(
+        RowKey.cell(3, 0, lv, s)
+        for lv in (1, 2)
+        for s in range(fg_ow_mid.base_step, fg_ow_mid.max_step + 2)
+    )
+    seed_fb = seed_column(
+        fg_ow_mid, ow_mid_cfg, forbidden_rows=forb_ow, model=cost_model(ow_mid_cfg, ow_mid_params)
+    )
+    assert seed_fb.level == 1
+
+    # Uncertified higher-level direct seed must not suppress a cheaper lower-level nominal detour
+    # (for both one-way and round-trip, even after `_shortest_seed` populates `seed_by_forbidden`).
+    det_cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(30.0, 70.0),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        dt_s=4.0,
+        nominal_speed_mps=30.0,
+        max_ground_delay_s=64.0,
+        max_detour_factor=2.5,
+        cost_altitude_change_per_s=2.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    det_params = ColGenParams(solver="highs", objective="total_cost", max_air_overrun_hops=1)
+    det_model = cost_model(det_cfg, det_params)
+    ow_det_req = FlightRequest(7, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0)
+    fg_ow_det = build_flight_graph(ow_det_req, det_cfg, (), det_params)
+    forb_lv0 = frozenset(
+        RowKey.cell(2, 0, 0, s) for s in range(fg_ow_det.base_step, fg_ow_det.max_step + 4)
+    )
+    assert _pricing_mod._shortest_seed(
+        fg_ow_det, det_cfg, forbidden_rows=forb_lv0, model=det_model
+    ).level == 1
+    ow_det_seed = seed_column(fg_ow_det, det_cfg, forbidden_rows=forb_lv0, model=det_model)
+    assert ow_det_seed.level == 0
+
+    rt_det_req = FlightRequest(8, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, return_to_origin=True)
+    fg_rt_det = build_flight_graph(rt_det_req, det_cfg, (), det_params)
+    forb_rt_lv0 = frozenset(
+        RowKey.cell(2, 0, 0, s) for s in range(fg_rt_det.base_step, fg_rt_det.return_graph.max_step + 4)
+    )
+    assert _pricing_mod._shortest_seed(
+        fg_rt_det, det_cfg, forbidden_rows=forb_rt_lv0, model=det_model
+    ).level == 1
+    rt_det_seed = seed_column(fg_rt_det, det_cfg, forbidden_rows=forb_rt_lv0, model=det_model)
+    assert rt_det_seed.level == 0
+
+    # Round-trip compiled pricing must publish non-zero kernel diagnostics in `_LAST_SEARCH`.
+    _pricing_mod.clear_search_record()
+    rc_diag, col_diag = price_flight(
+        fg_rt, lv0_rt_duals, 0.0, cfg, replace(params, bootstrap_roots=0), require_improving=False
+    )
+    assert col_diag is not None and math.isfinite(rc_diag)
+    rec = _pricing_mod.last_search_record()
+    if _pricing_mod._dp_kernel() is not None:
+        assert rec["n_labels"] > 0
+        assert rec["attempts"] >= 1
+        assert rec["status"] == "OK"
+
+    # Single-leg endpoint pricing must include extended pad_hold_after_s rows matching column_claims.
+    hold_cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(80.0,),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        max_ground_delay_s=0.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    hold_req = FlightRequest(9, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 0.0, pad_hold_after_s=80.0)
+    fg_hold = build_flight_graph(hold_req, hold_cfg, (), ColGenParams(solver="highs", max_air_overrun_hops=0))
+    hold_seed = seed_column(fg_hold, hold_cfg)
+    arr_step = fg_hold.outbound_arrival_step(
+        hold_seed.departure_step, hold_seed.origin_lane_idx, len(hold_seed.cell_path) - 1, 0
+    )
+    hold_ep = _pricing_mod._endpoint_claims_uncached(
+        fg_hold, hold_cfg, origin=False, step=arr_step, timing_steps=0, level=0
+    )
+    hold_rows_col = {
+        r for r in hold_seed.claims
+        if r.kind == "cell" and r.level == -1 and r.cell_coord == fg_hold.dest_cell
+    }
+    assert hold_rows_col and hold_rows_col.issubset(hold_ep)
+
+    # Non-dyadic dt_s round-trip synthetic return release must not round above its integer base step.
+    nd_cfg = SimConfig(
+        planner="colgen",
+        flight_levels_m=(30.0, 70.0),
+        airspace_ceiling_m=125.0,
+        corridor_height_m=14.0,
+        dt_s=3.7,
+        nominal_speed_mps=30.0,
+        max_ground_delay_s=0.0,
+        terminal_airspace_always_active=True,
+        fixed_exit_lanes=True,
+    )
+    nd_params = ColGenParams(solver="highs", objective="total_cost", max_air_overrun_hops=0)
+    nd_req = FlightRequest(10, (0.0, 0.0, 0.0), (480.0, 0.0, 0.0), 12.0, return_to_origin=True)
+    fg_nd = build_flight_graph(nd_req, nd_cfg, (), nd_params)
+    zg_nd = ZetaGraph(fg_nd, nd_cfg, RowIndex(), replace(z_opts, early_return=False))
+    nd_seeds = zg_nd.seed_columns(nd_params)
+    assert {c.level for c in nd_seeds} == {0, 1}
+    nd_res = price_zeta(zg_nd, {}, 0.0, nd_params)
+    assert nd_res.column is not None and nd_res.complete
+
+    # Switching CostModel on an uncertified nominal seed must not inherit prior seed_search_complete.
+    model_a = cost_model(det_cfg, det_params)
+    model_b = cost_model(det_cfg, replace(det_params, objective="total_delay"))
+    fg_sw = build_flight_graph(ow_det_req, det_cfg, (), det_params)
+    col_a = seed_column(fg_sw, det_cfg, model=model_a)
+    assert fg_sw._search_cache.seed_search_complete is True
+    orig_single_leg = _pricing_mod._shortest_single_leg_seed
+    try:
+        _pricing_mod._shortest_single_leg_seed = lambda *_a, **_kw: (col_a, False, 0.0)
+        _pricing_mod._shortest_seed_columns(fg_sw, det_cfg, model=model_b)
+        assert fg_sw._search_cache.seed_search_complete is False
+    finally:
+        _pricing_mod._shortest_single_leg_seed = orig_single_leg
+    col_b = seed_column(fg_sw, det_cfg, model=model_b)
+    assert col_b.level == 0 and fg_sw._search_cache.seed_search_complete is True
+
+    # Round-trip bootstrap diagnostics must aggregate outbound + return sub-searches and timing.
+    _pricing_mod.clear_search_record()
+    rc_hb, col_hb = price_flight(
+        fg_rt,
+        lv0_rt_duals,
+        0.0,
+        cfg,
+        replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+        heuristic_only=True,
+        require_improving=False,
+    )
+    assert col_hb is not None and math.isfinite(rc_hb)
+    rec_hb = _pricing_mod.last_search_record()
+    if _pricing_mod._dp_kernel() is not None:
+        assert rec_hb["attempts"] >= 2
+        assert rec_hb["n_labels"] > 50
+        assert rec_hb["compiled_s"] > 0.0
+
+    orig_dp_kernel_diag = _pricing_mod._dp_kernel
+    _pricing_mod._dp_kernel = lambda: None
+    try:
+        _pricing_mod.clear_search_record()
+        rc_hbf, col_hbf = price_flight(
+            fg_rt,
+            lv0_rt_duals,
+            0.0,
+            cfg,
+            replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+            heuristic_only=True,
+            require_improving=False,
+        )
+        assert col_hbf is not None and math.isfinite(rc_hbf)
+        rec_hbf = _pricing_mod.last_search_record()
+        assert rec_hbf["declined"] is True
+        assert rec_hbf["fallback_s"] > 0.0
+    finally:
+        _pricing_mod._dp_kernel = orig_dp_kernel_diag
+
+    # Round-trip A* bootstrap aggregates goal labels across both legs and tracks native A* decline.
+    from freespace_sim.planner.colgen import bootstrap_kernel as _boot_kernel
+
+    _pricing_mod.clear_search_record()
+    rc_ast, col_ast = price_flight(
+        fg_rt,
+        lv0_rt_duals,
+        0.0,
+        cfg,
+        replace(params, bootstrap_roots=1, bootstrap_method="astar"),
+        heuristic_only=True,
+        require_improving=False,
+    )
+    assert col_ast is not None and math.isfinite(rc_ast)
+    rec_ast = _pricing_mod.last_search_record()
+    if _pricing_mod._dp_kernel() is not None:
+        assert rec_ast["bootstrap_goal_labels"] >= 4
+
+    orig_goal_native = _boot_kernel.goal_directed_bootstrap
+    def _decline_goal(*_a, diagnostics, **_kw):
+        diagnostics.update(native_used=False, decline_reason="forced_decline")
+        return None
+    _boot_kernel.goal_directed_bootstrap = _decline_goal
+    try:
+        _pricing_mod.clear_search_record()
+        rc_agd, col_agd = price_flight(
+            fg_rt,
+            lv0_rt_duals,
+            0.0,
+            cfg,
+            replace(params, bootstrap_roots=1, bootstrap_method="astar"),
+            heuristic_only=True,
+            require_improving=False,
+        )
+        assert col_agd is not None and math.isfinite(rc_agd)
+        rec_agd = _pricing_mod.last_search_record()
+        if _pricing_mod._dp_kernel() is not None:
+            assert rec_agd["declined"] is True
+            assert rec_agd["bootstrap_goal_native"] is False
+            assert rec_agd["fallback_s"] > 0.0
+    finally:
+        _boot_kernel.goal_directed_bootstrap = orig_goal_native
+
+    # Round-trip PricingTimeout during fallback must still publish accumulated diagnostics.
+    orig_best_col = _pricing_mod._best_column
+    orig_dp_to = _pricing_mod._dp_kernel
+    calls = {"n": 0}
+    def _timeout_second(*_a, **_kw):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise _pricing_mod.PricingTimeout("injected timeout")
+        return orig_best_col(*_a, **_kw)
+    _pricing_mod._dp_kernel = lambda: None
+    _pricing_mod._best_column = _timeout_second
+    try:
+        _pricing_mod.clear_search_record()
+        with pytest.raises(_pricing_mod.PricingTimeout):
+            price_flight(
+                fg_rt,
+                lv0_rt_duals,
+                0.0,
+                cfg,
+                replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+                heuristic_only=True,
+                require_improving=False,
+            )
+        rec_to = _pricing_mod.last_search_record()
+        assert rec_to["declined"] is True
+        assert rec_to["fallback_s"] > 0.0
+    finally:
+        _pricing_mod._best_column = orig_best_col
+        _pricing_mod._dp_kernel = orig_dp_to
+
+    # Multi-level one-way heuristic_only aggregates all restricted searches and fallback counts.
+    fg_ow_ml = build_flight_graph(cases[0][1], cfg, (), params)
+    ow_ml_duals = {
+        RowKey.cell(c[0], c[1], 0, s): 50.0
+        for c in fg_ow_ml.corridor_cells
+        if c not in (fg_ow_ml.origin_cell, fg_ow_ml.dest_cell)
+        for s in range(fg_ow_ml.base_step, fg_ow_ml.base_step + 12)
+    }
+    _pricing_mod.clear_search_record()
+    rc_owh, col_owh = price_flight(
+        fg_ow_ml,
+        ow_ml_duals,
+        0.0,
+        cfg,
+        replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+        heuristic_only=True,
+        require_improving=False,
+    )
+    assert col_owh is not None and math.isfinite(rc_owh)
+    rec_owh = _pricing_mod.last_search_record()
+    if _pricing_mod._dp_kernel() is not None:
+        assert rec_owh["n_labels"] == rec_owh["bootstrap_labels"]
+        assert rec_owh["attempts"] >= 2
+
+    fb_before = int(_pricing_mod.kernel_stats().get("fell_back", 0))
+    orig_dp_ow = _pricing_mod._dp_kernel
+    _pricing_mod._dp_kernel = lambda: None
+    try:
+        _pricing_mod.clear_search_record()
+        price_flight(
+            fg_ow_ml,
+            ow_ml_duals,
+            0.0,
+            cfg,
+            replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+            heuristic_only=True,
+            require_improving=False,
+        )
+        rec_owf = _pricing_mod.last_search_record()
+        assert int(_pricing_mod.kernel_stats().get("fell_back", 0)) - fb_before >= 2
+        assert rec_owf["declined"] is True
+        assert rec_owf["fallback_s"] > 0.0
+    finally:
+        _pricing_mod._dp_kernel = orig_dp_ow
+
+    # Exact (heuristic_only=False) multi-level one-way bootstrap timeout must publish diagnostics.
+    ow_ml_all_duals = {
+        RowKey.cell(c[0], c[1], lv, s): 500.0 if lv == 0 else 50.0
+        for lv in (0, 1, 2)
+        for c in fg_ow_ml.corridor_cells
+        if c not in (fg_ow_ml.origin_cell, fg_ow_ml.dest_cell)
+        for s in range(fg_ow_ml.base_step, fg_ow_ml.base_step + 12)
+    }
+    orig_best_ex = _pricing_mod._best_column
+    orig_dp_ex = _pricing_mod._dp_kernel
+    ex_calls = {"n": 0}
+    def _timeout_exact_boot(*_a, **_kw):
+        ex_calls["n"] += 1
+        if ex_calls["n"] >= 2:
+            raise _pricing_mod.PricingTimeout("exact bootstrap timeout")
+        return orig_best_ex(*_a, **_kw)
+    _pricing_mod._dp_kernel = lambda: None
+    _pricing_mod._best_column = _timeout_exact_boot
+    try:
+        _pricing_mod.clear_search_record()
+        with pytest.raises(_pricing_mod.PricingTimeout):
+            price_flight(
+                fg_ow_ml,
+                ow_ml_all_duals,
+                0.0,
+                cfg,
+                replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+                heuristic_only=False,
+                require_improving=False,
+            )
+        rec_ex_to = _pricing_mod.last_search_record()
+        assert rec_ex_to["declined"] is True
+        assert rec_ex_to["fallback_s"] > 0.0
+        assert rec_ex_to["bootstrap_s"] > 0.0
+        assert "heuristic_only" not in rec_ex_to
+    finally:
+        _pricing_mod._best_column = orig_best_ex
+        _pricing_mod._dp_kernel = orig_dp_ex
+
+    # Compiled kernel STATUS_CANCELLED must preserve partial counters across single/multi-level paths.
+    dp_mod = _pricing_mod._dp_kernel()
+    if dp_mod is not None:
+        cfg_1l = replace(cfg, flight_levels_m=(80.0,))
+        fg_1l_rt = build_flight_graph(cases[3][1], cfg_1l, statics[:1], params)
+        fg_1l_ow = build_flight_graph(cases[0][1], cfg_1l, (), params)
+        rt_1l_duals = {
+            RowKey.cell(c[0], c[1], 0, s): 50.0
+            for c in fg_1l_rt.corridor_cells
+            if c not in (fg_1l_rt.origin_cell, fg_1l_rt.dest_cell)
+            for s in range(fg_1l_rt.base_step, fg_1l_rt.return_graph.max_step + 1)
+        }
+        ow_1l_duals = {
+            RowKey.cell(c[0], c[1], 0, s): 50.0
+            for c in fg_1l_ow.corridor_cells
+            if c not in (fg_1l_ow.origin_cell, fg_1l_ow.dest_cell)
+            for s in range(fg_1l_ow.base_step, fg_1l_ow.base_step + 12)
+        }
+        orig_price_dag = dp_mod.price_dag
+        orig_check_dl = _pricing_mod._check_deadline
+
+        def _run_cancel_case(graph, dmap, p_obj, *, heur: bool, cancel_on_call: int):
+            state = {"calls": 0, "armed": False, "prior_labels": 0}
+            def _stub_dag(*_a, **_kw):
+                state["calls"] += 1
+                if state["calls"] == cancel_on_call:
+                    state["armed"] = True
+                    return dp_mod.DagResult(
+                        dp_mod.STATUS_CANCELLED, 1357, [], {}, None, 2, (2048, 10, 4096), 5
+                    )
+                res = orig_price_dag(*_a, **_kw)
+                state["prior_labels"] += int(res.n_labels)
+                return res
+            def _stub_dl(deadline):
+                if state["armed"]:
+                    raise _pricing_mod.PricingTimeout("simulated kernel cancel")
+                return orig_check_dl(deadline)
+            dp_mod.price_dag = _stub_dag
+            _pricing_mod._check_deadline = _stub_dl
+            try:
+                _pricing_mod.clear_search_record()
+                with pytest.raises(_pricing_mod.PricingTimeout):
+                    price_flight(
+                        graph, dmap, 0.0, cfg_1l if len(graph.levels) == 1 else cfg, p_obj,
+                        heuristic_only=heur, require_improving=False,
+                    )
+                return _pricing_mod.last_search_record(), state["prior_labels"]
+            finally:
+                dp_mod.price_dag = orig_price_dag
+                _pricing_mod._check_deadline = orig_check_dl
+
+        cancel_cases = (
+            (fg_1l_ow, ow_1l_duals, replace(params, bootstrap_roots=0), False, 1),
+            (fg_1l_rt, rt_1l_duals, replace(params, bootstrap_roots=0), False, 1),
+            (fg_rt, lv0_rt_duals, replace(params, bootstrap_roots=1, bootstrap_method="dp"), True, 1),
+            (fg_rt, lv0_rt_duals, replace(params, bootstrap_roots=1, bootstrap_method="dp"), False, 1),
+            (fg_ow_ml, ow_ml_all_duals, replace(params, bootstrap_roots=1, bootstrap_method="dp"), True, 1),
+            (fg_ow_ml, ow_ml_all_duals, replace(params, bootstrap_roots=0), False, 1),
+            (fg_ow_ml, ow_ml_all_duals, replace(params, bootstrap_roots=0), False, 2),
+        )
+        for g_c, d_c, p_c, h_c, call_k in cancel_cases:
+            rec_c, prior_lbl = _run_cancel_case(g_c, d_c, p_c, heur=h_c, cancel_on_call=call_k)
+            assert rec_c["n_labels"] == prior_lbl + 1357
+            assert rec_c["attempts"] >= 2
+            assert rec_c["label_budget"] >= 2048
+            assert rec_c["turn_rejected"] >= 5
+            assert rec_c["status"] == "CANCELLED"
+            if g_c is fg_1l_ow:
+                assert rec_c["declined"] is False
+                assert rec_c["fallback_s"] == 0.0
+                assert "entry_rc" in rec_c
+
+        # Interrupted Python A* preserves partial expansion count and fallback timing.
+        orig_goal_py_nat = _boot_kernel.goal_directed_bootstrap
+        orig_goal_py_fn = _pricing_mod._goal_directed_bootstrap_python
+        orig_dl_py = _pricing_mod._check_deadline
+        py_state = {"active": False, "ticks": 0}
+        def _wrap_py(*_a, **_kw):
+            py_state["active"] = True
+            try:
+                return orig_goal_py_fn(*_a, **_kw)
+            finally:
+                py_state["active"] = False
+        def _dl_py(deadline):
+            if py_state["active"]:
+                py_state["ticks"] += 1
+                if py_state["ticks"] >= 5:
+                    raise _pricing_mod.PricingTimeout("python astar timeout")
+            return orig_dl_py(deadline)
+        _boot_kernel.goal_directed_bootstrap = _decline_goal
+        _pricing_mod._goal_directed_bootstrap_python = _wrap_py
+        _pricing_mod._check_deadline = _dl_py
+        try:
+            _pricing_mod.clear_search_record()
+            with pytest.raises(_pricing_mod.PricingTimeout):
+                price_flight(
+                    fg_ow_ml,
+                    ow_ml_all_duals,
+                    0.0,
+                    cfg,
+                    replace(params, bootstrap_roots=1, bootstrap_method="astar"),
+                    heuristic_only=True,
+                    require_improving=False,
+                )
+            rec_py_to = _pricing_mod.last_search_record()
+            assert rec_py_to["bootstrap_goal_labels"] == 3
+            assert rec_py_to["n_labels"] == 3
+            assert rec_py_to["bootstrap_goal_fallback_s"] > 0.0
+        finally:
+            _boot_kernel.goal_directed_bootstrap = orig_goal_py_nat
+            _pricing_mod._goal_directed_bootstrap_python = orig_goal_py_fn
+            _pricing_mod._check_deadline = orig_dl_py
+
+        # Interrupted native A* preserves partial expansion count and elapsed goal time.
+        orig_adv_nat = _boot_kernel._advance
+        orig_dl_nat = _pricing_mod._check_deadline
+        nat_state = {"trip": False}
+        def _wrap_adv(*args, **kwargs):
+            res = orig_adv_nat(*args, **kwargs)
+            if int(args[2][0]) >= 1:
+                nat_state["trip"] = True
+            return res
+        def _dl_nat(deadline):
+            if nat_state["trip"]:
+                raise _pricing_mod.PricingTimeout("native astar timeout")
+            return orig_dl_nat(deadline)
+        _boot_kernel._advance = _wrap_adv
+        _pricing_mod._check_deadline = _dl_nat
+        try:
+            _pricing_mod.clear_search_record()
+            with pytest.raises(_pricing_mod.PricingTimeout):
+                price_flight(
+                    fg_ow_ml,
+                    ow_ml_all_duals,
+                    0.0,
+                    cfg,
+                    replace(params, bootstrap_roots=1, bootstrap_method="astar"),
+                    heuristic_only=True,
+                    require_improving=False,
+                )
+            rec_nat_to = _pricing_mod.last_search_record()
+            assert rec_nat_to["bootstrap_goal_native"] is True
+            assert rec_nat_to["bootstrap_goal_labels"] >= 1
+            assert rec_nat_to["n_labels"] >= 1
+            assert rec_nat_to["bootstrap_goal_s"] > 0.0
+        finally:
+            _boot_kernel._advance = orig_adv_nat
+            _pricing_mod._check_deadline = orig_dl_nat
+
+        # Multi-level A* aggregates bootstrap_goal_fallback_s even when later levels run natively.
+        orig_goal_mix = _boot_kernel.goal_directed_bootstrap
+        mix_calls = {"n": 0}
+        def _decline_first_goal(*_a, diagnostics, **_kw):
+            mix_calls["n"] += 1
+            if mix_calls["n"] == 1:
+                diagnostics.update(native_used=False, decline_reason="forced_decline")
+                return None
+            return orig_goal_mix(*_a, diagnostics=diagnostics, **_kw)
+        _boot_kernel.goal_directed_bootstrap = _decline_first_goal
+        try:
+            _pricing_mod.clear_search_record()
+            rc_mix, col_mix = price_flight(
+                fg_ow_ml,
+                ow_ml_all_duals,
+                0.0,
+                cfg,
+                replace(params, bootstrap_roots=1, bootstrap_method="astar"),
+                heuristic_only=True,
+                require_improving=False,
+            )
+            assert col_mix is not None and math.isfinite(rc_mix)
+            rec_mix = _pricing_mod.last_search_record()
+            assert mix_calls["n"] >= 2
+            assert rec_mix["bootstrap_goal_native"] is False
+            assert rec_mix["bootstrap_goal_fallback_s"] > 0.0
+        finally:
+            _boot_kernel.goal_directed_bootstrap = orig_goal_mix
+
+        # Timeout raised inside compiled sink certification preserves interrupted kernel counters.
+        cert_duals_3l = {
+            RowKey.cell(1, 0, lv, s): 50.0 for lv in (0, 1, 2) for s in range(40)
+        }
+        cert_duals_1l = {RowKey.cell(1, 0, 0, s): 50.0 for s in range(40)}
+        orig_sink_factory = _pricing_mod._sink_certifier
+        orig_outbound_dag = _pricing_mod._outbound_dag
+        orig_price_dag_sc = dp_mod.price_dag
+        orig_check_dl_sc = _pricing_mod._check_deadline
+
+        def _run_cert_timeout(graph, dmap, *, is_rt: bool):
+            state = {"armed": False, "prior_labels": 0}
+            def _dl_sc(deadline):
+                if state["armed"]:
+                    raise _pricing_mod.PricingTimeout("sink cert timeout")
+                return orig_check_dl_sc(deadline)
+            def _wrap_dag(*a, **kw):
+                res = orig_price_dag_sc(*a, **kw)
+                state["prior_labels"] += int(res.n_labels)
+                return res
+            def _wrap_sink_factory(*a, **kw):
+                real = orig_sink_factory(*a, **kw)
+                def _armed_cert(*ca, **ckw):
+                    state["armed"] = True
+                    return real(*ca, **ckw)
+                return _armed_cert
+            def _wrap_outbound(prep, arr_off, inc, dl, keep, certify, *, record_budget):
+                def _armed_rt_cert(*ca, **ckw):
+                    state["armed"] = True
+                    return certify(*ca, **ckw)
+                return orig_outbound_dag(
+                    prep, arr_off, inc, dl, keep, _armed_rt_cert, record_budget=record_budget
+                )
+            _pricing_mod._check_deadline = _dl_sc
+            dp_mod.price_dag = _wrap_dag
+            if is_rt:
+                _pricing_mod._outbound_dag = _wrap_outbound
+            else:
+                _pricing_mod._sink_certifier = _wrap_sink_factory
+            try:
+                _pricing_mod.clear_search_record()
+                with pytest.raises(_pricing_mod.PricingTimeout):
+                    price_flight(
+                        graph,
+                        dmap,
+                        0.0,
+                        cfg_1l if len(graph.levels) == 1 else cfg,
+                        replace(params, bootstrap_roots=0),
+                        require_improving=False,
+                    )
+                return _pricing_mod.last_search_record(), state["prior_labels"]
+            finally:
+                _pricing_mod._check_deadline = orig_check_dl_sc
+                dp_mod.price_dag = orig_price_dag_sc
+                _pricing_mod._sink_certifier = orig_sink_factory
+                _pricing_mod._outbound_dag = orig_outbound_dag
+
+        for g_sc, d_sc, rt_flag in (
+            (fg_ow_ml, cert_duals_3l, False),
+            (fg_1l_ow, cert_duals_1l, False),
+            (fg_rt, lv0_rt_duals, True),
+        ):
+            rec_sc, prior_sc = _run_cert_timeout(g_sc, d_sc, is_rt=rt_flag)
+            assert rec_sc["n_labels"] > prior_sc
+            assert rec_sc["attempts"] >= 1
+            assert rec_sc["status"] == "CANCELLED"
+
+        # Single-level main-search timeout after DP bootstrap keeps bootstrap labels separate.
+        orig_bcc = _pricing_mod._best_column_compiled
+        bcc_calls = {"n": 0}
+        def _timeout_second_bcc(*a, **kw):
+            bcc_calls["n"] += 1
+            if bcc_calls["n"] == 2:
+                raise _pricing_mod.PricingTimeout("main entry timeout")
+            return orig_bcc(*a, **kw)
+        _pricing_mod._best_column_compiled = _timeout_second_bcc
+        try:
+            _pricing_mod.clear_search_record()
+            with pytest.raises(_pricing_mod.PricingTimeout):
+                price_flight(
+                    fg_1l_ow,
+                    ow_1l_duals,
+                    0.0,
+                    cfg_1l,
+                    replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+                    heuristic_only=False,
+                    require_improving=False,
+                )
+            rec_1l_sep = _pricing_mod.last_search_record()
+            assert rec_1l_sep["bootstrap_dp_labels"] > 0
+            assert rec_1l_sep["bootstrap_labels"] == rec_1l_sep["bootstrap_dp_labels"]
+            assert rec_1l_sep["n_labels"] == 0
+            assert rec_1l_sep["attempts"] == 0
+            assert rec_1l_sep["status"] is None
+        finally:
+            _pricing_mod._best_column_compiled = orig_bcc
+
+        # Back-to-back early bootstrap exit without clear_search_record must reset bootstrap_dp_labels.
+        from freespace_sim.planner.colgen import dp_prepare as _dp_prep
+
+        orig_prep_for = _dp_prep.prepared_for
+        _dp_prep.prepared_for = lambda *_a, **_kw: (
+            _dp_prep.PreparedTopology(unsupported_reason="forced_skip"),
+            _dp_prep.PreparedRows(),
+        )
+        try:
+            price_flight(
+                fg_1l_ow,
+                ow_1l_duals,
+                0.0,
+                cfg_1l,
+                replace(params, bootstrap_roots=1, bootstrap_method="dp"),
+                heuristic_only=True,
+                require_improving=False,
+            )
+            assert _pricing_mod.last_search_record()["bootstrap_dp_labels"] == 0
+        finally:
+            _dp_prep.prepared_for = orig_prep_for
